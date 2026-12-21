@@ -7,7 +7,7 @@ import qs.Ui
 
 BarWidget {
   id: root
-  moduleName: "0xkaitou.oma-use"
+  moduleName: "itskaitou.oma-use"
 
   visible: bgActive
   implicitWidth: bgActive ? button.implicitWidth : 0

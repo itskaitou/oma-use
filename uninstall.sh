@@ -20,11 +20,11 @@ rm -f \
 
 rm -rf "$LIB_DIR" "$SKILL_DIR"
 
-PLUGIN_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins/0xkaitou.oma-use"
+PLUGIN_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins/itskaitou.oma-use"
 if [[ -e $PLUGIN_DIR ]]; then
   if command -v omarchy >/dev/null 2>&1 && [[ -n ${WAYLAND_DISPLAY:-} ]]; then
-    omarchy plugin disable 0xkaitou.oma-use >/dev/null 2>&1 || true
-    omarchy bar remove 0xkaitou.oma-use >/dev/null 2>&1 || true
+    omarchy plugin disable itskaitou.oma-use >/dev/null 2>&1 || true
+    omarchy bar remove itskaitou.oma-use >/dev/null 2>&1 || true
   fi
   rm -rf "$PLUGIN_DIR"
   if command -v omarchy-shell >/dev/null 2>&1 && [[ -n ${WAYLAND_DISPLAY:-} ]]; then

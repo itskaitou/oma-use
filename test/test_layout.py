@@ -435,7 +435,7 @@ class TestBrowserSnss(unittest.TestCase):
             chunks.append(_snss_cmd(9, struct.pack("<ii", 20, 0)))
             chunks.append(_snss_cmd(0, struct.pack("<ii", 20, 201)))
             chunks.append(_snss_cmd(2, struct.pack("<ii", 201, 0)))
-            chunks.append(_snss_cmd(6, _snss_nav_pickle(201, 0, "https://github.com/0xkaitou/oma-use", "oma-use")))
+            chunks.append(_snss_cmd(6, _snss_nav_pickle(201, 0, "https://github.com/itskaitou/oma-use", "oma-use")))
             chunks.append(_snss_cmd(0, struct.pack("<ii", 20, 202)))
             chunks.append(_snss_cmd(6, _snss_nav_pickle(202, 0, "https://closed.example/", "Closed")))
             chunks.append(_snss_cmd(16, struct.pack("<iq", 202, 123456)))  # close tab 202
@@ -459,7 +459,7 @@ class TestBrowserSnss(unittest.TestCase):
             w20 = next(w for w in normal if w["window_id"] == 20)
             self.assertEqual(w10["active_title"], "Hacker News")
             self.assertEqual(w10["urls"], ["https://example.com/a?foo=1", "https://news.ycombinator.com/"])
-            self.assertEqual(w20["urls"], ["https://github.com/0xkaitou/oma-use"])
+            self.assertEqual(w20["urls"], ["https://github.com/itskaitou/oma-use"])
 
             # Match to Hyprland clients with unread badge + suffix + fallback
             clients = [

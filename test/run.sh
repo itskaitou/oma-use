@@ -265,14 +265,14 @@ HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_HOME/.config" XDG_STATE_HOME="$FAKE_HOM
 [[ -x "$FAKE_HOME/.local/lib/oma-use/oma-use-a11y.py" ]] || { echo "FAIL: a11y helper not installed" >&2; exit 1; }
 [[ -x "$FAKE_HOME/.local/lib/oma-use/oma-use-layout.py" ]] || { echo "FAIL: layout helper not installed" >&2; exit 1; }
 [[ -r "$FAKE_HOME/.agents/skills/oma-use/SKILL.md" ]] || { echo "FAIL: skill not installed" >&2; exit 1; }
-[[ -r "$FAKE_HOME/.config/omarchy/plugins/0xkaitou.oma-use/manifest.json" ]] || { echo "FAIL: bar plugin not installed" >&2; exit 1; }
-[[ -r "$FAKE_HOME/.config/omarchy/plugins/0xkaitou.oma-use/BarWidget.qml" ]] || { echo "FAIL: bar plugin QML missing" >&2; exit 1; }
+[[ -r "$FAKE_HOME/.config/omarchy/plugins/itskaitou.oma-use/manifest.json" ]] || { echo "FAIL: bar plugin not installed" >&2; exit 1; }
+[[ -r "$FAKE_HOME/.config/omarchy/plugins/itskaitou.oma-use/BarWidget.qml" ]] || { echo "FAIL: bar plugin QML missing" >&2; exit 1; }
 [[ -r "$FAKE_HOME/.local/state/oma-use/bg/status.json" ]] || { echo "FAIL: status.json seed missing" >&2; exit 1; }
 [[ -L "$FAKE_HOME/.claude/skills/oma-use" ]] || { echo "FAIL: claude skill link missing" >&2; exit 1; }
 [[ -L "$FAKE_HOME/.codex/skills/oma-use" ]] || { echo "FAIL: codex skill link missing" >&2; exit 1; }
 oma_inst_log=$(cat "$FAKE_OMA_LOG")
 assert_contains "install.plugin.rescan" "$oma_inst_log" "omarchy-shell shell rescanPlugins"
-assert_contains "install.plugin.enable" "$oma_inst_log" "omarchy plugin enable 0xkaitou.oma-use --section right"
+assert_contains "install.plugin.enable" "$oma_inst_log" "omarchy plugin enable itskaitou.oma-use --section right"
 HOME="$FAKE_HOME" "$FAKE_HOME/.local/bin/oma-use" version | grep -q '^oma-use '
 (( ++PASS ))
 
@@ -291,10 +291,10 @@ HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_HOME/.config" XDG_STATE_HOME="$FAKE_HOM
   WAYLAND_DISPLAY="wayland-mock" PATH="$FAKE_OMA_BIN:$PATH" "$REPO_DIR/uninstall.sh" >/dev/null
 [[ ! -e "$FAKE_HOME/.local/bin/oma-use" ]] || { echo "FAIL: oma-use not removed" >&2; exit 1; }
 [[ ! -e "$FAKE_HOME/.claude/skills/oma-use" ]] || { echo "FAIL: claude skill link not removed" >&2; exit 1; }
-[[ ! -e "$FAKE_HOME/.config/omarchy/plugins/0xkaitou.oma-use" ]] || { echo "FAIL: bar plugin not removed" >&2; exit 1; }
+[[ ! -e "$FAKE_HOME/.config/omarchy/plugins/itskaitou.oma-use" ]] || { echo "FAIL: bar plugin not removed" >&2; exit 1; }
 oma_uninst_log=$(cat "$FAKE_OMA_LOG")
-assert_contains "uninstall.plugin.disable" "$oma_uninst_log" "omarchy plugin disable 0xkaitou.oma-use"
-assert_contains "uninstall.plugin.remove" "$oma_uninst_log" "omarchy bar remove 0xkaitou.oma-use"
+assert_contains "uninstall.plugin.disable" "$oma_uninst_log" "omarchy plugin disable itskaitou.oma-use"
+assert_contains "uninstall.plugin.remove" "$oma_uninst_log" "omarchy bar remove itskaitou.oma-use"
 assert_contains "uninstall.plugin.rescan" "$oma_uninst_log" "omarchy-shell shell rescanPlugins"
 (( ++PASS ))
 

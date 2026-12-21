@@ -2,8 +2,8 @@
 # Zero-sudo user-space installer for oma-use (Omarchy Linux / Hyprland)
 # Usage:
 #   ./install.sh [--with-deps] [--no-plugin]
-#   curl -fsSL https://raw.githubusercontent.com/0xkaitou/oma-use/main/install.sh | bash
-#   curl -fsSL https://raw.githubusercontent.com/0xkaitou/oma-use/main/install.sh | bash -s -- --with-deps
+#   curl -fsSL https://raw.githubusercontent.com/itskaitou/oma-use/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/itskaitou/oma-use/main/install.sh | bash -s -- --with-deps
 
 set -euo pipefail
 
@@ -22,7 +22,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-REPO_URL="${OMA_USE_REPO_URL:-https://github.com/0xkaitou/oma-use.git}"
+REPO_URL="${OMA_USE_REPO_URL:-https://github.com/itskaitou/oma-use.git}"
 BIN_DIR="${OMA_USE_BIN_DIR:-$HOME/.local/bin}"
 LIB_DIR="${OMA_USE_LIB_DIR:-$HOME/.local/lib/oma-use}"
 SKILL_DIR="${OMA_USE_SKILL_DIR:-$HOME/.agents/skills/oma-use}"
@@ -84,11 +84,11 @@ if [[ ! -f "$BG_STATE_DIR/status.json" ]]; then
 fi
 
 # Install native Omarchy shell bar plugin (copied, never symlinked — per omarchy plugin validate)
-PLUGIN_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins/0xkaitou.oma-use"
-if [[ $WITH_PLUGIN == true && -d "$SRC_DIR/plugin/0xkaitou.oma-use" ]]; then
+PLUGIN_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins/itskaitou.oma-use"
+if [[ $WITH_PLUGIN == true && -d "$SRC_DIR/plugin/itskaitou.oma-use" ]]; then
   rm -rf "$PLUGIN_DIR"
   mkdir -p "$(dirname "$PLUGIN_DIR")"
-  cp -r "$SRC_DIR/plugin/0xkaitou.oma-use" "$PLUGIN_DIR"
+  cp -r "$SRC_DIR/plugin/itskaitou.oma-use" "$PLUGIN_DIR"
   echo "Installed Omarchy bar plugin into $PLUGIN_DIR"
   if command -v omarchy >/dev/null 2>&1 && [[ -n ${WAYLAND_DISPLAY:-} ]]; then
     # A freshly copied plugin is unknown to the running shell until it rescans,
@@ -96,9 +96,9 @@ if [[ $WITH_PLUGIN == true && -d "$SRC_DIR/plugin/0xkaitou.oma-use" ]]; then
     if command -v omarchy-shell >/dev/null 2>&1; then
       omarchy-shell shell rescanPlugins >/dev/null 2>&1 || true
     fi
-    if ! omarchy plugin enable 0xkaitou.oma-use --section right >/dev/null 2>&1; then
+    if ! omarchy plugin enable itskaitou.oma-use --section right >/dev/null 2>&1; then
       echo "Note: could not enable the bar widget automatically. Enable it with:"
-      echo "  omarchy plugin enable 0xkaitou.oma-use --section right"
+      echo "  omarchy plugin enable itskaitou.oma-use --section right"
     fi
   fi
 fi

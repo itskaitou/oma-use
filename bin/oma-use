@@ -1,6 +1,6 @@
 #!/bin/bash
 # oma-use — Fast, zero-dependency Computer Use CLI for Omarchy Linux (Hyprland + Wayland)
-# MIT License — https://github.com/0xkaitou/oma-use
+# MIT License — https://github.com/itskaitou/oma-use
 
 set -euo pipefail
 
