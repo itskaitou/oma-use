@@ -2687,6 +2687,7 @@ def run_goal(
     active_slots_fn=None,
     approval_fn=None,
     recorder=None,
+    on_phase=None,
 ) -> dict:
     """Execute a goal via deterministic Tier-0 grammar (~1ms) or OpenAI-compatible VLM loop.
 
@@ -2694,7 +2695,7 @@ def run_goal(
     max_steps 0 means no cap; None means 24 for that loop and 12 otherwise.
     approval_fn(info) is asked when SafetyGuard stops an action, and may block; it returns once, always, deny, timeout
     or cancel (oma_use_bg_cdp.gate_approval is one). Without it a stopped action ends the run.
-    recorder (oma_use_recorder.LiveSessionRecorder) gets the steps of the page loop.
+    recorder (oma_use_recorder.LiveSessionRecorder) gets the steps of the page loop, on_phase "thinking" and "acting".
     """
     t_start = time.monotonic()
     page_steps, max_steps = max_steps, 12 if max_steps is None else max_steps
@@ -2852,7 +2853,7 @@ def run_goal(
                 res = bg_cdp.run_bg_cdp_goal(
                     goal, tab, session=session, max_steps=page_steps, on_step=_notify_step, cancel_event=cancel_event, vlm_config=vlm_config,
                     policy=eff_policy, allow_categories=sorted(run_allows), confirm_irreversible=confirm_irreversible,
-                    approval_fn=approval_fn, recorder=recorder,
+                    approval_fn=approval_fn, recorder=recorder, on_phase=on_phase,
                 )
                 if res["status"] != "no_vlm_configured":
                     return res

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Approval gate between a paused live run and the person at the machine.
 
-A run that SafetyGuard stops opens one pending gate and waits. Only `decide()` answers it, and it has two
-callers: the `oma-use voice approve|deny` CLI (bar button or a real terminal) and speech heard by the mic.
+A run that SafetyGuard stops opens one pending gate and waits. Only `decide()` answers it, and it has three
+callers: the `oma-use voice approve|deny` CLI (bar button or a real terminal), speech heard by the mic, and a phone paired
+with `oma-use remote`.
 Nothing here is reachable from the VLM action space or the browser page.
 
 Files live in $XDG_RUNTIME_DIR/oma-use/gates (0700): <id>.json while pending, <id>.decision once answered.

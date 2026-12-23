@@ -128,6 +128,7 @@ oma-use type [--window ADDR] <text>
 oma-use find <query> [--json]                  # searches live `omarchy commands --json` + Hyprland Lua bindings
 oma-use world show [HOST] | distill latest [--dry-run] | reset HOST   # what live runs learned per website
 oma-use doctor [--json] [--offline]            # read-only health check, with a fix for each problem
+oma-use remote serve --bind tailscale           # the person's phone page for hidden sessions; never read, print or use its token, and never answer its questions yourself
 oma-use mcp --print-config --host claude       # MCP setup snippet (also codex, cursor, opencode, antigravity, agy)
 ```
 

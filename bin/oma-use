@@ -88,6 +88,8 @@ Capture, Background Desktop, Daemon & Fast-Loop Runner:
   swarm [--tile] [--max-slots N] [submit|status|stop|config] ...
                                                  Multi-desktop parallel agent swarm (configurable concurrency + native Hyprland --tile)
   factory [...]                                  Backwards-compatible alias for `oma-use swarm`
+  remote [serve [--bind tailscale]|url|token|status]
+                                                 Watch, steer and approve hidden sessions from a phone (token, loopback or Tailscale)
   voice [--bg|--live|--swarm] [status]           Always-open silent voice channel (local ASR + <100ms 'stop' + on-screen notes, zero TTS)
   voice --live --record-video                    Also film the whole monitor (off by default; masked frames, trace and voice clips are always kept)
   voice <approve [--always-domain]|deny> [--gate ID]
@@ -1461,6 +1463,7 @@ case "$sub" in
   clip|clipboard)  cmd_clip "$@" ;;
   find|search)     cmd_find "$@" ;;
   doctor)          export OMA_USE_VERSION; exec python3 "$(lib_file oma_use_doctor.py)" "$@" ;;
+  remote)          export OMA_USE_VERSION; exec python3 "$(lib_file oma_use_remote.py)" "$@" ;;
   world)           exec python3 "$(lib_file oma_use_world.py)" "$@" ;;
   mcp)             export OMA_USE_VERSION OMA_USE_BIN="$OMA_USE_BIN_DIR/oma-use"
                    exec python3 "$(lib_file oma_use_mcp.py)" "$@" ;;

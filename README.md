@@ -343,6 +343,33 @@ distiller_timeout_s = 240
 reasoning_effort = "low"
 ```
 
+### From your phone (`remote`)
+Start, watch, steer, stop and approve hidden sessions from any browser. The server and its page use only the Python standard library.
+
+```bash
+oma-use remote serve --bind tailscale        # your Tailscale address, port 8789; without --bind only this computer can reach it
+oma-use remote url                           # a link that opens the page and pairs the phone (it holds the token)
+oma-use remote status                        # UP or DOWN, sessions, waiting questions
+oma-use remote token --rotate                # a new token; phones have to pair again
+```
+
+- **Who may use it:** every `/api/` request needs the 256-bit token in `~/.local/state/oma-use/remote-token` (mode 0600). Whoever has it can start runs and approve what SafetyGuard stops, and so can any program that runs as you and can read that file.
+- **Where it listens:** loopback or Tailscale. Any other address is refused unless you add `--allow-lan`: the traffic is plain HTTP, and only Tailscale encrypts it. For HTTPS, put `tailscale serve` in front of the loopback address.
+- **What it reaches:** hidden sessions only, never your desktop. It does answer approval questions of every run, including live voice. Swarm slots can be watched and answered, not started or stopped.
+
+| Request | |
+|---|---|
+| `GET /api/health` | `{ok, version, sessions_active, pending_gates}` |
+| `GET /api/sessions` | `{sessions: [{session, up, running, run_id, step, goal, phase, status, answer, last_url, last_title, pending_gate, updated_at}]}` |
+| `POST /api/sessions/NAME/run` | `{goal, url?, ask=true, replace=true}`; starts the display and browser when needed, answers 202 with `run_id` |
+| `POST /api/sessions/NAME/stop`, `.../close` | stop the run; `close` also takes the display down |
+| `GET /api/sessions/NAME/frame.jpg?w=960&q=65` | a JPEG at most 0.4 s old, with an `ETag` |
+| `GET /api/gates` | `{gates: [{gate_id, session, origin, category, domain, action, label, can_always, expires_in_s}]}` |
+| `POST /api/gates/ID/decide` | `{decision: "once" \| "always" \| "deny"}`; no answer in 5 minutes (`--ask-timeout`) means no |
+| `GET /api/events` | Server-Sent Events: `hello` (everything as it is now), `run.start`, `run.phase`, `run.end`, `gate.pending`, `gate.resolved`, `session.closed` |
+
+Send `Authorization: Bearer TOKEN`. `?token=` works for `events` and `frame.jpg` only, for clients that cannot set a header. A run ends as `done`, `cannot`, `stopped`, `replaced`, `blocked_safety`, `human_check`, `max_steps`, `error` or another status of `oma-use run`.
+
 ### MCP Server (`mcp`)
 `oma-use mcp` lets any MCP client look at the desktop over stdio: `oma_state`, `oma_shot`, `oma_ax_tree`, `oma_annotate`, `oma_bg_status`, `oma_doctor`. It has no mouse, keyboard, approval or safety-mode tools.
 ```bash
