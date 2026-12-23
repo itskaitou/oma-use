@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import functools
 import importlib.machinery
 import importlib.util
 import json
@@ -487,6 +488,43 @@ def note_layout(text: str, width_of, canvas_w: float) -> tuple[list[str], float,
     return lines, max(80.0, max(width_of(t) for t in lines) + around), 32.0 + (len(lines) - 1) * NOTE_LINE_H
 
 
+def _text_layout(ctx, text: str, size: float):
+    """One line of bold text. Pango finds another font for a sign ours lacks (✓ ▶ ↻); cairo's show_text draws a box."""
+    import gi
+    gi.require_version("Pango", "1.0")
+    from gi.repository import Pango
+
+    layout = Pango.Layout.new(ctx)
+    font = Pango.FontDescription.from_string("sans-serif bold")
+    font.set_absolute_size(size * Pango.SCALE)
+    layout.set_font_description(font)
+    layout.set_single_paragraph_mode(True)
+    layout.set_text(text, -1)
+    return layout
+
+
+@functools.lru_cache(maxsize=4096)  # a long note is measured again on every frame
+def text_width(text: str, size: float) -> float:
+    import gi
+    gi.require_version("Pango", "1.0")
+    gi.require_version("PangoCairo", "1.0")
+    from gi.repository import Pango, PangoCairo
+
+    ctx = PangoCairo.FontMap.get_default().create_context()
+    return _text_layout(ctx, text, size).get_size()[0] / Pango.SCALE
+
+
+def draw_text(cr, text: str, x: float, y: float, size: float) -> None:
+    """Draw one line in the current colour, its baseline starting at x, y."""
+    import gi
+    gi.require_version("PangoCairo", "1.0")
+    from gi.repository import PangoCairo
+
+    layout = _text_layout(PangoCairo.create_context(cr), text, size)
+    cr.move_to(x, y)
+    PangoCairo.show_layout_line(cr, layout.get_line_readonly(0))
+
+
 def _rounded_rect(cr, x: float, y: float, w: float, h: float, r: float) -> None:
     r = min(r, w * 0.5, h * 0.5)
     cr.new_sub_path()
@@ -588,13 +626,9 @@ def _draw_cursor(cr, x: float, y: float, label: str, rgb: tuple[float, float, fl
     # Name pill tag
     tag = f"{label} · typing" if action == "type" else (f"{label} · drag" if action == "drag" else label)
     if tag:
-        import cairo
-        cr.select_font_face("sans-serif", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-        cr.set_font_size(11.5)
-        ext = cr.text_extents(tag)
         px = x + 15.0
         py = y + 18.0
-        pw = max(32.0, ext.width + 14.0)
+        pw = max(32.0, text_width(tag, 11.5) + 14.0)
         ph = 20.0
         _rounded_rect(cr, px, py, pw, ph, 6.0)
         cr.set_source_rgba(rgb[0], rgb[1], rgb[2], 0.94 * alpha)
@@ -608,8 +642,7 @@ def _draw_cursor(cr, x: float, y: float, label: str, rgb: tuple[float, float, fl
             cr.set_source_rgba(0.05, 0.07, 0.10, 0.98 * alpha)
         else:
             cr.set_source_rgba(0.98, 0.99, 1.0, 0.98 * alpha)
-        cr.move_to(px + 7.0, py + 14.0)
-        cr.show_text(tag)
+        draw_text(cr, tag, px + 7.0, py + 14.0, 11.5)
 
 
 def _run_hud_process() -> int:
@@ -768,15 +801,11 @@ def _run_hud_process() -> int:
                     cr.stroke()
                     lbl = fn.get("label") or ""
                     if lbl:
-                        cr.select_font_face("sans-serif", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-                        cr.set_font_size(11)
-                        ext = cr.text_extents(lbl)
-                        _rounded_rect(cr, lx + 8, ly + 8, ext.width + 12, 18, 4.0)
+                        _rounded_rect(cr, lx + 8, ly + 8, text_width(lbl, 11) + 12, 18, 4.0)
                         cr.set_source_rgba(0.06, 0.08, 0.12, 0.78)
                         cr.fill()
                         cr.set_source_rgba(rgb[0], rgb[1], rgb[2], 0.95)
-                        cr.move_to(lx + 14, ly + 21)
-                        cr.show_text(lbl)
+                        draw_text(cr, lbl, lx + 14, ly + 21, 11)
 
                 # 1. Transient tap-ripples & spotlights
                 for ef in alive:
@@ -805,14 +834,11 @@ def _run_hud_process() -> int:
                         cr.rectangle(lx - 3, ly - 3, w + 6, h + 6)
                         cr.stroke()
                         lbl = ef.get("label") or "Here"
-                        cr.select_font_face("sans-serif", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-                        cr.set_font_size(13)
                         cr.set_source_rgba(0.08, 0.10, 0.14, 0.88 * alpha)
-                        cr.rectangle(lx, max(4, ly - 24), max(46, len(lbl) * 9 + 14), 20)
+                        cr.rectangle(lx, max(4, ly - 24), max(46, text_width(lbl, 13) + 14), 20)
                         cr.fill()
                         cr.set_source_rgba(1.0, 1.0, 1.0, alpha)
-                        cr.move_to(lx + 7, max(18, ly - 10))
-                        cr.show_text(lbl)
+                        draw_text(cr, lbl, lx + 7, max(18, ly - 10), 13)
 
                 # 2. Ephemeral on-screen annotations
                 banner_y = 44.0
@@ -853,9 +879,7 @@ def _run_hud_process() -> int:
                             cr.fill()
 
                     if text and (local_box or local_pt or (not box and not pt)):
-                        cr.select_font_face("sans-serif", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-                        cr.set_font_size(14)
-                        lines, pill_w, pill_h = note_layout(text, lambda t: cr.text_extents(t).width, canvas_w)
+                        lines, pill_w, pill_h = note_layout(text, lambda t: text_width(t, 14), canvas_w)
                         if local_box:
                             bx, by, bw, bh = local_box
                             pill_x = max(12.0, min(canvas_w - pill_w - 12.0, bx))
@@ -884,8 +908,7 @@ def _run_hud_process() -> int:
                         cr.fill()
                         cr.set_source_rgba(0.96, 0.97, 0.99, 0.98 * alpha)
                         for i, line in enumerate(lines):
-                            cr.move_to(pill_x + 24.0, pill_y + 21.0 + i * NOTE_LINE_H)
-                            cr.show_text(line)
+                            draw_text(cr, line, pill_x + 24.0, pill_y + 21.0 + i * NOTE_LINE_H, 14)
 
                 # 3. N Named Multiplayer Cursors (spring-interpolated)
                 for cur in active_cursors:

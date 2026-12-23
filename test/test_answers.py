@@ -1,6 +1,7 @@
 """An answer is kept and shown whole, and a model that only thinks aloud ends a run without a crash."""
 import isolate  # noqa: F401  first: keeps logs out of ~/.local/state
 import os
+import subprocess
 import sys
 import unittest
 from unittest import mock
@@ -28,6 +29,37 @@ class Note(unittest.TestCase):
         self.assertEqual(hud.note_layout("Done", wide, 3440), (["Done"], 80.0, 32.0))
         url = "https://example.com/" + "a" * 400
         self.assertEqual("".join(hud.note_layout(url, wide, 1000)[0]), url)
+
+    def test_the_marks_before_a_note_are_drawn_not_boxed(self):
+        try:
+            import cairo
+            import gi
+            gi.require_version("PangoCairo", "1.0")
+            from gi.repository import PangoCairo
+        except (ImportError, ValueError):
+            self.skipTest("no Pango here")
+        cr = cairo.Context(cairo.ImageSurface(cairo.FORMAT_ARGB32, 40, 40))
+        for mark in "✓▶↻⚠":
+            if not subprocess.run(["fc-list", f":charset={ord(mark):x}", "family"], capture_output=True, text=True).stdout:
+                continue  # no font here has it
+            layout = hud._text_layout(PangoCairo.create_context(cr), mark, 14)
+            self.assertEqual(layout.get_unknown_glyphs_count(), 0, mark)
+
+    def test_drawn_text_starts_on_its_baseline_and_is_as_wide_as_measured(self):
+        try:
+            import cairo
+            surf = cairo.ImageSurface(cairo.FORMAT_A8, 300, 60)
+            hud.draw_text(cairo.Context(surf), "Hello", 20, 40, 14)
+        except (ImportError, ValueError):
+            self.skipTest("no Pango here")
+        surf.flush()
+        data, stride = surf.get_data(), surf.get_stride()
+        inked = [(x, y) for y in range(60) for x in range(300) if data[y * stride + x]]
+        xs, ys = [x for x, _ in inked], [y for _, y in inked]
+        self.assertGreaterEqual(min(xs), 19)
+        self.assertLessEqual(max(xs), 21 + hud.text_width("Hello", 14))
+        self.assertGreater(min(ys), 25)
+        self.assertLessEqual(max(ys), 41)
 
     def test_voice_shows_the_whole_answer_long_enough_to_read(self):
         shown = []
