@@ -221,6 +221,7 @@ step_delay_ms  = 0      # pause between live actions; say "slower", "faster" or 
 understand     = true   # one short text call to the [vlm] model decides what you meant; false = built-in rules
                         # while it works: "no, the other one" replaces the request, "and then ..." waits its turn (up to 3)
 
+live_native_fallback = true  # live mode with no web page in front: act in the native app that is (see below); false = say so and do nothing
 record_video   = false  # true (or --record-video) also films the whole monitor into session.mp4 while live voice runs
                         # always kept, newest 20 sessions: masked keyframes, trace, voice clips and summary
 
@@ -241,6 +242,16 @@ thinking      = "low"    # how much the model thinks before each step of a task:
 step_thinking = "none"   # the same for one spoken step ("next", "go back twice"), which should be quick
 text_fast_lane = true    # ask for such a step without a screenshot first; one is sent when the page's text does not settle it
 ```
+
+### Native apps in live voice mode
+
+With a web page in front, live voice drives the page over the browser's debugging port and never touches your mouse. When the window in front is a native app (files, a terminal, notes, settings), it looks at a picture of that window, plus the app's AT-SPI2 elements when it offers them, and uses the virtual pointer and keyboard. Those share your mouse and focus, so this lane gives way to you:
+
+- Move the mouse, or bring another window to the front, and the run ends. Before its first action it only waits for your hand to rest. A physical key press also ends it if your user may read `/dev/input` (the `input` group); without that, only the mouse and window changes are noticed.
+- Sign-in windows, keyrings, lock screens and password managers are never looked at or typed into, and neither is a terminal's hidden password prompt. `sudo`, delete, send and pay controls ask first.
+- "stop" ends it between two inputs, also in the middle of a long text.
+- With a page in view beside a terminal, the page gets the request, unless you name the terminal ("run it in the terminal").
+- "Switch to workspace 2" and "close this window" are done by the compositor, without a model.
 
 ## 3. Live Omarchy Desktop Control (`oma-use`)
 

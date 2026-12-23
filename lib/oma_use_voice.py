@@ -44,6 +44,7 @@ if _HERE not in sys.path:
 
 import oma_use_approval as approval  # noqa: E402
 from oma_use_cdp_live import _is_browser_window, find_live_cdp_tab, run_live_cdp_goal  # noqa: E402
+from oma_use_native_live import desktop_command, pick_window, run_live_native_goal, window_match  # noqa: E402
 from oma_use_recorder import LiveSessionRecorder, get_active_recorder, set_active_recorder  # noqa: E402
 import oma_use_understand as understand  # noqa: E402
 from oma_use_turns import Turn, TurnMemory  # noqa: E402
@@ -175,6 +176,7 @@ class VoiceConfig:
     default_mode: str = "swarm"
     step_delay_ms: int = 0  # pause between live actions; spoken "slower" and "faster" move it for the session
     understand: bool = True  # ask the text model what an utterance means; off = the built-in rules only
+    live_native_fallback: bool = True  # live mode: with no web page in front, act in the native app that is, with the real mouse and keyboard
     record_video: bool = False  # film the whole monitor during a live session; everything else is recorded either way
     tts_enabled: bool = False  # Always False — oma-use voice never speaks back.
 
@@ -232,6 +234,7 @@ def load_voice_config(config_path: str | None = None) -> VoiceConfig:
     pointer_aware = pa_raw if isinstance(pa_raw, bool) else str(pa_raw).strip().lower() not in ("0", "false", "no", "off")
     step_delay = max(0, min(understand.MAX_PACE_MS, int(float(_get("OMA_USE_STEP_DELAY_MS", "step_delay_ms", 0)))))
     ask_model = str(_get("OMA_USE_UNDERSTAND", "understand", True)).strip().lower() not in ("0", "false", "no", "off")
+    native = str(_get("OMA_USE_LIVE_NATIVE_FALLBACK", "live_native_fallback", True)).strip().lower() not in ("0", "false", "no", "off")
     record_video = str(_get("OMA_USE_RECORD_VIDEO", "record_video", False)).strip().lower() in ("1", "true", "yes", "on")
     raw_mode = str(_get("OMA_USE_VOICE_MODE", "mode", "swarm")).strip().lower()
     default_mode = raw_mode if raw_mode in ("live", "swarm", "bg") else "swarm"
@@ -255,6 +258,7 @@ def load_voice_config(config_path: str | None = None) -> VoiceConfig:
         default_mode=default_mode,
         step_delay_ms=step_delay,
         understand=ask_model,
+        live_native_fallback=native,
         record_video=record_video,
         tts_enabled=False,
     )
@@ -1478,6 +1482,7 @@ class VoiceController:
         sock_path: str | None = None,
         on_event=None,
         live_run_fn=None,
+        native_run_fn=None,
         find_tab_fn=None,
         understand_fn=None,
     ) -> None:
@@ -1507,6 +1512,11 @@ class VoiceController:
         # Browser lane: on for the real stack, or when a caller injects its own runner (offline bench/tests)
         self._live_lane = live_run_fn is not None or (rpc_fn is None and self._run_fn is run_goal)
         self._live_run_fn = live_run_fn or run_live_cdp_goal
+        # The native lane uses the real mouse, so never where this process may not touch the real desktop
+        guarded = os.environ.get("OMA_USE_NO_LIVE_LAUNCH") == "1" and os.environ.get("OMA_USE_ALLOW_LIVE_RUN") != "1"
+        self._native_lane = cfg.live_native_fallback and self._live_lane and (native_run_fn is not None or live_run_fn is None and not guarded)
+        self._native_run_fn = native_run_fn or run_live_native_goal
+        self._browser_then: tuple[float, str] = (float("-inf"), "")  # when the browser was last driven, and what had the focus then
         self._find_tab_fn = find_tab_fn or find_live_cdp_tab
         self._asr = asr_client or ASRClient(cfg)
         # Same rule for the text model: the real stack, or an injected stand-in
@@ -1837,13 +1847,13 @@ class VoiceController:
         answer = "deny"
         self._queue_cleared(self._take_queue(), "safety_pause")
         try:
-            what = {"click": "Click", "scroll_click": "Click", "click_type": "Type into", "type": "Type into", "select": "Choose", "key": "Press a key in"}
+            what = {"click": "Click", "scroll_click": "Click", "click_type": "Type into", "type": "Type into", "select": "Choose", "drag": "Drag in", "key": "Press a key in"}
             verb = what.get(str(info.get("action")), "Use")
             self._sync_phase("")
             self._sync_bar("safety", {
                 "paused": True, "source": "live", "slotId": "", "gateId": gate.gate_id, "category": cat, "domain": domain,
                 "title": f"{verb} “{label[:40]}”?" if label else f"Paused on {domain or cat}",
-                "detail": f"{domain or 'This page'} · {cat}",
+                "detail": f"{domain or info.get('where') or 'This page'} · {cat}",
                 "canAlwaysDomain": bool(info["can_always"]),
             })
             log_event("voice.gate", action="open", gate_id=gate.gate_id, category=cat, domain=domain)
@@ -2262,7 +2272,8 @@ class VoiceController:
         #    currently visible browser tab on screen) and drive it over zero-seat CDP with our OWN
         #    Skydive overlay cursor — NEVER moves user's physical mouse and NEVER silently spawns
         #    unexpected background swarm Google windows on the user's workspace!
-        cdp_match = None
+        # 2. No page in front: the native app that is, over the real mouse and keyboard (oma_use_native_live).
+        cdp_match = native_match = seen = command = None
         if eff_mode == "live" and self._live_lane:
             try:
                 live_st = self._rpc("state", {"target": "live", "fresh": True})
@@ -2271,8 +2282,20 @@ class VoiceController:
             # The cleaned-up goal may have dropped "on my GitHub window", so look at the spoken words too
             named = goal if meant is None or text in goal else f"{text} {goal}"
             cdp_match = self._find_tab_fn(named, live_state=live_st, pointer_target=locked, allow_active_fallback=True)
-            self._last_title = str((cdp_match or {}).get("title") or "")
-            if cdp_match is None:
+            if self._native_lane:
+                focused = next((str(w.get("address") or "") for w in (live_st or {}).get("windows") or [] if w.get("focused")), "")
+                follow_up = time.monotonic() - self._browser_then[0] <= 90.0 and focused == self._browser_then[1]
+                front = pick_window(named, live_st, locked, cdp_match, follow_up)
+                command = desktop_command(text, goal)  # only the native lane gets it: on a page, "go to workspace 2" can be a link
+                if front is not None:
+                    native_match, cdp_match = window_match(front, live_st), None
+                elif command and command[0] == "workspace":
+                    native_match = {"window": {}, "title": "Desktop", "url": ""}
+                if cdp_match is not None:
+                    self._browser_then = (time.monotonic(), focused)
+            seen = cdp_match or native_match
+            self._last_title = str((seen or {}).get("title") or "")
+            if seen is None:
                 self.write_screen("○ No web page in view — bring a tab to the front, or say 'in background'", color="amber", ttl=3.0)
                 ev = {"ok": False, "kind": "no_live_tab", "goal": goal}
                 self._emit({"event": "voice.no_live_tab", **ev})
@@ -2308,14 +2331,14 @@ class VoiceController:
             if eff_mode == "live":
                 turn = self._turn = self._turns.start(
                     text, goal, meant.kind if meant is not None else "task",
-                    title=str((cdp_match or {}).get("title") or ""), url=str((cdp_match or {}).get("url") or ""),
+                    title=str((seen or {}).get("title") or ""), url=str((seen or {}).get("url") or ""),
                 )
 
         prefix = "↻ Steering:" if steered else "▶"
         self.write_screen(f"{prefix} {slot_tag}{goal[:72]}", color="amber" if steered else "cyan", ttl=6.0)
         if eff_mode == "live":
-            wctx = str((cdp_match.get("title") if cdp_match else route.get("window_context")) or "").strip()
-            screen_lbl = str(cdp_match.get("screen_label")) if cdp_match else self._screen_label(locked)
+            wctx = str((seen.get("title") if seen else route.get("window_context")) or "").strip()
+            screen_lbl = str(seen.get("screen_label") or "Live screen") if seen else self._screen_label(locked)
             status_line = f"{wctx[:36]} — {goal[:56]}" if wctx else goal[:80]
             self._sync_bar("live", {
                 "active": True,
@@ -2328,7 +2351,7 @@ class VoiceController:
             "event": "voice.dispatch",
             "goal": goal,
             "steered": steered,
-            "mode": "live_cdp" if cdp_match else eff_mode,
+            "mode": "live_cdp" if cdp_match else "live_native" if native_match else eff_mode,
             "session": eff_session,
             "slot_id": route.get("slot_id") or "",
             "pointer_target": locked,
@@ -2358,10 +2381,11 @@ class VoiceController:
 
         def _worker() -> dict:
             try:
-                if cdp_match is not None:
-                    res = self._live_run_fn(
+                if seen is not None:
+                    lane = {"tab_match": cdp_match} if cdp_match is not None else {"match": native_match, "command": command}
+                    res = (self._live_run_fn if cdp_match is not None else self._native_run_fn)(
                         goal=goal,
-                        tab_match=cdp_match,
+                        **lane,
                         rpc_fn=self._rpc,
                         allow_categories=self.allow_categories,
                         max_steps=24,
@@ -2402,7 +2426,7 @@ class VoiceController:
 
             self._last_activity = time.monotonic()
             status = str(res.get("status") or ("done" if res.get("ok") else "error"))
-            self._turns.end(turn, "done" if res.get("ok") else "blocked" if status == "blocked_safety" else "not possible there" if status == "cannot" else "failed")
+            self._turns.end(turn, "done" if res.get("ok") else "blocked" if status == "blocked_safety" else "not possible there" if status == "cannot" else "stopped" if status == "yielded" else "failed")
             if eff_mode == "live":
                 self._sync_bar("live", {"active": False, "status": "", "goal": "", "phase": "done"})
             if status == "blocked_safety":
@@ -2411,7 +2435,7 @@ class VoiceController:
                 answer = str(res.get("gate") or "")
                 note = {"deny": "Denied, so it was not done", "timeout": "No answer in time, so it was not done"}.get(answer)
                 self.write_screen(f"⚠ {slot_tag}{note or f'SafetyGuard ({cat}): {reason_txt[:56]}'}", color="amber", ttl=6.0)
-                wctx = str((cdp_match.get("title") if cdp_match else route.get("window_context")) or "").strip()
+                wctx = str((seen.get("title") if seen else route.get("window_context")) or "").strip()
                 # An answered request, or read-only mode, leaves nothing for the card to ask
                 if not answer and cat != "read_only":
                     self._sync_bar("safety", {
@@ -2430,6 +2454,8 @@ class VoiceController:
             elif status == "incomplete" and res.get("summary"):  # what it found is still worth reading, but not as an answer
                 text = f"{res.get('error')}. It found: {res['summary']}"
                 self.write_screen(f"⚠ {slot_tag}{text}", color="amber", ttl=max(6.0, min(30.0, len(text) / 15)), most=NOTE_MAX)
+            elif status == "yielded":  # it gave way, which is no failure
+                self.write_screen(f"■ {slot_tag}{res.get('error')}", color="amber", ttl=5.0)
             else:
                 err = str(res.get("error") or res.get("reason") or status)[:72]
                 self.write_screen(f"✗ {slot_tag}{err}", color="red", ttl=5.0)

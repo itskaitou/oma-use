@@ -1,0 +1,1021 @@
+#!/usr/bin/env python3
+"""Live control of a native Linux app when no web page is in front.
+
+The same small loop as the browser lane (oma_use_cdp_live): look, ask for one action, do it, say plainly what happened.
+A native app has no page to ask, so this one looks at a picture of the window, adds what AT-SPI2 knows when the app
+offers it, and acts through oma-used's virtual pointer and keyboard.
+
+Those share the person's own mouse and focus, so this lane gives way:
+  - before every input: the stop flag, the focused window, the window's place and the mouse are checked again
+  - a hand on the mouse or keyboard ends the run (before the first input it only waits for the hand to rest)
+  - sign-in windows, keyrings and password managers are never looked at or typed into, nor is a terminal's password prompt
+
+Zero third-party dependencies (Python stdlib, and PIL to see small changes and to mask fields). MIT License.
+"""
+from __future__ import annotations
+
+import io
+import os
+import re
+import sys
+import tempfile
+import termios
+import threading
+import time
+from typing import Any, Callable
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+from oma_use_cdp_live import (  # noqa: E402
+    ANSWER_MAX,
+    NOT_DONE_MAX,
+    STEPS_SHOWN,
+    LiveCuaVlmClient,
+    NoAction,
+    _append_live_log,
+    _AUTO_CATEGORIES,
+    _changed_lines,
+    _describe_change,
+    _End,
+    _is_browser_window,
+    _mask_secret_pixels,
+    _no_focus_steal,
+    _resolve_live_vlm_endpoint,
+    _screen_label_for_rect,
+    _Stopped,
+    _take_note,
+    _try,
+    _window_rect_from_state,
+    _window_under_mouse,
+    _window_workspace,
+)
+from oma_use_recorder import get_active_recorder  # noqa: E402
+from oma_use_runner import SafetyGuard, SafetyVerdict, load_safety_policy, load_vlm_config  # noqa: E402
+from oma_use_telemetry import log_event  # noqa: E402
+from oma_use_world import scrub_secrets  # noqa: E402
+
+_RUN_LOCK = threading.Lock()  # one hand on the real mouse at a time
+
+SYSTEM_PROMPT = """You control one Linux app window to carry out the user's goal. Each turn you get a picture of the window, what is known about it, your last steps with what they really did, and your notes. Reply with ONLY one JSON action object:
+{"action":"click","control":"Save","x":X,"y":Y,"why":"short"}   control is the name or label of what you press, exactly as it is written there
+{"action":"double_click","control":"Photos","x":X,"y":Y,"why":"short"}   opens a file or folder in most file managers
+{"action":"right_click","control":"notes.txt","x":X,"y":Y,"why":"short"}   opens its menu
+{"action":"type","text":"...","enter":true,"why":"short"}   types where the cursor is; enter presses Return after it. To type into another field add "control","x","y" to click it first, and "clear":true to replace its text
+{"action":"key","name":"ctrl+f","why":"short"}   one key or a combination of ctrl, alt, shift with one
+{"action":"scroll","direction":"down|up","x":X,"y":Y,"amount":5,"why":"short"}   over the list or panel at x,y; at most 15
+{"action":"drag","x1":X,"y1":Y,"x2":X,"y2":Y,"why":"short"}
+{"action":"wait","seconds":1,"why":"short"}
+{"action":"done","answer":"the full answer, or what is now on screen"}
+{"action":"cannot","reason":"what is missing"}
+What you scrolled past or closed is forgotten; only your notes stay. So start every reply with "note": the facts now on screen that the goal asks about, or "" if there is nothing new:
+{"note":"","action":"click","control":"Downloads","x":120,"y":340,"why":"open the folder"}
+Rules:
+- x and y run from 0 to 1000 across the picture, at the middle of what you mean. Take them from UI when it is listed there.
+- Do exactly what was asked and no more. A request for one step is done after one step that worked.
+- In a terminal, type the command with "enter":true. Read its output before you say done.
+- If something you tried did nothing, or hit something else than you meant, try something different.
+- Before done, check every part of the goal against the picture and your notes. Copy names and numbers exactly as shown.
+- Never type a password, PIN or code, and never press anything in a password or permission prompt: use cannot.
+- If the goal cannot be done in this app, use cannot and say why. Never press something else instead."""
+
+EFFECT_S = 0.7  # for an action to show in the window
+SLOW_EFFECT_S = 1.6  # a single asked-for action gets this long before it counts as without effect
+HAND_PX = 24  # the mouse is this far from where we left it: a hand is on it
+HAND_RESTS_S = 0.4
+HAND_WAIT_S = 10.0
+AX_WAIT_S = 0.8
+UI_SHOWN = 70
+TYPE_CHUNK = 24  # characters that go out between two looks at the stop flag
+PICTURE_W = 1600
+
+_BACKDROP = re.compile(r"background|wallpaper|bar$|dock|notif|osd|oma-use|panel$", re.I)
+_TERMINAL = re.compile(r"foot|alacritty|kitty|ghostty|wezterm|konsole|xterm|tilix|ptyxis|terminal|^st(-256color)?$", re.I)
+_FILE_APP = re.compile(r"nautilus|thunar|dolphin|pcmanfm|nemo|caja|\bfiles\b", re.I)
+_CHAT_APP = re.compile(r"slack|discord|vesktop|signal|telegram|element|whatsapp|thunderbird|geary|evolution|teams|beeper|fractal", re.I)
+_AUTH_APP = re.compile(r"polkit|policykit|pinentry|gcr-prompter|ksshaskpass|ssh-askpass|kwallet|seahorse|keyring|hyprlock|swaylock|gtklock|"
+                       r"1password|bitwarden|keepass|enpass|proton-?pass|secrets", re.I)
+_AUTH_LAYER = re.compile(r"polkit|policykit|auth|(?<![a-z])lock|(hypr|sway|gtk|screen)-?lock|password|keyring|pinentry|askpass", re.I)
+_WEB_APP = re.compile(r"^[a-z-]+-[^\s]+__[^\s]*-[^\s]+$", re.I)
+_VAGUE_BUTTON = re.compile(r"^(ok|okay|yes|confirm|continue|accept|apply|proceed|allow|done|next|)$", re.I)
+_AUTH_TITLE = re.compile(r"authentication (is )?(required|needed)|^authenticate\b|unlock (login )?keyring|enter (your )?(passphrase|pin|password)\b", re.I)
+_PRIVILEGED = ("sudo", "su", "doas", "pkexec", "passwd", "run0", "login")
+_MUXERS = ("tmux", "screen", "zellij")
+_ALIASES = {
+    "file manager": _FILE_APP, "files": _FILE_APP, "terminal": _TERMINAL, "settings": re.compile(r"settings|control-?center|pavucontrol|systemsettings", re.I),
+    "calculator": re.compile(r"calc", re.I), "text editor": re.compile(r"text-?editor|gedit|kate|mousepad|omawrite", re.I),
+}
+_DULL_WORDS = frozenset({"org", "com", "net", "dev", "app", "gnome", "kde", "desktop", "linux", "window", "client", "github", "io", "code", "electron", "browser", "chrome", "chromium", "brave", "default"})
+_NUMBERS = {w: i for i, w in enumerate("one two three four five six seven eight nine ten".split(), 1)}
+_TO_WORKSPACE = re.compile(r"^(?:please\s+)?(?:switch|go|move|jump|change|take me)\s+(?:over\s+)?to\s+(?:the\s+)?(?:workspace|desktop)\s+(?:number\s+)?(\d{1,2}|" + "|".join(_NUMBERS) + r")$", re.I)
+_CLOSE_WINDOW = re.compile(r"^(?:please\s+)?(?:close|quit|exit)\s+(?:this|the|that|the current)\s+(?:window|app|application)$", re.I)
+
+
+class _HandOn(Exception):
+    """The person is using the mouse or keyboard."""
+
+
+class _LookAgain(Exception):
+    """The window is not as it was in the picture any more, so nothing was done."""
+
+
+# ---------- which window ----------
+
+def _app(win: dict[str, Any]) -> str:
+    return str(win.get("class") or win.get("app_id") or "")
+
+
+def _app_name(win: dict[str, Any]) -> str:
+    """The class, and for a web app its title, because the class only has the site."""
+    return f"{_app(win)} {win.get('title')}" if _WEB_APP.match(_app(win)) else _app(win)
+
+
+def _shows_pages(win: dict[str, Any]) -> bool:
+    """A browser window. One that is a single web app, without tabs or an address bar (class chrome-<site>__-Default), is an app like any other."""
+    return _is_browser_window(win) and not _WEB_APP.match(_app(win))
+
+
+def is_auth_window(win: dict[str, Any]) -> bool:
+    return bool(_AUTH_APP.search(_app(win)) or not _TERMINAL.search(_app(win)) and _AUTH_TITLE.search(str(win.get("title") or "")))
+
+
+def _in_view(live_state: dict[str, Any]) -> list[dict[str, Any]]:
+    """Windows on the workspaces that are shown, without those a full-screen window lies over."""
+    shown = {m.get("activeWorkspace") for m in live_state.get("monitors") or [] if isinstance(m, dict)}
+    wins = [w for w in live_state.get("windows") or [] if isinstance(w, dict) and _window_rect_from_state(w) and (w.get("focused") or _window_workspace(w) in shown)]
+    full = {_window_workspace(w) for w in wins if w.get("fullscreen")}
+    return [w for w in wins if w.get("fullscreen") or w.get("floating") or _window_workspace(w) not in full]
+
+
+def _said(goal: str, win: dict[str, Any]) -> bool:
+    """Whether the request names this window's app."""
+    text = " ".join(re.sub(r"[^a-z0-9\s]", " ", goal.lower()).split())
+    for word in re.split(r"[^a-z0-9]+", _app(win).lower()):
+        if len(word) >= 4 and word not in _DULL_WORDS and re.search(rf"\b{re.escape(word)}\b", text):
+            return True
+    return any(rx.search(_app_name(win)) and re.search(rf"\b(?:in|on|from|inside|using|with|to|the)\s+(?:the\s+|my\s+)?{name}\b(?!\s+(?:tab|page|link|button|menu)\b)", text)
+               for name, rx in _ALIASES.items())
+
+
+def pick_window(
+    goal: str, live_state: dict[str, Any] | None, pointer_target: dict[str, Any] | None = None, tab_match: dict[str, Any] | None = None, follow_up: bool = False,
+) -> dict[str, Any] | None:
+    """The native window a request is for, or None when it belongs to the browser or to nothing.
+
+    tab_match is what the browser lane found. That lane never touches the mouse, so it keeps every request that may be
+    its own: a browser window with the focus or the mouse on it, and one in view while a terminal has the focus or while
+    the person has not moved on since it was driven (follow_up). A native app wins when no page is in view, when the
+    request names it, or when both focus and mouse are on it.
+    """
+    state = live_state or {}
+    wins = _in_view(state)
+    ours = str(((tab_match or {}).get("window") or {}).get("address") or "")  # a web app the browser lane can reach stays there
+    native = [w for w in wins if not _shows_pages(w) and str(w.get("address")) != ours and not _app(w).startswith("dev.omause")]
+    focused = next((w for w in wins if w.get("focused")), None)
+    at = str((pointer_target or {}).get("address") or "")
+    hovered = next((w for w in wins if at and str(w.get("address")) == at), None) or _window_under_mouse({**state, "windows": wins}, set())
+    front = focused or hovered
+    if front is None and not native:
+        return None
+    named = next((w for w in sorted(native, key=lambda w: (w is not focused, w is not hovered)) if _said(goal, w)), None)
+    if tab_match is not None:
+        page = tab_match.get("window")
+        if page is None:  # it is not known which window shows it
+            return named
+        page_seen = any(str(w.get("address")) == str(page.get("address")) for w in wins)
+        if named is not None:
+            return named
+        if tab_match.get("named"):
+            return None
+        if page_seen and (front is None or _TERMINAL.search(_app(front))
+                          or follow_up or hovered is not None and hovered is not focused):
+            return None
+    elif named is not None:
+        return named
+    return front if any(front is w for w in native) else None
+
+
+def window_match(win: dict[str, Any], live_state: dict[str, Any] | None) -> dict[str, Any]:
+    """The same facts about a window that the browser lane gives about a tab."""
+    rect = _window_rect_from_state(win)
+    return {"window": win, "window_rect": rect, "title": str(win.get("title") or _app(win)), "url": "", "screen_label": _screen_label_for_rect(rect, live_state)}
+
+
+def desktop_command(*said: str) -> tuple[str, str] | None:
+    """A request that is for the desktop itself and needs no model: ("workspace", "3") or ("close", "")."""
+    for text in said:
+        clean = " ".join(re.sub(r"[.,!?]", " ", text or "").split())
+        m = _TO_WORKSPACE.match(clean)
+        if m:
+            return "workspace", str(_NUMBERS.get(m.group(1).lower(), m.group(1)))
+        if _CLOSE_WINDOW.match(clean):
+            return "close", ""
+    return None
+
+
+# ---------- terminals ----------
+
+def _processes() -> dict[int, tuple[str, int, int, int, int]]:
+    """pid: (name, parent, process group, terminal, the terminal's foreground group)"""
+    out = {}
+    for name in os.listdir("/proc"):
+        if name.isdigit():
+            try:
+                with open(f"/proc/{name}/stat", encoding="utf-8", errors="replace") as fh:
+                    head, _, tail = fh.read().rpartition(")")
+                f = tail.split()
+                out[int(name)] = (head.partition("(")[2], int(f[1]), int(f[2]), int(f[4]), int(f[5]))
+            except (OSError, ValueError, IndexError):
+                pass
+    return out
+
+
+def _echo_off(path: str) -> bool:
+    """Whether a program reads a line there without showing it, as password prompts do. A shell's own line editor reads single keys instead."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        flags = termios.tcgetattr(fd)[3]
+        return bool(flags & termios.ICANON) and not flags & termios.ECHO
+    except termios.error:
+        return False
+    finally:
+        os.close(fd)
+
+
+def terminal_prompt(pid: int, processes: Callable[[], dict[int, tuple[str, int, int, int, int]]] = _processes) -> str:
+    """What waits for typing in the terminals of a window's process: "password", "privilege" (sudo and the like is running), or ""."""
+    if pid <= 1:
+        return ""
+    procs = processes()
+    kids: dict[int, list[int]] = {}
+    for p, row in procs.items():
+        kids.setdefault(row[1], []).append(p)
+    mine, todo = set(), [pid]
+    while todo:
+        p = todo.pop()
+        if p not in mine:
+            mine.add(p)
+            todo += kids.get(p, [])
+    ttys = {procs[p][3] for p in mine if p in procs and procs[p][3] >> 8 & 0xfff in range(136, 144)}
+    front = [(p, row) for p, row in procs.items() if row[3] in ttys and row[2] == row[4]]
+    paths = {f"/dev/pts/{(t & 0xff) | (t >> 12 & 0xfff00)}" for t in ttys}
+    if any(row[0].startswith(_MUXERS) for _, row in front):  # what it shows runs in terminals of its server
+        paths |= {f"/dev/pts/{n}" for n in _try(lambda: os.listdir("/dev/pts")) or [] if n.isdigit()}
+        front = [(p, row) for p, row in procs.items() if row[3] and row[2] == row[4]]
+    asking = [p for p, row in front if row[0] in _PRIVILEGED]
+    if any(map(_echo_off, sorted(paths))) or any(p not in kids for p in asking):  # sudo starts the command only after the password
+        return "password"
+    return "privilege" if asking else ""
+
+
+# ---------- the picture ----------
+
+def _changed_spot(before: bytes, after: bytes) -> tuple[int, int, int, int] | None:
+    """Where two pictures differ, 0 to 1000 across, or None. A blinking text cursor is no difference."""
+    if not before or not after or before == after:
+        return None
+    try:
+        from PIL import Image, ImageChops
+        a, b = (Image.open(io.BytesIO(x)).convert("L") for x in (before, after))
+    except Exception:
+        return (0, 0, 1000, 1000)
+    if a.size != b.size:
+        return (0, 0, 1000, 1000)
+    diff = ImageChops.difference(a, b).point(lambda v: 255 if v > 40 else 0)
+    box = diff.getbbox()
+    if box is None or diff.histogram()[255] < 12 or box[2] - box[0] <= 4 and box[3] - box[1] <= 48:
+        return None
+    w, h = a.size
+    return (box[0] * 1000 // w, box[1] * 1000 // h, box[2] * 1000 // w, box[3] * 1000 // h)
+
+
+def _has_pil() -> bool:
+    try:
+        import PIL.Image  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+class NativeVlmClient(LiveCuaVlmClient):
+    text_only = False
+    system_prompt = SYSTEM_PROMPT
+
+
+def _prompt(goal: str, step: int, max_steps: int, win: dict[str, Any], items: list[dict[str, Any]], rect: tuple[int, int, int, int],
+            steps: list[list[str]], notes: list[str], *hints: str) -> str:
+    x0, y0, w, h = rect
+
+    def at(it: dict[str, Any]) -> str:
+        return "" if not it.get("placed", True) else f"({max(0, min(1000, round((it['cx'] - x0) * 1000 / w)))},{max(0, min(1000, round((it['cy'] - y0) * 1000 / h)))})"
+
+    lines = [f"Goal: {goal}", f"Turn {step} of {max_steps} | Today: {time.strftime('%A %-d %B %Y')}",
+             f"Window: {scrub_secrets(win.get('title'))[:120]} | App: {_app(win)} | {w}x{h}"]
+    lines.append("Your last steps:\n" + "\n".join(map(": ".join, steps[-STEPS_SHOWN:])) if steps else "Your last steps: none yet")
+    if notes:
+        lines.append("Your notes:\n" + "\n".join(f"- {n}" for n in notes))
+    lines += filter(None, hints)
+    if items:
+        lines.append("UI: " + " | ".join(f"[{it.get('role')}]{scrub_secrets(it.get('name'))[:60]}{at(it)}{' (has the cursor)' if it.get('focused') else ''}" for it in items[:UI_SHOWN]))
+    return "\n".join(lines)
+
+
+# ---------- the loop ----------
+
+def run_live_native_goal(
+    goal: str,
+    match: dict[str, Any] | None,
+    *,
+    rpc_fn: Callable[[str, dict[str, Any]], dict[str, Any]],
+    target: str = "live",
+    command: tuple[str, str] | None = None,
+    allow_categories: list[str] | None = None,
+    max_steps: int = 24,
+    cancel_event: threading.Event | None = None,
+    on_status: Callable[[str], None] | None = None,
+    on_phase: Callable[[str], None] | None = None,
+    clocks: Any = None,
+    approval_fn: Callable[[dict[str, Any]], str] | None = None,
+    safety_mode_fn: Callable[[], str] | None = None,
+    step_count: int = 0,
+    step_delay_fn: Callable[[], int] | None = None,
+    on_action: Callable[[dict[str, Any]], None] | None = None,
+    recent_turns_fn: Callable[[], str] | None = None,
+    vlm_client: Any = None,
+    recorder: Any = None,
+    prompt_fn: Callable[[int], str] = terminal_prompt,
+) -> dict[str, Any]:
+    """Drive the native window in match (see window_match). The arguments mean the same as in run_live_cdp_goal.
+
+    command is what desktop_command() found: it is carried out without a model, and needs no window.
+    target "bg:<session>" drives a hidden display instead; nobody's hand is there to give way to.
+    With step_count, the asked-for action goes out exactly that often: one without a visible effect ends the run rather
+    than being tried again, because in a native app the effect may only be out of sight.
+    """
+    t_start, cfg = time.monotonic(), load_vlm_config()
+    url, model, key, effort = _resolve_live_vlm_endpoint(cfg)
+    if step_count > 0:
+        effort = cfg.live_step_thinking
+        max_steps = min(max_steps, step_count + 3)
+    if not url and vlm_client is None and command is None:
+        return {"ok": False, "status": "no_vlm_configured", "error": "No VLM endpoint configured"}
+    vlm = vlm_client or NativeVlmClient(base_url=url, model=model, api_key=key, max_tokens=cfg.live_max_tokens,
+                                        timeout_s=min(float(cfg.timeout_s or 45.0), 30.0) if effort == "none" else 60.0, reasoning_effort=effort)
+    real_vlm, live = isinstance(vlm, LiveCuaVlmClient), not target.startswith("bg:")
+    stop, hand = cancel_event or threading.Event(), threading.Event()
+    rec = recorder if recorder is not None else get_active_recorder()
+    policy = load_safety_policy()
+    win: dict[str, Any] = dict((match or {}).get("window") or {})
+    rect = (match or {}).get("window_rect") or (0, 0, 1, 1)  # the part of the window that is in the picture, on the desktop
+    title, app = str(win.get("title") or ""), _app(win)
+    state: dict[str, Any] = {}
+    known: set[str] = set()  # windows there were when our last input went out
+    over: set[str] | None = None  # what lay over the windows when we began
+    mouse: tuple[int, int] | None = None  # where it was when we last looked, or where we put it
+    sent = 0
+    image, items, lines_seen = b"", [], None
+    ax_on = True
+    history: list[dict[str, Any]] = []
+    steps: list[list[str]] = []
+    notes: list[str] = []
+    typed = ""  # since the last Return: "su" and "do" typed one after the other are still sudo
+    steps_done, told_early, on_the_way = 0, False, False
+    lacks, report, sent_back, unread = "", "", 0, 0
+    finished = threading.Event()
+
+    # ---- the person comes first ----
+    def go_on() -> None:
+        if stop.is_set():
+            raise _Stopped()
+        if hand.is_set():
+            raise _HandOn()
+
+    def rpc(method: str, **params: Any) -> dict[str, Any]:
+        got = rpc_fn(method, {"target": target, **params})
+        return got if isinstance(got, dict) else {}
+
+    def cursor() -> tuple[int, int] | None:
+        c = state.get("cursor")
+        return (int(c["x"]), int(c["y"])) if isinstance(c, dict) and c.get("x") is not None and c.get("y") is not None else None
+
+    def moved() -> bool:
+        now = cursor()
+        return now is not None and mouse is not None and max(abs(now[0] - mouse[0]), abs(now[1] - mouse[1])) >= HAND_PX
+
+    def refresh() -> dict[str, Any] | None:
+        """Read the desktop again; the focused window."""
+        nonlocal state
+        got = rpc("state", fresh=True)
+        if not got.get("ok") or not isinstance(got.get("windows"), list):
+            raise RuntimeError("The desktop did not say which windows there are")
+        state = got
+        return next((w for w in state["windows"] if w.get("focused")), None)
+
+    def refuse(category: str, reason: str, **more: Any) -> None:
+        if rec is not None and category in ("auth", "financial", "privilege"):
+            _try(lambda: rec.pause_video_sensitive(reason=f"safety_{category}"))
+        _append_live_log(f"NATIVE_SAFETY_PAUSED cat={category} reason={reason}")
+        raise _End("blocked_safety", reason, category=category, reason=reason, **more)
+
+    def no_prompt_open(front: dict[str, Any] | None) -> None:
+        """Never look at, or act beside, a window or layer that asks who you are."""
+        for w in filter(None, (front, win)):
+            if is_auth_window(w):
+                refuse("auth", f"A sign-in or password window is in front ({_app(w)}). That one is yours to answer")
+        lock = next((n for n in state.get("layers") or [] if _AUTH_LAYER.search(n) and not _BACKDROP.search(n)), "")
+        if lock:
+            refuse("auth", f"A sign-in or lock prompt is open ({lock}). That one is yours to answer")
+
+    def lying_over() -> list[dict[str, Any]]:
+        """Floating windows of other apps on top of ours."""
+        if win.get("floating") or win.get("fullscreen"):
+            return []
+        return [w for w in state.get("windows") or [] if w.get("floating") and w.get("pid") != win.get("pid") and _window_workspace(w) == _window_workspace(win)]
+
+    def act_now(needs_keys: bool = False, at: tuple[int, int] | None = None) -> None:
+        """Last look before an input goes out."""
+        go_on()
+        front = refresh()
+        no_prompt_open(front)
+        if moved():
+            raise _HandOn()
+        if over is not None and any(n not in over and not _BACKDROP.search(n) for n in state.get("layers") or []):
+            raise _End("yielded", "A menu or prompt opened over the window, so I stopped")
+        if front is not None and front.get("address") != win.get("address") or front is None and needs_keys:
+            raise _LookAgain("another window is in front")  # look() decides whether it is ours
+        mine = next((w for w in state["windows"] if w.get("address") == win.get("address")), None)
+        if mine is None or _visible(mine) != rect:
+            raise _LookAgain("the window moved")
+        for w in lying_over() if at is not None else []:
+            r = _window_rect_from_state(w)
+            if r and r[0] <= at[0] < r[0] + r[2] and r[1] <= at[1] < r[1] + r[3]:
+                raise _LookAgain("another app's window lies over that spot, which you can not use")
+        go_on()
+        if clocks is not None:
+            clocks.mark("action")
+
+    def send(method: str, **params: Any) -> None:
+        """One input. Call act_now first."""
+        nonlocal sent, mouse, known
+        known = {str(w.get("address")) for w in state.get("windows") or []}
+        go_on()
+        got = rpc(method, **params)
+        if not got.get("ok"):
+            go_on()
+            if got.get("error") == "input.nack":
+                raise _HandOn()
+            raise RuntimeError(f"{method} was not carried out: {got.get('detail') or got.get('error') or 'no answer'}"[:160])
+        sent += 1
+        at = (params.get("x2", params.get("x")), params.get("y2", params.get("y")))
+        if at[0] is not None:
+            mouse = (int(at[0]), int(at[1]))
+
+    def _visible(w: dict[str, Any]) -> tuple[int, int, int, int]:
+        """The part of a window that lies on its monitor."""
+        x, y, ww, wh = _window_rect_from_state(w) or (0, 0, 1, 1)
+        for m in state.get("monitors") or []:
+            scale = float(m.get("scale") or 1.0)
+            mw, mh = round(m["width"] / scale), round(m["height"] / scale)
+            if int(m.get("transform") or 0) % 2:
+                mw, mh = mh, mw
+            if m["x"] <= x + ww / 2 < m["x"] + mw and m["y"] <= y + wh / 2 < m["y"] + mh:
+                left, top = max(x, m["x"]), max(y, m["y"])
+                return left, top, max(1, min(x + ww, m["x"] + mw) - left), max(1, min(y + wh, m["y"] + mh) - top)
+        return x, y, ww, wh
+
+    def dispatch(lua: str, plain: str, sway: str) -> bool:
+        go_on()
+        got = rpc("dispatch", commands=[lua if live else sway])
+        return bool(got.get("ok")) or live and bool(rpc("dispatch", commands=[plain]).get("ok"))
+
+    def focus(address: str) -> None:
+        dispatch(f'hl.dsp.focus({{ window = "address:{address}" }})', f"focuswindow address:{address}", f"[con_id={address}] focus")
+
+    def let_rest() -> None:
+        """Nothing was sent yet, so a moving mouse is no fight: wait until the hand rests."""
+        nonlocal mouse
+        until, still_since = time.monotonic() + HAND_WAIT_S, time.monotonic()
+        refresh()
+        mouse = cursor()
+        while time.monotonic() - still_since < HAND_RESTS_S:
+            if stop.wait(0.05):
+                raise _Stopped()
+            if time.monotonic() > until:
+                raise _End("yielded", "You were using the mouse, so I did nothing. Ask again when you are ready")
+            refresh()
+            if cursor() != mouse:
+                mouse, still_since = cursor(), time.monotonic()
+        hand.clear()
+        rpc("preempt.arm")
+
+    def watch() -> None:
+        """While the model thinks: a stop or a hand on the mouse hangs up on it."""
+        n, hang_up = 0, getattr(vlm, "abandon", lambda: None)
+        while not finished.wait(0.05):
+            if stop.is_set():
+                hang_up()
+                return
+            n += 1
+            if n % 2:
+                for ev in (_try(lambda: rpc("events.poll")) or {}).get("events") or []:
+                    if re.match(r"physical|double_esc", str(ev.get("reason") or "")):
+                        _append_live_log(f"NATIVE_HAND_ON {ev.get('reason')}")
+                        hand.set()
+                        if sent:
+                            hang_up()
+                            return
+
+    def closed() -> _End:
+        """Our window is gone. That is only a success when it was asked for."""
+        said = f"The window closed: {scrub_secrets(title)[:80]}"
+        fits = steps_done >= step_count > 0 or (asked_for(f"{steps[-1][1] if steps else ''}; {said}", "") if sent else False)
+        return _End("done", said) if fits else _End("window_gone", f"{said}, before I was finished" if sent else "That window is gone")
+
+    # ---- look ----
+    def shoot() -> bytes:
+        fd, path = tempfile.mkstemp(suffix=".jpg", prefix="oma-use-native.", dir=os.environ.get("XDG_RUNTIME_DIR") or None)
+        os.close(fd)
+        try:
+            got = rpc("capture", region=list(rect), out_path=path, scale_width=max(PICTURE_W, int(cfg.vision_max_width or 0)), jpeg_quality=80)
+            if not got.get("ok") or not got.get("region"):
+                raise RuntimeError(f"No picture of the window: {got.get('detail') or got.get('error') or 'restart oma-used, it is an older version'}"[:160])
+            with open(path, "rb") as fh:
+                raw = fh.read()
+        finally:
+            os.unlink(path)
+        secret = [[it["box"][0] - rect[0], it["box"][1] - rect[1], it["box"][2], it["box"][3]] for it in items if "password" in str(it.get("raw_role") or it.get("role"))]
+        if secret and rec is not None:
+            _try(lambda: rec.pause_video_sensitive(reason="secret_field_visible"))
+        over_it = [[r[0] - rect[0], r[1] - rect[1], r[2], r[3]] for w in lying_over() if (r := _window_rect_from_state(w))]
+        return _mask_secret_pixels(raw, secret + (over_it if _has_pil() else []), rect[2], rect[3], quality=80)  # nothing of another app is looked at
+
+    def read_ui() -> None:
+        """What AT-SPI2 knows about the window. Many apps say nothing; one that takes too long is not asked again."""
+        nonlocal items, lines_seen, ax_on
+        got: dict[str, Any] = {}
+        if ax_on:
+            def ask() -> None:
+                got.update(_try(lambda: rpc("ax.tree", window=title or app, limit=150)) or {})
+            t = threading.Thread(target=ask, name="oma-native-ax", daemon=True)
+            t.start()
+            t.join(AX_WAIT_S)
+            ax_on = bool(got.get("ok"))
+        x, y, w, h = rect
+        items = [it for it in got.get("items") or [] if x <= it.get("cx", -1) < x + w and y <= it.get("cy", -1) < y + h and str(it.get("window_id")) in ("None", str(win.get("address")))]
+        corner = [it for it in items if abs(it["box"][0] - x) <= 1 and abs(it["box"][1] - y) <= 1]
+        for it in corner if len(corner) > 1 else []:  # the app does not say where its controls are
+            it["placed"] = False
+        lines_seen = [f"{it.get('role')} {it.get('name')}" for it in items] if items else None
+
+    def look() -> None:
+        nonlocal image, win, rect, title, app, mouse, over, known
+        front = refresh()
+        no_prompt_open(front)
+        mine = next((w for w in state["windows"] if w.get("address") == win.get("address")), None)
+        if front is not None and front.get("address") != win.get("address"):
+            if not steps and mine is not None and sent == 0 and over is None:  # the mouse was on it, the focus was not
+                focus(str(win["address"]))
+                front = refresh()
+            elif not sent or _shows_pages(front) or str(front.get("address")) in known and front.get("pid") != win.get("pid"):
+                if mine is None and sent:
+                    raise closed()
+                raise _End("yielded", "Another window came to the front, so I stopped")
+            else:
+                mine = front  # a dialog, or what our last action opened
+        elif mine is None:
+            raise closed()
+        assert mine is not None
+        win, rect, title, app = mine, _visible(mine), str(mine.get("title") or ""), _app(mine)
+        if over is None:
+            over, known = set(state.get("layers") or []), {str(w.get("address")) for w in state["windows"]}
+        if moved() and sent:
+            raise _HandOn()
+        mouse = cursor() or mouse
+        read_ui()
+        if live and (_try(lambda: rpc("annotate.clear", id="oma-voice")) or {}).get("cleared"):  # our own note may lie on the window
+            stop.wait(0.05)
+        image = shoot()
+
+    def settle(longest: float) -> str:
+        """Wait until the window stands still after an action, or longest. What changed, or ""."""
+        nonlocal image
+        start, end, last, spot = image, time.monotonic() + longest, b"", None
+        stop.wait(0.12)
+        while True:
+            go_on()
+            front = refresh()
+            no_prompt_open(front)
+            if front is not None and front.get("address") != win.get("address"):
+                return f"now in front: {scrub_secrets(front.get('title'))[:80] or _app(front)}"
+            mine = next((w for w in state["windows"] if w.get("address") == win.get("address")), None)
+            if mine is None:
+                return "the window closed"
+            if str(mine.get("title") or "") != title:
+                return f"the title became {scrub_secrets(mine.get('title'))[:80]!r}"
+            now = shoot()
+            spot = _changed_spot(start, now)
+            if spot and last and not _changed_spot(last, now) or time.monotonic() >= end:
+                break
+            last = now
+            stop.wait(0.05)
+        image = now
+        if not spot:
+            return ""
+        before = lines_seen
+        read_ui()
+        told = _describe_change(_changed_lines(before, lines_seen, set()))
+        return told or f"the picture changed between ({spot[0]},{spot[1]}) and ({spot[2]},{spot[3]})"
+
+    # ---- safety ----
+    def mode() -> str:
+        return safety_mode_fn() if safety_mode_fn is not None else "ask"
+
+    def at_point(x: int, y: int) -> dict[str, Any] | None:
+        hit = [it for it in items if it.get("placed", True) and it["box"][0] <= x < it["box"][0] + it["box"][2] and it["box"][1] <= y < it["box"][1] + it["box"][3]]
+        return min(hit, key=lambda it: it["box"][2] * it["box"][3], default=None)
+
+    def checks(a: dict[str, Any], kind: str, el: dict[str, Any] | None) -> list[tuple[dict[str, Any], dict[str, Any] | None]]:
+        """What the rules are asked about: the action itself, and what it amounts to in this kind of app."""
+        said = str(a.get("control") or (el or {}).get("name") or "").strip()
+        # "OK" does not say what it does; what the window asks and why the model presses it do
+        label = {"name": " ".join([said, str(a.get("why") or ""), title, *(str(it.get("name")) for it in items if it.get("role") in ("label", "heading", "alert"))]) if _VAGUE_BUTTON.match(said) else said}
+        out: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
+        if a.get("x") is not None and kind != "scroll":
+            out += [({"action": "click"}, el), ({"action": "click"}, label)]
+            if _FILE_APP.search(_app_name(win)) and re.search(r"\b(trash|bin|remove)\b", said, re.I):
+                out.append(({"action": "click"}, {"name": "delete"}))
+        if kind == "type":
+            field = el or next((it for it in items if it.get("focused")), None) or next((it for it in items if "password" in str(it.get("role"))), None)
+            out += [({"action": "type", "text": typed + str(a.get("text") or "")}, {**(field or {}), "name": f"{label['name']} {(field or {}).get('name') or ''}".strip()})]
+        returns = kind == "type" and a.get("enter") or kind == "key" and re.search(r"(^|\+)(return|enter|kp_enter)$", str(a.get("combo")), re.I)
+        if returns:
+            out.append(({"action": "key", "combo": "Return"}, None))
+            if _CHAT_APP.search(_app_name(win)):
+                out.append(({"action": "click"}, {"name": "send"}))
+        if kind == "key":
+            focused_on = next((it for it in items if it.get("focused")), None)
+            if re.search(r"(^|\+)(return|enter|space)$", str(a.get("combo")), re.I) and focused_on:
+                out.append(({"action": "click"}, focused_on))
+            if len(str(a.get("combo"))) == 1:
+                out.append(({"action": "type", "text": typed + str(a["combo"])}, focused_on))
+            if re.search(r"(^|\+)(delete|del)$", str(a.get("combo")), re.I) and _FILE_APP.search(_app_name(win)):
+                out.append(({"action": "click"}, {"name": "delete"}))
+        return out
+
+    def verdict(a: dict[str, Any], kind: str, el: dict[str, Any] | None) -> SafetyVerdict | None:
+        allows = list(allow_categories or []) + ([c for c in _AUTO_CATEGORIES if policy.modes.get(c) != "deny"] if mode() == "auto" else [])
+        guard = SafetyGuard(policy=policy, allow_categories=allows)
+        for action, on in checks(a, kind, el):
+            v = guard.check(action, target_element=on, window_title=title, window_app=app)
+            if not v.allowed:
+                return v
+        return None
+
+    def no_password_prompt(kind: str, approved: bool) -> SafetyVerdict | None:
+        if kind not in ("type", "key"):
+            return None
+        waits = prompt_fn(int(win.get("pid") or 0))
+        if waits == "password":
+            refuse("auth", "The terminal asks for a password. That one is yours to type")
+        return SafetyVerdict(False, "privilege", "typing into a program that runs as root") if waits and not approved else None
+
+    def ask_person(v: SafetyVerdict, kind: str, label: str, at: tuple[int, int] | None) -> None:
+        """Pause on a stopped action. Returns only when a person allowed it."""
+        nonlocal mouse
+        if approval_fn is None or mode() == "read_only" or policy.modes.get(v.category) == "deny":
+            refuse(v.category, v.reason)
+        if rec is not None and v.category in ("auth", "financial", "privilege"):
+            _try(lambda: rec.pause_video_sensitive(reason=f"safety_{v.category}"))
+        rpc("preempt.disarm")  # the answer may well be a click
+        _append_live_log(f"NATIVE_SAFETY_WAIT cat={v.category} app={app}")
+        gate = approval_fn({"category": v.category, "domain": "", "where": title[:40] or app, "action": "click" if kind.endswith("click") else kind, "label": label, "can_always": False})
+        _append_live_log(f"NATIVE_SAFETY_ANSWER cat={v.category} answer={gate}")
+        if gate == "cancel":
+            raise _Stopped()
+        if gate not in ("once", "always") or mode() == "read_only":
+            refuse(v.category, v.reason, gate=gate)
+        let_rest()
+        if (refresh() or {}).get("address") != win.get("address"):
+            focus(str(win.get("address")))
+            stop.wait(0.1)
+        refresh()
+        mouse = cursor() or mouse
+        spot = _changed_spot(image, shoot()) if at is not None else None
+        if spot and at and spot[0] <= at[0] <= spot[2] and spot[1] <= at[1] <= spot[3]:
+            raise _LookAgain("what is there changed while you were asked")  # the approval covers what the person was shown
+
+    # ---- one action ----
+    def tell(fn: Callable[..., Any] | None, *args: Any) -> None:
+        if fn is not None:
+            _try(lambda: fn(*args))
+
+    def did(kind: str, label: str = "", a: dict[str, Any] | None = None, **more: Any) -> None:
+        at = {} if not a or a.get("x") is None else {"x": round((a["x"] - rect[0]) * 1000 / rect[2]), "y": round((a["y"] - rect[1]) * 1000 / rect[3])}
+        tell(on_action, {"kind": kind, "label": label, "title": title, "url": "", **at, **more})
+
+    def press(combo: str) -> None:
+        act_now(needs_keys=True)
+        send("input.key", combo=combo)
+
+    def carry_out(a: dict[str, Any], kind: str, label: str) -> str:
+        """Do it. What was done, in words."""
+        nonlocal typed
+        x, y = a.get("x"), a.get("y")
+        if kind in ("click", "double_click", "right_click") or kind == "type" and x is not None:
+            act_now(at=(x, y))
+            if clocks is not None:
+                clocks.mark("pointer")
+            send("input.click", x=x, y=y, global_coords=True, button="right" if kind == "right_click" else "left", double=kind == "double_click")
+            did("click" if kind == "type" else kind, label, a)
+            typed = ""
+            if kind != "type":
+                return f"{ {'double_click': 'double-clicked', 'right_click': 'right-clicked'}.get(kind, 'clicked') } {label or 'there'}"
+            stop.wait(0.12)
+        if kind == "type":
+            text = str(a.get("text") or "")
+            if a.get("clear") is True and not _TERMINAL.search(app):
+                press("ctrl+a")
+                if not text:
+                    press("backspace")
+            for line in re.findall(r"[^\n]*\n|[^\n]+", text):
+                no_password_prompt("type", True)
+                for i in range(0, len(line), TYPE_CHUNK):
+                    act_now(needs_keys=True)
+                    send("input.type", text=line[i:i + TYPE_CHUNK])
+                typed = "" if line.endswith("\n") else typed + line
+            if a.get("enter"):
+                press("Return")
+                typed = ""
+            did("type", label)
+            return f"typed {scrub_secrets(text)[:60]!r}" + (" and pressed Return" if a.get("enter") else "")
+        if kind == "key":
+            combo = str(a["combo"])
+            press(combo)
+            typed = typed + combo if len(combo) == 1 else typed if combo.lower() == "space" else ""
+            did("key", key=combo)
+            return f"pressed {combo}"
+        if kind == "scroll":
+            act_now(at=(x, y))
+            send("input.move", x=x, y=y, global_coords=True)
+            act_now(at=(x, y))
+            n = int(a["amount"])
+            send("input.scroll", x=x, y=y, global_coords=True, notches=-n if a["direction"] == "up" else n)
+            did("scroll", direction=a["direction"])
+            return f"scrolled {a['direction']} {n}"
+        act_now(at=(a["x1"], a["y1"]))
+        send("input.drag", x1=a["x1"], y1=a["y1"], x2=a["x2"], y2=a["y2"], global_coords=True, steps=16)
+        did("drag")
+        return "dragged"
+
+    def understood(a: dict[str, Any]) -> tuple[dict[str, Any], str, str]:
+        """The action with desktop coordinates, its kind, and why it can not be done, if so."""
+        a = {**a, "action": str(a.get("action") or "").strip().lower()}
+        kind = {"click_type": "type", "doubleclick": "double_click", "press": "key", "refuse": "cannot"}.get(a["action"], a["action"])
+        a["action"] = kind
+        if "submit" in a and "enter" not in a:
+            a["enter"] = a["submit"]
+        for xk, yk in (("x", "y"), ("x1", "y1"), ("x2", "y2")):
+            if a.get(xk) is not None and a.get(yk) is not None:
+                a[xk], a[yk] = rect[0] + min(int(a[xk]), rect[2] - 1), rect[1] + min(int(a[yk]), rect[3] - 1)
+        if kind == "scroll":
+            a["direction"] = "up" if str(a.get("direction") or a.get("dir") or "down").lower() == "up" else "down"
+            try:
+                a["amount"] = max(1, min(15, abs(int(float(a.get("amount") or a.get("notches") or 5)))))
+            except (TypeError, ValueError):
+                a["amount"] = 5
+            if a.get("x") is None:
+                a["x"], a["y"] = rect[0] + rect[2] // 2, rect[1] + rect[3] // 2
+        if kind in ("click", "double_click", "right_click") and (a.get("_bad_xy") or a.get("x") is None) or kind == "type" and a.get("_bad_xy"):
+            return a, kind, "x and y must be plain numbers, so nothing was clicked"
+        if kind == "drag" and (a.get("_bad_xy") or a.get("x1") is None or a.get("x2") is None):
+            return a, kind, "x1, y1, x2 and y2 must be plain numbers, so nothing was dragged"
+        if kind == "key":
+            combo = str(a.get("name") or a.get("combo") or "").strip()
+            a.pop("name", None)
+            a["combo"] = combo
+            parts = [p.strip().lower() for p in combo.split("+") if p.strip()]
+            if not parts:
+                return a, kind, "say which key"
+            if any(p in ("super", "win", "meta", "logo", "cmd", "mod4") for p in parts) or {"ctrl", "alt"} <= set(parts) or "alt" in parts and "tab" in parts:
+                return a, kind, "that combination is for the desktop, not for this app, so it was not pressed"
+        if kind == "type" and not str(a.get("text") or "") and not a.get("enter") and not a.get("clear"):
+            return a, kind, "there was no text to type"
+        if kind not in ("click", "double_click", "right_click", "type", "key", "scroll", "drag", "wait", "done", "cannot"):
+            return a, kind, f"there is no action {kind[:20]!r}"
+        return a, kind, ""
+
+    def asked_for(outcome: str, why: str) -> bool:
+        try:
+            return vlm.carried_out(goal, outcome + (f" (its reason: {why})" if why else ""), step_count) if real_vlm else True
+        except Exception as exc:
+            go_on()
+            _append_live_log(f"ASKED_FOR_CHECK err={exc}")
+            return True
+
+    def run_command() -> None:
+        kind, arg = command or ("", "")
+        front = refresh()
+        no_prompt_open(front)
+        if mode() == "read_only":
+            refuse("read_only", "Read-only mode: did not change the desktop")
+        if kind == "workspace":
+            ok = dispatch(f'hl.dsp.focus({{ workspace = "{arg}" }})', f"workspace {arg}", f"workspace number {arg}")
+            raise _End("done", f"Workspace {arg}") if ok else _End("error", f"Could not go to workspace {arg}")
+        address = str(win.get("address") or "")
+        if not address:
+            raise _End("cannot", "No window is in front to close")
+        ok = dispatch(f'hl.dsp.window.close({{ window = "address:{address}" }})', f"closewindow address:{address}", f"[con_id={address}] kill")
+        end = time.monotonic() + 1.5
+        while ok and time.monotonic() < end and not stop.wait(0.05):
+            refresh()
+            if all(str(w.get("address")) != address for w in state["windows"]):
+                raise _End("done", f"Closed {title[:80] or app}")
+        go_on()
+        raise _End("no_change", f"Asked {app} to close, but it is still open. It may want an answer first") if ok else _End("error", "Could not close it")
+
+    end, run_id, locked = _End("error"), 0, False
+    try:
+        while not locked:
+            go_on()
+            locked = _RUN_LOCK.acquire(timeout=0.05)
+        go_on()
+        rpc("events.poll")  # what happened before is over
+        rpc("preempt.arm")
+        if command is not None:
+            run_command()
+        threading.Thread(target=watch, name="oma-native-watch", daemon=True).start()
+        with _no_focus_steal(live and bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"))):
+            _append_live_log(f"NATIVE_START model={model} thinking={effort} app={app} title={scrub_secrets(title)[:60]!r} goal={goal!r}")
+            if rec is not None:
+                run_id = _try(lambda: rec.begin_run(goal=goal, url=f"app:{app}", title=title, model=model)) or 0
+                if hasattr(rec, "follow_window"):
+                    _try(lambda: rec.follow_window(win))
+            recent = recent_turns_fn() if recent_turns_fn is not None else ""
+
+            for step in range(1, max(1, int(max_steps)) + 1):
+                go_on()
+                look()
+
+                # ---- ask ----
+                hints = [recent]
+                if step_count > 0:
+                    hints.append("Do exactly ONE action for this goal now" + (f" (time {steps_done + 1} of {step_count})" if step_count > 1 else "")
+                                 + ", without a note. If what it needs is not in this window, output cannot instead.")
+                if on_the_way:
+                    hints.append("Your last action was not yet what was asked for. Do that now, or output cannot if it does not exist here.")
+                if told_early:
+                    hints.append(f"Not done yet: {steps_done} of {step_count} actions have been carried out for this request. Output the next action, or cannot.")
+                if lacks:
+                    hints.append(f"NOT DONE YET: you said done, but this is still missing or wrong: {lacks}. Get it with an action now, or output done with everything asked for in answer.")
+                if step == max_steps > 1 and step_count <= 0:
+                    hints.append("This is your LAST turn: output done with everything you found, and say plainly what is not finished.")
+                hints.append(f"PrevResult: {steps[-1][1]}" if steps else "")
+                prompt = _prompt(goal, step, max_steps, win, items, rect, steps, notes, *hints)
+                tell(on_phase, "thinking")
+                try:
+                    raw = vlm.next_action(prompt_text=prompt, image_bytes=image, scr_w=rect[2], scr_h=rect[3])
+                except Exception as exc:
+                    go_on()
+                    unread += 1
+                    if not isinstance(exc, NoAction) or step_count > 0 or unread > 1:
+                        raise
+                    _append_live_log(f"NO_ACTION {exc}")
+                    steps.append([f"{step}. (nothing)", "your reply was no action: keep the note short and end with one action"])
+                    continue
+                unread = 0
+                if clocks is not None:
+                    clocks.mark("answer")
+                a, kind, wrong = understood(raw)
+                why = str(a.get("why") or "")[:90]
+                el = at_point(a["x"], a["y"]) if a.get("x") is not None else None
+                label = scrub_secrets(a.get("control") or (el or {}).get("name"))[:60]
+                secret = kind == "type" and "password" in str((el or next((it for it in items if it.get("focused")), None) or {}).get("role") or "")
+                shown = {**a, "text": "[hidden]", "_raw_vlm": "[hidden]", "note": ""} if secret else a
+                _take_note(notes, shown.get("note"))
+                said_text = str(shown.get("text") or "")
+                _append_live_log(f"NATIVE_STEP {step}/{max_steps} action={kind} x={a.get('x')} y={a.get('y')} key={a.get('combo')} text={scrub_secrets(said_text)[:32]!r} control={label!r} "
+                                 f"why={why!r} vlm_ms={a.get('_vlm_ms')} app={app}")
+                log_event("live_native.step", step=step, action=kind, x=a.get("x"), y=a.get("y"), text=scrub_secrets(said_text)[:40] or None, why=why or None,
+                          vlm_ms=a.get("_vlm_ms"), model=a.get("_model") or model, app=app)
+
+                def record(outcome: str) -> None:
+                    if rec is not None and run_id:
+                        _try(lambda: rec.record_step(run_id=run_id, step=step, url=f"app:{app}", vw=rect[2], vh=rect[3], prompt_text=prompt, raw_vlm=str(shown.get("_raw_vlm") or ""),
+                                                     action=shown, img_bytes=image, outcome=outcome))
+
+                # ---- end? ----
+                if kind == "cannot":
+                    said = str(a.get("reason") or a.get("why") or a.get("answer") or "it is not in this window").strip()
+                    record(f"cannot: {said}")
+                    raise _End("cannot", f"Can't do that here: {said}")
+                if kind == "done":
+                    said = str(a.get("answer") or a.get("summary") or f"Done in {title or app}")[:ANSWER_MAX]
+                    missing = ""
+                    if step_count > 0 and not told_early:
+                        told_early, missing = True, f"{steps_done} of {step_count} done"
+                    elif step_count <= 0 and real_vlm:
+                        try:
+                            _, missing = vlm.still_missing(goal, said, "\n".join(map(": ".join, steps[-10:])), f"{title} | {app} (a native app, not a web page)",
+                                                           " / ".join(lines_seen or [])[:6000], image, "\n".join(f"- {n}" for n in notes))
+                        except Exception as exc:
+                            go_on()
+                            _append_live_log(f"ANSWER_CHECK err={exc}")
+                    go_on()
+                    if not missing:
+                        record(f"done: {said[:80]}")
+                        raise _End("done", said)
+                    record(f"not done yet: {missing}")
+                    if step_count <= 0:
+                        lacks, report, sent_back = missing, said, sent_back + 1
+                        if sent_back > NOT_DONE_MAX:
+                            break
+                    history.append({"step": step, "action": shown, "result": {"ok": False, "changed": False}})
+                    steps.append([f"{step}. done", f"not accepted, still missing: {missing}"])
+                    continue
+
+                # ---- allowed? then act ----
+                acted_at, changed, out, outcome = time.monotonic(), "", 0, ""
+                if on_status is not None:
+                    tell(on_status, f"{title[:32]} — {why or kind}")
+                tell(on_phase, "acting")
+                before = sent
+                if wrong:
+                    outcome = f"NO_CHANGE ({wrong})"
+                elif kind == "wait":
+                    stop.wait(max(0.3, min(15.0, float(a.get("seconds") or 1.0))))
+                    outcome = "waited"
+                else:
+                    if mode() == "read_only" and kind != "scroll":
+                        refuse("read_only", f"Read-only mode: did not {kind.replace('_', ' ')}")
+                    try:
+                        go_on()
+                        v = no_password_prompt(kind, False) or verdict(a, kind, el)
+                        if v is not None:
+                            ask_person(v, kind, label or (title[:40] if kind in ("type", "key") else ""),
+                                       None if a.get("x") is None else ((a["x"] - rect[0]) * 1000 // rect[2], (a["y"] - rect[1]) * 1000 // rect[3]))
+                            no_password_prompt(kind, True)
+                        outcome = carry_out(a, kind, label)
+                        changed = settle(SLOW_EFFECT_S if step_count > 0 else EFFECT_S)
+                    except _LookAgain as exc:
+                        outcome = f"NO_CHANGE ({exc}, so {'only part of it was done' if sent > before else 'nothing was done'}; look again)"
+                    except _HandOn:
+                        if sent:
+                            raise
+                        let_rest()
+                        outcome = "NO_CHANGE (the person was using the mouse, so nothing was done; look again)"
+                    out = sent - before
+                    if out and "NO_CHANGE" not in outcome:
+                        outcome += f" changed: {changed}" if changed else " -> NO_CHANGE that can be seen"
+                record(outcome)
+                history.append({"step": step, "action": shown, "result": {"ok": True, "changed": bool(changed)}})
+                steps.append([f"{step}. {kind}{f' {label!r}' if label else ''}{f' ({why})' if why else ''}", outcome])
+                if step_count > 0 and out:
+                    plain = outcome.split(" changed: ")[0].split(" -> ")[0]
+                    its_own = asked_for(plain, why)
+                    if its_own and not changed:
+                        raise _End("no_change", f"I {plain}, but nothing changed that I can see")
+                    if its_own:
+                        steps_done, on_the_way = steps_done + 1, False
+                        if steps_done >= step_count:
+                            raise _End("done", plain, ended_by="step_count")
+                    else:
+                        on_the_way = True
+                while step < max_steps and step_delay_fn is not None and not stop.is_set():
+                    left = acted_at + max(0, min(2500, int(step_delay_fn()))) / 1000.0 - time.monotonic()
+                    if left <= 0:
+                        break
+                    stop.wait(min(left, 0.05))
+
+            if lacks:
+                raise _End("incomplete", f"Not all of it. Missing: {lacks}", summary=report)
+            raise _End("max_steps", f"Not finished after {max_steps} steps")
+    except _End as exc:
+        end = exc
+    except _Stopped:
+        end = _End("preempted")
+    except _HandOn:
+        end = _End("yielded", "You took over the mouse or keyboard, so I stopped. Ask again to go on")
+    except NoAction as exc:
+        _append_live_log(f"NO_ACTION {exc}")
+        end = _End("error", "The model did not say what to do next")
+    except Exception as exc:
+        end = _End("error", str(exc)[:160])
+        raise
+    finally:
+        finished.set()
+        if rec is not None and run_id:
+            _try(lambda: rec.end_run(run_id=run_id, status=end.status, steps=len(history), total_ms=(time.monotonic() - t_start) * 1000.0, summary=end.text[:ANSWER_MAX], url=f"app:{app}"))
+        if vlm_client is None:
+            vlm.close()
+        if locked:
+            _try(lambda: rpc("preempt.disarm"))
+            _RUN_LOCK.release()
+    ok = end.status == "done"
+    ms = round((time.monotonic() - t_start) * 1000.0, 1)
+    _append_live_log(f"NATIVE_{end.status.upper()} steps={len(history)} inputs={sent} total_ms={ms} {end.text[:200]!r}")
+    return {"ok": ok, "status": end.status, "lane": "live_native", "model": model, "url": "", "app": app, "steps": history, "inputs": sent, "total_ms": ms,
+            **({"summary" if ok else "error": end.text[:ANSWER_MAX if ok else 200]} if end.text else {}), **end.more}

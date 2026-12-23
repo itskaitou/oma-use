@@ -61,6 +61,7 @@ oma-use swarm [--tile] [--max-slots N] [--range 1..8] [--observer auto]  # paral
 oma-use swarm submit "<goal>" [--name LABEL] [--allow CATS] [--wait]
 oma-use swarm status [--json] && oma-use swarm stop <SLOT|--all>
 oma-use voice [--bg|--live|--swarm] [status]   # always-open silent voice channel (local ASR, <100ms 'stop', zero TTS)
+                                               # --live: a web page in front over CDP (own cursor), else the native app in front with the real mouse
 oma-use annotate --text "<note>" [--box X,Y,W,H] [--point X,Y] [--ttl 5] [--clear|--list]
 oma-use daemon status                          # inspect oma-used AF_UNIX daemon (<1ms cached state, capture ring, virtual input)
 ```

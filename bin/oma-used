@@ -974,6 +974,13 @@ class OmaUsedServer:
                 if not monitor and not ctx.is_bg and hasattr(ctx.compositor, "focused_monitor_name"):
                     monitor = ctx.compositor.focused_monitor_name()
                 dpms_on = ctx.compositor.dpms_on(monitor)
+                if params.get("region"):
+                    res = ctx.capture_ring.capture_region(
+                        [int(v) for v in params["region"]], str(params["out_path"]), dpms_on=dpms_on,
+                        max_width=int(params.get("scale_width") or 0), jpeg_quality=int(params.get("jpeg_quality") or 78),
+                    )
+                    res["target"] = ctx.target
+                    return res
                 res = ctx.capture_ring.capture(
                     monitor=monitor,
                     dpms_on=dpms_on,
@@ -1062,7 +1069,7 @@ class OmaUsedServer:
                         return {"ok": False, "error": "fence.out_of_bounds" if sp_reason.startswith("fence.") else "scope.denied", "reason": sp_reason, "fence_box": sp_box}
                 mon_param = str(params.get("monitor") or "")
                 if not ctx.is_bg and hasattr(ctx.compositor, "desktop_bounds"):
-                    x0, y0, w, h, mon_x, mon_y = ctx.compositor.desktop_bounds(mon_param)
+                    x0, y0, w, h, mon_x, mon_y = ctx.compositor.desktop_bounds(mon_param, logical=bool(params.get("global_coords")))
                     mon_w, mon_h = ctx.compositor.display_size(mon_param)
                 else:
                     x0, y0, mon_x, mon_y = 0, 0, 0, 0

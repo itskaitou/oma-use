@@ -71,6 +71,13 @@ class DisplayFrameFence:
             return None
 
 
+def logical_size(mon: dict) -> tuple[int, int]:
+    """A monitor's size in the units of window positions, not in pixels."""
+    scale = float(mon.get("scale") or 1.0)
+    w, h = round(int(mon.get("width", 1920)) / scale), round(int(mon.get("height", 1080)) / scale)
+    return (h, w) if int(mon.get("transform") or 0) % 2 else (w, h)
+
+
 def validate_fence(
     current: DisplayFrameFence,
     expected: DisplayFrameFence | dict | None,
@@ -238,6 +245,7 @@ class HyprlandStateClient:
         cursor = self._query_json("j/cursorpos", {"x": 0, "y": 0})
         layout_obj = self._query_json("j/getoption general:layout", {"str": "dwindle"})
         layout = layout_obj.get("str", "dwindle") if isinstance(layout_obj, dict) else "dwindle"
+        layers = self._query_json("j/layers", {})
         elapsed_ms = round((time.monotonic() - t0) * 1000.0, 3)
 
         mon_out = []
@@ -249,6 +257,7 @@ class HyprlandStateClient:
                 "width": int(m.get("width", 1920)),
                 "height": int(m.get("height", 1080)),
                 "scale": float(m.get("scale", 1.0) or 1.0),
+                "transform": int(m.get("transform", 0) or 0),
                 "focused": bool(m.get("focused", False)),
                 "dpmsStatus": bool(m.get("dpmsStatus", True)),
                 "activeWorkspace": (m.get("activeWorkspace") or {}).get("id"),
@@ -289,6 +298,12 @@ class HyprlandStateClient:
             "activeWindow": active_addr,
             "cursor": cursor if isinstance(cursor, dict) else {"x": 0, "y": 0},
             "layout": layout,
+            "layers": sorted({
+                str(ly.get("namespace") or "")
+                for mon in (layers.values() if isinstance(layers, dict) else [])
+                for level, on in ((mon or {}).get("levels") or {}).items() if str(level) in ("2", "3")
+                for ly in on or []
+            }),  # what lies over the windows: bars, menus, lock and sign-in prompts
             "windows": wins_out,
             "refresh_ms": elapsed_ms,
         }
@@ -341,12 +356,16 @@ class HyprlandStateClient:
         focused = next((m for m in mons if m.get("focused")), mons[0])
         return int(focused.get("width", 1920)), int(focused.get("height", 1080))
 
-    def desktop_bounds(self, monitor: str = "") -> tuple[int, int, int, int, int, int]:
-        """Return (x0, y0, total_w, total_h, mon_x, mon_y) across enabled monitors."""
+    def desktop_bounds(self, monitor: str = "", logical: bool = False) -> tuple[int, int, int, int, int, int]:
+        """Return (x0, y0, total_w, total_h, mon_x, mon_y) across enabled monitors.
+
+        logical counts as Hyprland places windows and the cursor: a monitor is its pixels divided by its scale, turned if it is rotated."""
         st = self.state(fresh=False)
         mons = [m for m in (st.get("monitors") or []) if isinstance(m, dict) and not m.get("disabled")]
         if not mons:
             return 0, 0, 1920, 1080, 0, 0
+        if logical:
+            mons = [{**m, "width": w, "height": h} for m in mons for w, h in [logical_size(m)]]
         x0 = min(int(m.get("x", 0)) for m in mons)
         y0 = min(int(m.get("y", 0)) for m in mons)
         x1 = max(int(m.get("x", 0)) + int(m.get("width", 1920)) for m in mons)
@@ -676,6 +695,11 @@ class HardwarePreemptor:
         self._thread: threading.Thread | None = None
 
     def arm(self) -> None:
+        old = self._thread
+        if old is not None and self._stop.is_set() or self._preempted:
+            self._stop.set()
+            if old is not None and old is not threading.current_thread():
+                old.join(timeout=0.2)  # one that is about to end must not be taken for a running watch
         with self._lock:
             self._armed = True
             self._preempted = False

@@ -1850,6 +1850,25 @@ class WaylandCaptureRing:
             dst += 4
         return bytes(buf), w, h, w * 4, DRM_FORMAT_XBGR8888
 
+    def capture_region(self, region: list[int], out_path: str, dpms_on: bool = True, max_width: int = 0, jpeg_quality: int = 78) -> dict:
+        """A JPEG of [x, y, width, height] in window coordinates. grim does the scaling and turning of the monitors it lies on."""
+        if not dpms_on:
+            return {"ok": False, "error": "dpms_off", "dpms": False}
+        x, y, w, h = region
+        cmd = ["grim", "-t", "jpeg", "-q", str(jpeg_quality), "-g", f"{x},{y} {w}x{h}"]
+        if max_width and w > max_width:
+            cmd += ["-s", f"{max_width / w:.6f}"]
+        elif max_width:
+            cmd += ["-s", "1"]
+        t0 = time.monotonic()
+        try:
+            proc = subprocess.run([*cmd, out_path], env={**os.environ, **self.env}, capture_output=True, text=True, timeout=3.0)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {"ok": False, "error": "capture_failed", "detail": type(exc).__name__}
+        if proc.returncode != 0:
+            return {"ok": False, "error": "capture_failed", "detail": proc.stderr.strip()[:160]}
+        return {"ok": True, "region": [x, y, w, h], "path": out_path, "backend": "grim", "capture_ms": round((time.monotonic() - t0) * 1000.0, 3)}
+
     def capture(
         self,
         monitor: str = "",

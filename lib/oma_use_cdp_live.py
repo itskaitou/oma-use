@@ -454,6 +454,7 @@ def find_live_cdp_tab(
     recent = (time.monotonic() - float(_LAST_DRIVEN_TAB.get("ts") or 0.0)) <= 90.0
 
     scored: list[tuple[int, dict[str, Any], dict[str, Any] | None]] = []
+    named: set[str] = set()  # tabs whose site was said out loud
     for tab, win in pool:
         url = str(tab.get("url") or "").lower()
         title = _clean_title(tab.get("title"))
@@ -467,6 +468,9 @@ def find_live_cdp_tab(
         host_stem = host.split(".")[0] if host else ""
         if len(host_stem) >= 3 and host_stem in gl:
             score += 90
+
+        if score:
+            named.add(str(tab["webSocketDebuggerUrl"]))
 
         address = str((win or {}).get("address") or "")
         is_hovered = hovered is not None and (
@@ -529,6 +533,7 @@ def find_live_cdp_tab(
         "window_rect": rect,
         "screen_label": scr_lbl,
         "score": best_score,
+        "named": str(best_tab["webSocketDebuggerUrl"]) in named,
         "live_state": live_state,
     }
 
@@ -548,6 +553,7 @@ class LiveCuaVlmClient:
     """OpenAI-compatible client for one live run: one prompt and mostly one picture in, one action out."""
 
     text_only = True  # it can be asked without a picture
+    system_prompt = _LIVE_CUA_SYSTEM_PROMPT
 
     _no_effort: set[tuple[str, str]] = set()  # servers and models that refused reasoning_effort
 
@@ -650,7 +656,7 @@ class LiveCuaVlmClient:
 
     def next_action(self, prompt_text: str, image_bytes: bytes, scr_w: int, scr_h: int, zoom_bytes: bytes = b"") -> dict[str, Any]:
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": _LIVE_CUA_SYSTEM_PROMPT if image_bytes else _TEXT_ONLY_PROMPT},
+            {"role": "system", "content": self.system_prompt if image_bytes else _TEXT_ONLY_PROMPT},
             {"role": "user", "content": [{"type": "text", "text": prompt_text}, *([_picture(image_bytes)] if image_bytes else []), *([_picture(zoom_bytes)] if zoom_bytes else [])]},
         ]
         room = self.max_tokens if self.reasoning_effort == "none" else max(2400, self.max_tokens)
@@ -1943,7 +1949,7 @@ def _parse_plain_action(txt: str) -> dict[str, Any] | None:
         val = val.strip("\"'")
         if key not in args:
             args[key] = int(val) if key not in _TEXT_KEYS and re.fullmatch(r"-?\d+", val) else {"true": True, "false": False}.get(val, val) if key not in _TEXT_KEYS else val
-    known = ("click", "click_type", "scroll_click", "select", "scroll", "back", "navigate", "switch_tab", "key", "wait", "read_text", "zoom", "done", "cannot", "type")
+    known = ("click", "click_type", "scroll_click", "select", "scroll", "back", "navigate", "switch_tab", "key", "wait", "read_text", "zoom", "done", "cannot", "type", "double_click", "right_click", "drag")
     return args if args.get("action") in known else None
 
 

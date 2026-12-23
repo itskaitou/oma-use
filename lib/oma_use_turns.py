@@ -61,9 +61,9 @@ def describe_action(info: dict[str, Any]) -> str:
     """One action in a few words. Typed text and unnamed keys are left out."""
     kind, label = str(info.get("kind") or ""), _clean(info.get("label"), 40)
     named = f' "{label}"' if label else ""
-    if kind in ("click", "scroll_click"):
+    if kind in ("click", "scroll_click", "double_click", "right_click"):
         at = f" at ({int(info['x'])},{int(info['y'])})" if info.get("x") is not None and info.get("y") is not None else ""
-        return f"clicked{named}{at}"
+        return {"double_click": "double-", "right_click": "right-"}.get(kind, "") + f"clicked{named}{at}"
     if kind in ("click_type", "type"):
         return f"typed into{named or ' a field'}"
     if kind == "select":
@@ -73,7 +73,7 @@ def describe_action(info: dict[str, Any]) -> str:
         return f"pressed {key}" if key in _KEYS else "pressed a key"
     if kind == "scroll":
         return "scrolled up" if str(info.get("direction") or "").lower() == "up" else "scrolled down"
-    return {"navigate": "opened another page", "back": "went back", "switch_tab": "switched tab"}.get(kind, "")
+    return {"navigate": "opened another page", "back": "went back", "switch_tab": "switched tab", "drag": "dragged"}.get(kind, "")
 
 
 class TurnMemory:

@@ -365,7 +365,7 @@ def collect_tree(
     items = []
     seen_keys = set()
 
-    def walk(node, app_name: str, win_rect: list[int], win_title: str, win_id, depth: int = 0):
+    def walk(node, app_name: str, win_rect: list[int], win_title: str, win_id, depth: int = 0, inset: tuple[int, int] = (0, 0)):
         if depth > 22 or len(items) >= limit:
             return
         try:
@@ -391,6 +391,9 @@ def collect_tree(
                     win_rect = matched["rect"]
                     win_title = matched["title"]
                     win_id = matched["id"]
+                    if fw > 0 and fh > 0:  # a border makes the window larger than what the app draws, a shadow smaller
+                        inset = ((win_rect[2] - fw) // 2, (win_rect[3] - fh) // 2)
+                        inset = inset if max(map(abs, inset)) <= 60 else (0, 0)
                 if wq:
                     hay = f"{app_name} {name} {win_title} {win_id or ''}".lower()
                     if wq not in hay:
@@ -405,6 +408,10 @@ def collect_tree(
                 if comp:
                     ext = comp.get_extents(Atspi.CoordType.SCREEN)
                     ex, ey, ew, eh = int(ext.x), int(ext.y), int(ext.width), int(ext.height)
+                    if ex == 0 and ey == 0 and win_rect[2] > 0:  # GTK 4 knows no screen positions on Wayland and says 0,0 for all
+                        inside = comp.get_extents(Atspi.CoordType.WINDOW)
+                        if inside.x or inside.y:
+                            ex, ey = win_rect[0] + inset[0] + int(inside.x), win_rect[1] + inset[1] + int(inside.y)
                     if ew >= 4 and eh >= 4:
                         wx, wy, ww, wh = win_rect
                         gx, gy = ex, ey
@@ -439,13 +446,14 @@ def collect_tree(
                                     "app": app_name,
                                     "window_id": win_id,
                                     "editable": bool(editable),
+                                    "focused": bool(states.contains(Atspi.StateType.FOCUSED)),
                                 })
 
             n_ch = node.get_child_count()
             for i in range(min(n_ch, 200)):
                 ch = node.get_child_at_index(i)
                 if ch:
-                    walk(ch, app_name, win_rect, win_title, win_id, depth + 1)
+                    walk(ch, app_name, win_rect, win_title, win_id, depth + 1, inset)
         except Exception:
             pass
 
