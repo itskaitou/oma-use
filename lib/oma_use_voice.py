@@ -72,8 +72,9 @@ FRAME_BYTES = FRAME_SAMPLES * 2  # 640 bytes (PCM16 mono)
 PROBE_MIN_SPEECH_MS = 220.0
 PROBE_INTERVAL_S = 0.24
 # The first 300-400 ms of "start the video" can transcribe as "Stop". One early probe is therefore only a hint:
-# it counts once the speaker pauses this long, or once this much more speech still reads as a stop.
-PROBE_PAUSE_MS = 120.0
+# it counts once the speaker pauses this long, or once this much more speech still reads as a stop. The pause has to be
+# longer than the closure inside "stock prices" and "stop press" (up to 180 ms), where the words so far also read as "Stop".
+PROBE_PAUSE_MS = 220.0
 PROBE_AGREE_MS = 200.0
 
 # A pause this long may be the end of the utterance: find out what the words so far mean while the silence runs out

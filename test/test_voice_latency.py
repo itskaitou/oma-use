@@ -85,10 +85,22 @@ class TestVoiceLatency(unittest.TestCase):
         rig.feed(bench.SPEECH, 12, realtime=True)  # 240 ms: one probe, too little speech for a second opinion
         rig.asr.calls.clear()
         self.assertEqual(rig.stops, [])
-        rig.feed(bench.SILENCE, 9, realtime=True)  # 180 ms: before the next regular probe, and the endpoint at 360
+        rig.feed(bench.SILENCE, 14, realtime=True)  # 280 ms: before the endpoint at 360
         self.assertTrue(rig.vad.is_speaking)
         self.assertEqual([r for _, r in rig.stops], ["voice_partial_stop"])
-        self.assertEqual(len(rig.asr.calls), 1)
+        self.assertLessEqual(len(rig.asr.calls), 2)
+
+    def test_the_gap_inside_stock_prices_is_not_a_pause_after_stop(self) -> None:
+        # Real case: "Stock" transcribes as "Stop", and the closure before "prices" is up to 180 ms of quiet
+        rig = self._busy_rig()
+        rig.asr.script = [(0, "Stop")]
+        rig.feed(bench.SPEECH, 12, realtime=True)
+        self.assertTrue(rig.asr.calls)  # it was heard as a stop
+        rig.feed(bench.SILENCE, 9, realtime=True)
+        rig.asr.script = [(0, "Stock prices")]
+        rig.feed(bench.SPEECH, 25, realtime=True)
+        self.assertEqual(rig.stops, [])
+        self.assertTrue(rig.ctrl._active_thread.is_alive())
 
     def test_rest_of_the_sentence_after_a_partial_stop(self) -> None:
         # The tail is never split off into its own goal
