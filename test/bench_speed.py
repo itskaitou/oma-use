@@ -31,11 +31,13 @@ from blank_page import BlankPage  # noqa: E402
 import oma_use_cdp_live as cdp_live  # noqa: E402
 import oma_use_recorder as rec_mod  # noqa: E402
 import oma_use_telemetry as telemetry  # noqa: E402
+import oma_use_understand as understand  # noqa: E402
 import oma_use_voice as voice  # noqa: E402
 
 CLOCKS = ("endpoint_ms", "feedback_ms", "pointer_ms", "action_ms", "answer_ms", "done_ms")
 ASR_DELAY_S = 0.03
 VLM_DELAY_S = 0.05
+UNDERSTAND_DELAY_S = 0.15
 FRAME_S = voice.FRAME_MS / 1000.0
 SILENCE = b"\x00\x00" * voice.FRAME_SAMPLES
 SPEECH = array.array(
@@ -98,7 +100,7 @@ class FakeCdp(BlankPage):
 class Rig:
     """One live-mode VoiceController wired to fakes."""
 
-    def __init__(self, clicks: int = 1, mode: str = "live", rpc=None) -> None:
+    def __init__(self, clicks: int = 1, mode: str = "live", rpc=None, understand_fn=None, **cfg) -> None:
         self.asr = FakeAsr()
         self.cdp = FakeCdp()
         self.vlm = FakeVlm(clicks)
@@ -111,9 +113,9 @@ class Rig:
             return cdp_live.run_live_cdp_goal(vlm_client=self.vlm, cdp_client=self.cdp, **kw)
 
         self.ctrl = voice.VoiceController(
-            cfg=voice.VoiceConfig(annotate=False, pointer_aware=False), mode=mode,
+            cfg=voice.VoiceConfig(annotate=False, pointer_aware=False, **cfg), mode=mode,
             rpc_fn=rpc or (lambda m, p=None: {"ok": True}), asr_client=self.asr, on_event=self.events.append,
-            live_run_fn=_run, find_tab_fn=lambda *a, **k: tab,
+            live_run_fn=_run, find_tab_fn=lambda *a, **k: tab, understand_fn=understand_fn,
         )
         real_stop = self.ctrl.handle_stop
 
@@ -173,6 +175,27 @@ def percentile(values: list[float], pct: float) -> float | None:
     return srt[max(0, math.ceil(pct / 100.0 * len(srt)) - 1)]
 
 
+def head_start(n: int = 3) -> dict:
+    """End of speech until the request is understood and started, without and with working it out in the last silence."""
+    def _understand(text, _ctx):
+        time.sleep(UNDERSTAND_DELAY_S)
+        return understand.Understood("task", goal=text)
+
+    out = {}
+    for name, on in (("off_ms", False), ("on_ms", True)):
+        rig, took = Rig(understand_fn=_understand, speculative=on), []
+        for _ in range(n):
+            rig.asr.script = [(0.0, "open the next result")]
+            rig.feed(SILENCE, 30)
+            rig.feed(SPEECH, 20, realtime=True)
+            end = time.monotonic()
+            rig.feed(SILENCE, 60, realtime=True)
+            took.append((time.monotonic() - end) * 1000.0)
+            rig.wait_run()
+        out[name] = round(percentile(took, 50), 1)
+    return out
+
+
 def run_bench(n: int = 20) -> dict:
     with offline() as td:
         rig = Rig()
@@ -202,6 +225,7 @@ def run_bench(n: int = 20) -> dict:
         stop.feed(SILENCE, 60, realtime=True)
         routed_at = time.monotonic()
         stop.wait_run()
+        early = head_start()
         fired = [t for t, reason in stop.stops if reason == "voice_partial_stop"]
 
     return {
@@ -212,6 +236,7 @@ def run_bench(n: int = 20) -> dict:
             c: {"n": len(v), "p50": percentile(v, 50), "p95": percentile(v, 95)}
             for c in CLOCKS for v in [[r[c] for r in runs if r.get(c) is not None]]
         },
+        "head_start": early,
         "partial_stop": {
             "fired": bool(fired),
             "onset_to_stop_ms": round((fired[0] - onset) * 1000.0, 1) if fired else None,
@@ -226,6 +251,8 @@ def format_table(res: dict) -> str:
     lines = [f"{res['runs']} runs · fake ASR {d['asr']:.0f} ms, fake VLM {d['vlm']:.0f} ms", f"{'clock':<14}{'n':>4}{'p50':>9}{'p95':>9}"]
     for name, c in res["clocks"].items():
         lines.append(f"{name:<14}{c['n']:>4}" + "".join(f"{'-' if c[p] is None else format(c[p], '.1f'):>9}" for p in ("p50", "p95")))
+    hs = res["head_start"]
+    lines.append(f"understood after the last word: {hs['on_ms']} ms (speculative = false: {hs['off_ms']} ms)")
     ps = res["partial_stop"]
     lines.append(f"mid-utterance stop: {ps['onset_to_stop_ms']} ms after speech onset (waiting for silence: {ps['without_probe_ms']} ms)")
     return "\n".join(lines)

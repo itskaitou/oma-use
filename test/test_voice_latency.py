@@ -73,7 +73,7 @@ class TestVoiceLatency(unittest.TestCase):
     def test_one_early_stop_reading_is_only_a_hint(self) -> None:
         # Real case: the first 300-400 ms of "start the video" transcribe as "Stop"
         rig = self._busy_rig()
-        rig.asr.script = [(0, "Stop"), (550, "Start the video")]
+        rig.asr.script = [(0, "Stop"), (650, "Start the video")]
         rig.feed(bench.SPEECH, 60, realtime=True)
         self.assertGreaterEqual(len(rig.asr.calls), 2)
         self.assertEqual(rig.stops, [])
@@ -96,7 +96,7 @@ class TestVoiceLatency(unittest.TestCase):
                                    ("cancel that and open the second result", "run", None)):
             with self.subTest(final):
                 rig = self._busy_rig()
-                rig.asr.script = [(0, final.split()[0]), (700, final)]
+                rig.asr.script = [(0, final.split()[0]), (1000, final)]
                 rig.feed(bench.SPEECH, 30, realtime=True)
                 self._wait(lambda: rig.stops)
                 rig.ctrl._live_run_fn = lambda **k: {"ok": True, "status": "done"}
@@ -169,6 +169,7 @@ class TestVoiceLatency(unittest.TestCase):
         self.assertEqual((res["runs"], res["traced_runs"]), (4, 4))
         self.assertTrue(all(c["n"] == 4 for c in res["clocks"].values()), res)
         self.assertTrue(res["partial_stop"]["before_speech_end"], res)
+        self.assertLess(res["head_start"]["on_ms"], res["head_start"]["off_ms"] - 75, res)
 
 
 if __name__ == "__main__":

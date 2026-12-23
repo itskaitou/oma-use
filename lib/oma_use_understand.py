@@ -278,6 +278,10 @@ class Understander:
         model = cfg.live_vision_model or cfg.fast_vision_model or cfg.model
         return cls(url, model, cfg.fast_vision_api_key or cfg.api_key) if url and model else None
 
+    def twin(self) -> "Understander":
+        """The same model over a connection of its own, for a question that must not hold up the next one here."""
+        return Understander(self.base_url, self.model, self.api_key, self.timeout_s, None if self._post == self._http_post else self._post)
+
     def _http_post(self, body: dict[str, Any]) -> str:
         u = urllib.parse.urlparse(self.base_url)
         path = u.path.rstrip("/")

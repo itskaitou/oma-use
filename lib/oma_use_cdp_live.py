@@ -113,6 +113,8 @@ _TEXT_ONLY_ACTIONS = ("click", "click_type", "scroll_click", "select", "scroll",
 
 EFFECT_S = 0.6  # for an action to show on the page
 LINK_WAIT_S = 1.2  # the same for a click on a link; pages that swap in place took 0.5 to 0.6 s
+AHEAD_MAX_AGE_S = 2.0  # a page read while the person was still talking is used up to this age
+AHEAD_TIMEOUT_S = 0.6  # and given up when the page takes this long to answer
 FILL_S = 2.5  # for a page that just arrived to stand still
 SLOW_EFFECT_S = 1.5  # a single asked-for action gets this long before it counts as without effect
 NO_WAY_BACK = "There is no earlier page to go back to in this tab"
@@ -418,7 +420,9 @@ def find_live_cdp_tab(
     Live mode drives what is on screen. The goal, the mouse, the focus and the window driven in the last 90 s only
     choose between windows; a tab hidden behind another one is never picked (a click on it would get no answer).
     Without window or visibility facts every tab is scored. visibility_fn is only needed when tabs are passed in.
+    An empty goal asks for the tab in front before anything was said; it is not logged.
     """
+    note = _append_live_log if goal else (lambda _line: None)
     if tabs is None:
         visibility_fn = visibility_fn or _tab_visibility
     page_tabs = list_live_cdp_tabs() if tabs is None else list(tabs)
@@ -449,7 +453,7 @@ def find_live_cdp_tab(
     known = next((tier for tier in tiers if tier), None)
     pool = known or [(t, None) for t in page_tabs if str(t["webSocketDebuggerUrl"]) not in hidden]
     if not pool:
-        _append_live_log(f"TAB_PICK goal={goal!r} -> none (all {len(page_tabs)} tabs are hidden)")
+        note(f"TAB_PICK goal={goal!r} -> none (all {len(page_tabs)} tabs are hidden)")
         return None
 
     hovered: dict[str, Any] | None = None
@@ -509,7 +513,7 @@ def find_live_cdp_tab(
     scored.sort(key=lambda item: item[0], reverse=True)
     best_score, best_tab, best_win = scored[0]
     cand_summary = ", ".join(f"{sc}:{str(t.get('title') or '')[:24]}" for sc, t, _ in scored[:4])
-    _append_live_log(
+    note(
         f"TAB_PICK goal={goal!r} front={len(front)}/{len(page_tabs)} candidates=[{cand_summary}] -> "
         + (f"picked={best_tab.get('url','')[:80]} (score={best_score})" if best_score >= 20 else f"none (best_score={best_score})")
     )
@@ -1163,6 +1167,100 @@ class _FrameGone(RuntimeError):
     """A frame navigated or went away while it was being looked into."""
 
 
+# What a page shows, in one line: any difference means that an earlier page_map no longer holds. "" when the tab is not in front
+_STAMP_JS = r"""
+  const stamp = () => {
+    if (document.visibilityState !== 'visible') return '';
+    let h = 5381;
+    const add = (s) => { for (let i = 0; i < s.length; i++) h = (h * 33 ^ s.charCodeAt(i)) | 0; h = (h * 33 ^ 31) | 0; };
+    add((document.body && document.body.innerText) || '');
+    const els = document.querySelectorAll('input, textarea, select, label, button, a[href], [role="button"], [role="link"], [role="checkbox"], [role="radio"], [role="option"], [role="menuitem"], [role="tab"]');
+    for (let i = 0; i < els.length && i < 400; i++) {
+      const el = els[i], r = el.getBoundingClientRect();
+      add([r.left, r.top, r.width, r.height].map(Math.round).join());
+      if (el.type !== 'password' && typeof el.value === 'string') add(el.value);
+      if (el.checked || el.getAttribute('aria-checked') === 'true') add('on');
+    }
+    return [performance.timeOrigin, location.href, document.title, scrollX, scrollY, innerWidth, innerHeight, els.length, h].join(' ');
+  };
+"""
+
+
+class PageAhead:
+    """The page in front, read while the person is still talking, so that a run need not wait for its first look.
+
+    One read at a time, in its own thread. It holds the run lock and gives way when a run has it: a page_map hands
+    out new element ids, which must never happen under a run. Nothing here sends input to the page.
+    """
+
+    def __init__(self, client: Callable[..., Any] | None = None) -> None:
+        self._client = client
+        self._lock = threading.Lock()
+        self._gen = 0
+        self._busy = False
+        self._got: dict[str, Any] | None = None  # ws_url, page and when it was read
+
+    def start(self, find: Callable[[], dict[str, Any] | None]) -> bool:
+        """Read the tab that find() gives. False when a read is under way already."""
+        with self._lock:
+            if self._busy:
+                return False
+            self._busy, gen = True, self._gen
+        threading.Thread(target=self._read, args=(find, gen), name="oma-page-ahead", daemon=True).start()
+        return True
+
+    def _read(self, find: Callable[[], dict[str, Any] | None], gen: int) -> None:
+        cdp: Any = None
+        try:
+            tab = find()
+            if tab is None or gen != self._gen or not _LIVE_CDP_RUN_LOCK.acquire(blocking=False):
+                return
+            try:
+                cdp = (self._client or CdpPageClient)(tab["ws_url"], timeout=AHEAD_TIMEOUT_S)
+                cdp.connect(watch=False)
+                if gen != self._gen:
+                    return
+                self._got, at = None, time.monotonic()  # the ids of an older read stop counting now
+                page = cdp.page_map(timeout=AHEAD_TIMEOUT_S, stamp=True)
+                with self._lock:
+                    if gen == self._gen and page.get("stamp"):
+                        self._got = {"ws_url": str(tab["ws_url"]), "page": page, "at": at}
+            finally:
+                _LIVE_CDP_RUN_LOCK.release()
+        except Exception:
+            pass  # only a head start: the run looks for itself
+        finally:
+            if cdp is not None:
+                cdp.close()
+            with self._lock:
+                self._busy = False
+
+    def is_fresh(self, max_age_s: float) -> bool:
+        got = self._got
+        return got is not None and time.monotonic() - got["at"] <= max_age_s
+
+    def drop(self) -> None:
+        """Forget it, also what a read under way will find."""
+        with self._lock:
+            self._gen += 1
+            self._got = None
+
+    def take(self, cdp: Any) -> dict[str, Any] | None:
+        """The page if cdp's tab still shows exactly that, else None. It is given once, to a run that holds the run lock."""
+        with self._lock:
+            got, self._got = self._got, None
+        if got is None or got["ws_url"] != cdp.ws_url:
+            return None
+        age = time.monotonic() - got["at"]
+        try:
+            if age > AHEAD_MAX_AGE_S or not cdp.still_shows(got["page"]["stamp"]):
+                return None
+        except TimeoutError:
+            return None
+        _append_live_log(f"PAGE_AHEAD used, {age * 1000:.0f} ms old")
+        return got["page"]
+
+
 class CdpPageClient:
     """Persistent stdlib RFC-6455 WebSocket client for one CDP page target (zero external deps)."""
 
@@ -1177,7 +1275,8 @@ class CdpPageClient:
         self._frame_sessions: dict[str, tuple[str, str]] = {}  # session of an out-of-process frame: (parent session, frame id)
         self._auto_attached: set[str] = set()
 
-    def connect(self) -> None:
+    def connect(self, watch: bool = True) -> None:
+        """watch=False: only to look once, without following what the page loads next."""
         u = urllib.parse.urlparse(self.ws_url)
         host = u.hostname or "127.0.0.1"
         port = u.port or 9222
@@ -1212,6 +1311,8 @@ class CdpPageClient:
         self._buf = bytearray(rest)
         self._frame_sessions.clear()
         self._auto_attached.clear()
+        if not watch:
+            return
         # Lasts as long as this connection. A page that is already open is not covered: see isOpen
         _quiet(lambda: self.call("Page.enable", timeout=1.0))
         _quiet(lambda: self.call("Page.addScriptToEvaluateOnNewDocument", {"source": _PW_WATCH_JS, "worldName": "oma-use"}, timeout=1.0))
@@ -1489,8 +1590,13 @@ class CdpPageClient:
             time.sleep(0.08)  # navigation in progress: the old JS context is gone
         return None
 
-    def page_map(self) -> dict[str, Any]:
-        js = "(() => {" + _SECRET_FIELDS_JS + _FACTS_JS + _SCROLL_JS + r"""
+    def still_shows(self, stamp: str) -> bool:
+        """Whether the tab is in front and looks as it did when page_map gave this stamp."""
+        return bool(stamp) and self.eval_js("(() => {" + _STAMP_JS + "return stamp(); })()", timeout=0.5) == stamp
+
+    def page_map(self, timeout: float = 1.5, stamp: bool = False) -> dict[str, Any]:
+        """What the page shows and offers. stamp adds the line that still_shows() compares."""
+        js = "(() => {" + (_STAMP_JS if stamp else "") + _SECRET_FIELDS_JS + _FACTS_JS + _SCROLL_JS + r"""
           // Ids from an earlier map must not shadow the ones handed out now
           for (const el of document.querySelectorAll('[data-oma-id]')) el.removeAttribute('data-oma-id');
           const secrets = secretFields();
@@ -1619,10 +1725,10 @@ class CdpPageClient:
             pwRects: secretRects(secrets),
             pwWhy: secrets.filter((f) => secretRects([f]).length).slice(0, 4).map(secretWhy),
             opaqueRects: secretRects(opaque),
-            offscreen: offscreenAll.slice(0, 55),
+            offscreen: offscreenAll.slice(0, 55),__STAMP__
           };
-        })()""".replace("__VALUE_MAX__", str(VALUE_MAX))
-        res = self.eval_js(js, timeout=1.5)
+        })()""".replace("__VALUE_MAX__", str(VALUE_MAX)).replace("__STAMP__", " stamp: stamp()," if stamp else "")
+        res = self.eval_js(js, timeout=timeout)
         if not isinstance(res, dict):
             return {}
         for it in (res.get("visible") or []) + (res.get("offscreen") or []):  # a card number or a key stays out whatever its field is called
@@ -2225,6 +2331,7 @@ def run_live_cdp_goal(
     vlm_config: Any = None,
     policy: SafetyPolicy | None = None,
     confirm_irreversible: bool = False,
+    page_ahead: PageAhead | None = None,
 ) -> dict[str, Any]:
     """Drive a live browser tab: look, ask for one action, do it, say plainly what happened, repeat.
 
@@ -2241,6 +2348,7 @@ def run_live_cdp_goal(
     isolated: the browser belongs to a hidden session (oma_use_bg_cdp) and nobody else uses it. The run then leaves the
     desktop, its recorder and the memory of live runs alone, waits only for runs in the same browser, and logs to bg.log.
     vlm_config and policy replace the user's configuration; confirm_irreversible lets every action through.
+    page_ahead may hold this page from a moment ago; the first look uses it if the tab still shows exactly that.
     """
     if isolated and getattr(_LOG, "name", "") != "bg.log":
         _LOG.name = "bg.log"
@@ -2922,7 +3030,7 @@ def run_live_cdp_goal(
                     if _quiet(cdp.human_check, True):
                         here = str((cdp.load_state() or (here,))[0])
                         raise _End("human_check", HUMAN_CHECK)
-                page = _quiet(cdp.page_map, {}) or {}
+                page = (page_ahead.take(cdp) if page_ahead is not None and step == 1 else None) or _quiet(cdp.page_map, {}) or {}
                 if page.get("pwRects"):
                     pause_video("secret_field_visible", page.get("pwWhy"))
                 text_only = text_only and bool(page.get("vw") and page.get("vh"))

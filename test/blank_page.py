@@ -18,6 +18,7 @@ class BlankPage:
         return sent
 
     def is_hidden(self): return False
+    def still_shows(self, stamp): return False
     def human_check(self): return False
     def answers_human_check(self, x=None, y=None): return False
     def secret_rects(self): return []

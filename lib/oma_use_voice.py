@@ -43,7 +43,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 import oma_use_approval as approval  # noqa: E402
-from oma_use_cdp_live import _is_browser_window, find_live_cdp_tab, run_live_cdp_goal  # noqa: E402
+from oma_use_cdp_live import PageAhead, _is_browser_window, find_live_cdp_tab, run_live_cdp_goal  # noqa: E402
 from oma_use_native_live import desktop_command, pick_window, run_live_native_goal, window_match  # noqa: E402
 from oma_use_recorder import LiveSessionRecorder, get_active_recorder, set_active_recorder  # noqa: E402
 import oma_use_understand as understand  # noqa: E402
@@ -74,6 +74,12 @@ PROBE_INTERVAL_S = 0.24
 # it counts once the speaker pauses this long, or once this much more speech still reads as a stop.
 PROBE_PAUSE_MS = 120.0
 PROBE_AGREE_MS = 200.0
+
+# A pause this long may be the end of the utterance: find out what the words so far mean while the silence runs out
+GUESS_PAUSE_MS = 150.0
+GUESS_WAIT_S = 0.6  # how long the finished utterance waits for an answer that was asked for in the pause
+PAGE_AGE_S = 1.0  # in that pause, read the page again when the last read is older than this
+WORD_TAIL_MS = 100  # quiet right after speech that still belongs to the last word
 
 _FILLER_PHRASES = frozenset({
     "alright", "all right", "okay", "ok", "yeah", "yep", "yup", "yes", "nah",
@@ -163,6 +169,8 @@ class VoiceConfig:
     asr_model: str = "whisper-1"
     asr_api_key: str = ""
     vad_silence_ms: int = 350
+    pre_roll_ms: int = 500  # sound kept from before speech was noticed, so a soft first syllable is not cut off
+    speculative: bool = True  # live mode: read the page and work out the words while the last silence runs out; never acts early
     idle_timeout_s: float = 120.0
     mic_device: str = ""
     vad_rms_threshold: int = 420
@@ -213,6 +221,9 @@ def load_voice_config(config_path: str | None = None) -> VoiceConfig:
     vad_silence = int(float(_get("OMA_USE_VAD_SILENCE_MS", "vad_silence_ms", 350)))
     vad_silence = max(100, min(3000, vad_silence))
 
+    pre_roll = max(0, min(2000, int(float(_get("OMA_USE_PRE_ROLL_MS", "pre_roll_ms", 500)))))
+    speculative = str(_get("OMA_USE_SPECULATIVE", "speculative", True)).strip().lower() not in ("0", "false", "no", "off")
+
     idle_timeout = float(_get("OMA_USE_VOICE_IDLE_TIMEOUT", "idle_timeout_s", 120.0))
     idle_timeout = max(0.0, min(3600.0, idle_timeout))
 
@@ -245,6 +256,8 @@ def load_voice_config(config_path: str | None = None) -> VoiceConfig:
         asr_model=str(_get("OMA_USE_ASR_MODEL", "asr_model", "whisper-1")).strip(),
         asr_api_key=str(_get("OMA_USE_ASR_API_KEY", "asr_api_key", "")).strip(),
         vad_silence_ms=vad_silence,
+        pre_roll_ms=pre_roll,
+        speculative=speculative,
         idle_timeout_s=idle_timeout,
         mic_device=str(_get("OMA_USE_MIC_DEVICE", "mic_device", "")).strip(),
         vad_rms_threshold=vad_rms,
@@ -297,7 +310,7 @@ class EnergyVAD:
         silence_ms: int = 350,
         min_speech_ms: int = 180,
         max_utterance_s: float = 12.0,
-        pre_roll_ms: int = 200,
+        pre_roll_ms: int = 500,
         frame_ms: int = FRAME_MS,
         on_onset=None,
     ) -> None:
@@ -322,6 +335,7 @@ class EnergyVAD:
         self._trailing_silence = 0
         self._peak_rms: float = 0.0
         self._buf: list[bytes] = []
+        self._buf_lead = 0  # frames at the start of _buf from before the onset; they do not count towards the longest utterance
         self.last_endpoint_ms: float = 0.0  # trailing silence spent before the last emitted utterance
 
     @property
@@ -389,6 +403,7 @@ class EnergyVAD:
                 self._trailing_silence = 0
                 self._peak_rms = rms
                 self._buf = list(self._pre_roll)
+                self._buf_lead = len(self._buf) - 1
                 if self._on_onset is not None:
                     try:
                         self._on_onset()
@@ -413,12 +428,14 @@ class EnergyVAD:
 
         needed_silence = self.long_silence_frames if self._speech_frames >= self.long_speech_frames else self.silence_frames
         reached_end = self._trailing_silence >= needed_silence
-        reached_cap = len(self._buf) >= self.max_frames
+        reached_cap = len(self._buf) - self._buf_lead >= self.max_frames
         if reached_end or reached_cap:
             pcm = b"".join(self._buf)
             speech_cnt = self._speech_frames
             self.last_endpoint_ms = float(self._trailing_silence * self.frame_ms)
+            quiet = self._buf[len(self._buf) - self._trailing_silence:][int(math.ceil(WORD_TAIL_MS / self.frame_ms)):]
             self.reset()
+            self._pre_roll.extend(quiet)  # the next words may follow at once; their soft start can be in here, spoken words cannot
             if speech_cnt >= self.min_speech_frames:
                 return pcm16_to_wav(pcm)
         return None
@@ -440,6 +457,7 @@ class EnergyVAD:
         self._trailing_silence = 0
         self._peak_rms = 0.0
         self._buf.clear()
+        self._buf_lead = 0
         self._pre_roll.clear()
 
 
@@ -1460,6 +1478,27 @@ MAX_QUEUED = 3
 WAIT_WINDOW_S = 3.5  # an unfinished sentence waits this long for the rest of it to begin
 
 
+def _same_words(a: str, b: str) -> bool:
+    """Equal but for case, spacing and the punctuation around words. "C++" and "C" are different, in any language."""
+    def words(text: str) -> list[str]:
+        return [w for w in (raw.strip(".,!?;:…\"'“”‘’") for raw in (text or "").casefold().split()) if w]
+
+    return words(a) == words(b) != []
+
+
+class _Guess:
+    """What the words before a pause mean, worked out while nobody knows yet whether the pause is the end.
+
+    It is only ever compared with the finished utterance. Until then nothing is told, stored or done because of it."""
+
+    def __init__(self) -> None:
+        self.text = ""
+        self.ctx: dict = {}
+        self.got: "understand.Understood | None" = None
+        self.dropped = False
+        self.done = threading.Event()
+
+
 class VoiceController:
     """Continuous silent voice router with pointer-aware hover locking, mid-flight steering, and <100ms stop preemption."""
 
@@ -1485,6 +1524,7 @@ class VoiceController:
         native_run_fn=None,
         find_tab_fn=None,
         understand_fn=None,
+        page_ahead: PageAhead | None = None,
     ) -> None:
         self.cfg = cfg
         self.mode = mode if mode in ("bg", "live", "swarm") else "bg"
@@ -1523,6 +1563,12 @@ class VoiceController:
         if understand_fn is None and rpc_fn is None and cfg.understand:
             understand_fn = understand.Understander.from_config()
         self._understand = understand_fn if cfg.understand else None
+        early = cfg.speculative and self.mode == "live"
+        self._guess_fn = (understand_fn.twin() if isinstance(understand_fn, understand.Understander) else understand_fn) if early and self._understand else None
+        self._guess: _Guess | None = None  # of the pause going on now
+        self._guess_busy = False
+        self._paused = False  # this pause was noticed
+        self._page_ahead = (page_ahead or (PageAhead() if live_run_fn is None and self._live_lane else None)) if early else None
         self._pace_ms = cfg.step_delay_ms
         self._last_goal, self._last_goal_stopped = "", False
         self._last_said = ""
@@ -1666,6 +1712,7 @@ class VoiceController:
     def handle_stop(self, reason: str = "voice_stop", scope: str = "all", slot_id: str = "") -> dict:
         """Immediately preempt active runs and/or swarm slots (<100 ms target)."""
         t0 = time.monotonic()
+        self._forget_ahead()
         with self._lock:
             self._active_gen += 1
             self._active_cancel.set()
@@ -1787,19 +1834,27 @@ class VoiceController:
                 self._unfinished = None
             return self._unfinished[1] if self._unfinished else ""
 
-    def _ask_meaning(self, text: str, spoken_at: float | None = None) -> "understand.Understood | None":
-        """What this utterance means for the live browser run; None when the model gave no usable answer."""
+    def _situation(self, spoken_at: float | None) -> dict:
+        """What the text model is told besides the words themselves."""
         lead = self._lead_in(time.monotonic() if spoken_at is None else spoken_at)
         with self._lock:
             running = self._is_running() or bool(self._handing_over)
-            ctx = {
+            return {
                 "running": running, "active_goal": self._active_goal if running else "", "last_goal": self._last_goal,
                 "last_stopped": self._last_goal_stopped, "last_utterance": self._last_said,
                 "active_action": self._turn.last_action if running and self._turn else "", "turns": self._turns.context_lines(),
                 "unfinished": lead, "pace_ms": self._pace_ms, "page_title": self._last_title,
             }
+
+    def _ask_meaning(self, text: str, spoken_at: float | None = None, guess: _Guess | None = None) -> "understand.Understood | None":
+        """What this utterance means for the live browser run; None when the model gave no usable answer."""
+        ctx = self._situation(spoken_at)
+        running, lead = ctx["running"], ctx["unfinished"]
         got = understand.instant(text)
-        if got is None and self._understand is not None:
+        verdict = self._judge(guess, text, ctx) if got is None and guess is not None else ""
+        if verdict == "used":
+            got = guess.got
+        elif got is None and self._understand is not None:
             try:
                 got = self._understand(text, ctx)
             except Exception as exc:
@@ -1807,7 +1862,7 @@ class VoiceController:
         if got is None and running:
             got = understand.follow_up(text)
         fields = {
-            "text": text[:200], "running": running, "ok": got is not None,
+            "text": text[:200], "running": running, "ok": got is not None, **({"guess": verdict} if verdict else {}),
             **({k: v for k, v in dataclasses.asdict(got).items() if v} if got else {"error": getattr(self._understand, "last_error", "")}),
         }
         log_event("voice.understand", **fields)
@@ -1898,8 +1953,68 @@ class VoiceController:
             self._probe_heard_ms = None
             self._utt_onset = time.monotonic()
         self._sync_phase("listening")
+        self._drop_guess()
         if self.pointer_aware:
             self.lock_pointer_target()
+        self._read_page_ahead()
+
+    def _read_page_ahead(self) -> None:
+        """Start reading the page in front, in the background; not while a run is using it."""
+        if self._page_ahead is None or self._gate_open or self._active_thread is not None and self._active_thread.is_alive():
+            return
+        target = self._locked_target
+
+        def find() -> dict | None:
+            state = self._rpc("state", {"target": "live", "fresh": True})
+            return self._find_tab_fn("", live_state=state, pointer_target=target, allow_active_fallback=True)
+
+        self._page_ahead.start(find)
+
+    def _drop_guess(self) -> None:
+        guess, self._guess, self._paused = self._guess, None, False
+        if guess is not None:
+            guess.dropped = True
+
+    def maybe_guess(self, vad: EnergyVAD) -> bool:
+        """Early in a pause, ask in the background what the words so far mean. One question at a time; talking on drops it."""
+        if vad.pause_ms <= 0:
+            self._drop_guess()
+            return False
+        if vad.pause_ms < GUESS_PAUSE_MS:
+            return False
+        if not self._paused:
+            self._paused = True
+            if self._page_ahead is not None and not self._page_ahead.is_fresh(PAGE_AGE_S):
+                self._read_page_ahead()
+        if self._guess_fn is None or self._guess is not None or self._guess_busy or self._probe_busy or self._partial_stop or self._gate_open:
+            return False
+        wav = vad.peek_wav(self.cfg.min_speech_ms)
+        if wav is None:
+            return False
+        self._guess, self._guess_busy = _Guess(), True
+        threading.Thread(target=self._work_out, args=(self._guess, wav, self._utt_onset), name="oma-voice-guess", daemon=True).start()
+        return True
+
+    def _work_out(self, guess: _Guess, wav: bytes, spoken_at: float) -> None:
+        try:
+            text = str(self._asr.transcribe_wav(wav).get("text") or "").strip()
+            if guess.dropped or _is_filler_utterance(text) or is_clear_stop(text) or understand.instant(text) is not None:
+                return  # none of these is ever put to the model
+            guess.ctx = self._situation(spoken_at)
+            guess.text = text
+            guess.got = self._guess_fn(text, guess.ctx)
+        except Exception:
+            pass  # the finished utterance is asked about as usual
+        finally:
+            guess.done.set()
+            self._guess_busy = False
+
+    def _judge(self, guess: _Guess, text: str, ctx: dict) -> str:
+        """"used" when the guess was about these very words in this very situation and has an answer, else why not."""
+        why = ("resumed" if guess.dropped else "unheard" if not guess.text else "other words" if not _same_words(guess.text, text)
+               else "other situation" if guess.ctx != ctx else "late" if not guess.done.wait(GUESS_WAIT_S) else "no answer" if guess.got is None else "used")
+        guess.dropped = True
+        return why
 
     def make_vad(self) -> EnergyVAD:
         return EnergyVAD(
@@ -1907,6 +2022,7 @@ class VoiceController:
             silence_ms=self.cfg.vad_silence_ms,
             min_speech_ms=self.cfg.min_speech_ms,
             max_utterance_s=self.cfg.max_utterance_s,
+            pre_roll_ms=self.cfg.pre_roll_ms,
             on_onset=self._on_speech_onset,
         )
 
@@ -1988,7 +2104,13 @@ class VoiceController:
             self._utt_id += 1
             self._locked_target = None
             self._partial_stop = None
+        self._forget_ahead()
         self._settle_phase()
+
+    def _forget_ahead(self) -> None:
+        self._drop_guess()
+        if self._page_ahead is not None:
+            self._page_ahead.drop()
 
     def process_frame(self, vad: EnergyVAD, frame: bytes, recorder=None, async_run: bool = True) -> dict | None:
         """Feed one mic frame. Returns the routed result when it completes an utterance with words in it."""
@@ -1997,10 +2119,12 @@ class VoiceController:
         if wav_bytes is None:
             if vad.is_speaking:
                 self.maybe_probe_stop(vad)
+                self.maybe_guess(vad)
             elif was_speaking:  # too short to be speech
                 self.discard_utterance()
             return None
         clocks = LatencyClocks(endpoint_ms=vad.last_endpoint_ms)
+        guess, self._guess, self._paused = self._guess, None, False
         self._last_activity = time.monotonic()
 
         def _record(text: str, kind: str, asr_ms) -> None:
@@ -2053,7 +2177,7 @@ class VoiceController:
                 self._set_tile_voice_focus(stopped["slot_id"], locked=False)
             routed = {"ok": True, "kind": "stop", "partial": True, **stopped}
         else:
-            routed = self.handle_utterance(text, async_run=async_run, clocks=clocks, spoken_at=self._utt_onset)
+            routed = self.handle_utterance(text, async_run=async_run, clocks=clocks, spoken_at=self._utt_onset, guess=guess)
         if routed.get("kind") != "run":
             self._settle_phase()
         _record(text, str((routed or {}).get("kind") or ""), asr_res.get("asr_ms"))
@@ -2108,12 +2232,14 @@ class VoiceController:
         spoken_at: float | None = None,
         meant: "understand.Understood | None" = None,
         after_gen: int | None = None,
+        guess: _Guess | None = None,
     ) -> dict:
         """Process one transcribed utterance using speech-onset locked target or global overrides.
 
         spoken_at (time.monotonic() at speech onset) is set only for words heard by the microphone.
         meant and after_gen are set when a queued request starts: it was understood when it was said, and it only
         starts if nothing was stopped or asked for since run after_gen ended.
+        guess is what the text model was asked in the pause before this utterance ended; it counts only for the same words.
         """
         self._last_activity = time.monotonic()
         answered = self._answer_gate_by_voice(text, spoken_at) if meant is None else None
@@ -2140,7 +2266,7 @@ class VoiceController:
         # A clear stop never waits for the model; "stop the video" does, because it may not be meant for us
         unsure_stop = kind == "stop" and not is_clear_stop(text)
         if live and meant is None and (kind == "run" or unsure_stop):
-            meant = self._ask_meaning(text, spoken_at)
+            meant = self._ask_meaning(text, spoken_at, guess)
             if meant is not None:
                 if meant.pace and (meant.kind == "pace" or meant.pace != "normal"):
                     self.set_pace(meant.pace, text)
@@ -2400,6 +2526,7 @@ class VoiceController:
                         on_action=lambda info: self._turns.acted(turn, info),
                         recent_turns_fn=lambda: self._turns.prompt_line(skip=turn),
                         **({"step_count": meant.count} if meant is not None and meant.kind == "step" else {}),
+                        **({"page_ahead": self._page_ahead} if self._page_ahead is not None and cdp_match is not None else {}),
                     )
                 else:
                     res = self._run_fn(
@@ -2650,6 +2777,7 @@ class VoiceController:
                         self._emit({"event": "voice.world_distill", "session_dir": rec_sum["session_dir"]})
                 except Exception:
                     pass
+            self._forget_ahead()
             self._sync_bar("voice", {"listening": False, "heard": "", "pid": 0})
             self._sync_bar("live", {"active": False, "status": "", "goal": "", "phase": ""})
             try:
@@ -3134,6 +3262,8 @@ def voice_status(cfg: VoiceConfig) -> dict:
         "mic_available": bool(mic_cmd),
         "mic_device": cfg.mic_device or "default",
         "vad_silence_ms": cfg.vad_silence_ms,
+        "pre_roll_ms": cfg.pre_roll_ms,
+        "speculative": cfg.speculative,
         "vad_rms_threshold": cfg.vad_rms_threshold,
         "idle_timeout_s": cfg.idle_timeout_s,
         "hold_threshold_ms": cfg.hold_threshold_ms,

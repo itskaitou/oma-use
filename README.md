@@ -229,6 +229,8 @@ max_slots = 8         # configurable concurrency threshold (1..32; overflow queu
 asr_url        = "http://127.0.0.1:8178/inference"   # or OpenAI-compatible .../v1/audio/transcriptions
 asr_model      = "whisper-1"
 vad_silence_ms = 350
+pre_roll_ms    = 500    # sound kept from before speech was noticed, so the first syllable is not cut off
+speculative    = true   # live mode: while the last silence runs out, already read the page and work out the words; it never acts early
 idle_timeout_s = 120
 step_delay_ms  = 0      # pause between live actions; say "slower", "faster" or "normal speed" to change it
 understand     = true   # one short text call to the [vlm] model decides what you meant; false = built-in rules
