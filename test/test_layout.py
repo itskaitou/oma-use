@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import isolate  # noqa: F401
 import importlib.util
 import json
 import os
@@ -316,6 +317,66 @@ class TestReplayAndGuards(unittest.TestCase):
             # Secret redaction never leaks tokens/passwords
             clean = lay.sanitize_cmdline(["app", "--api-key", "sk-123", "--token=xyz", "--safe", "ok"])
             self.assertEqual(clean, ["app", "--api-key", "<REDACTED>", "--token=<REDACTED>", "--safe", "ok"])
+
+    def test_remote_or_missing_terminal_cwd_falls_back_to_local_dir(self):
+        with tempfile.TemporaryDirectory() as td:
+            sd = Path(td)
+            live_pid = os.getpid()
+            local_fallback = Path(td) / "local-home"
+            local_fallback.mkdir()
+            # Simulate a remote TUI session whose pidstate reports a remote-only path
+            (sd / f"pid-{live_pid}.json").write_text(json.dumps({
+                "pid": live_pid,
+                "host": "remote-host",
+                "threadId": "builder-a",
+                "cwd": "/root/Projects/remote-only-nonexistent-path",
+            }))
+            rule = {
+                "name": "agent-tui",
+                "match_cmdline": ["agent-cli/src/main.tsx"],
+                "exec": "agent-tui",
+                "shell_wrap": True,
+                "state_dir": str(sd),
+                "state_file_pattern": "pid-{pid}.json",
+                "cwd_field": "cwd",
+                "args": [
+                    {"field": "host", "flag": "--host", "parse_flags": ["--host"]},
+                    {"field": "threadId", "flag": "--resume", "parse_flags": ["-r", "--resume"]},
+                ],
+            }
+            client = {"address": "0xdef", "class": "foot", "initialClass": "foot", "title": "agent · remote", "pid": 200}
+            ptree = {
+                "pid": 200, "comm": "foot", "cmdline": ["foot"], "cwd": str(local_fallback),
+                "children": [{
+                    "pid": live_pid, "comm": "bun",
+                    "cmdline": ["bun", "/home/user/Projects/agent-cli/src/main.tsx"],
+                    "cwd": str(local_fallback),
+                }],
+            }
+            spec = lay.resolve_launch_spec(client, ptree, {}, {}, terminal_apps=[rule])
+            self.assertEqual(spec["kind"], "terminal-app")
+            # Remote cwd stays preserved in meta, while launch cmd/cwd use the accessible local directory
+            self.assertEqual(spec["meta"]["cwd"], "/root/Projects/remote-only-nonexistent-path")
+            self.assertEqual(spec["cwd"], str(local_fallback))
+            self.assertIn(f"--working-directory={local_fallback}", spec["cmd"])
+
+            # Direct build_terminal_launch with nonexistent path falls back to $HOME
+            cmd_missing = lay.build_terminal_launch("foot", "/nonexistent/remote/path", ["echo", "hi"])
+            self.assertEqual(cmd_missing[1], f"--working-directory={Path.home()}")
+
+            # Restore-time sanitizer rewrites stale saved snapshots with nonexistent remote workdirs
+            stale_foot = ["foot", "--working-directory=/root/Projects/remote-only", "-e", "bash"]
+            self.assertEqual(
+                lay._sanitize_terminal_workdir_args(stale_foot),
+                ["foot", f"--working-directory={Path.home()}", "-e", "bash"],
+            )
+            stale_kitty = ["kitty", "--directory", "/root/Projects/remote-only", "bash"]
+            self.assertEqual(
+                lay._sanitize_terminal_workdir_args(stale_kitty),
+                ["kitty", "--directory", str(Path.home()), "bash"],
+            )
+            valid_foot = ["foot", f"--working-directory={local_fallback}", "-e", "bash"]
+            self.assertEqual(lay._sanitize_terminal_workdir_args(valid_foot), valid_foot)
 
     def test_service_readiness_wait_restore_after_units_and_lock(self):
         with tempfile.TemporaryDirectory() as td:

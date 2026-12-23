@@ -5,7 +5,7 @@ Syntax examples:
   oma-use arrange --workspace 2 "0xA/0xB | 0xC | 0xD/0xE | 0xF"
   oma-use arrange "0xA:2 | 0xB:1"
   oma-use arrange "(0xA | 0xB) / 0xC"
-  oma-use arrange --append-rest "0xA | 'Soma Messages'"
+  oma-use arrange --append-rest "0xA | 'Team Messages'"
 """
 
 from __future__ import annotations
@@ -464,8 +464,12 @@ def plan_arrange_ops(
                 f'hl.dsp.focus({{ window = "address:{anchor}" }})',
                 f"focuswindow address:{anchor}",
             ))
+            # Hyprland 0.57 Lua `hl.dsp.layout("splitratio <delta>")` expects a delta from the
+            # freshly created 50/50 split (1.0), whereas legacy `splitratio exact <r>` accepts absolute.
+            delta = round(hypr_ratio - 1.0, 3)
+            delta_str = f"{delta:+.3f}"
             ops.append((
-                f'hl.dsp.layout("splitratio exact {hypr_ratio}")',
+                f'hl.dsp.layout("splitratio {delta_str}")',
                 f"splitratio exact {hypr_ratio}",
             ))
         emit(node.first, anchor)

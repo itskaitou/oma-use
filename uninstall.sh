@@ -10,6 +10,7 @@ SKILL_DIR="${OMA_USE_SKILL_DIR:-$HOME/.agents/skills/oma-use}"
 rm -f \
   "$BIN_DIR/oma-use" \
   "$BIN_DIR/oma-use-bg" \
+  "$BIN_DIR/oma-used" \
   "$BIN_DIR/omarchy-hyprland-window-list" \
   "$BIN_DIR/omarchy-hyprland-window-focus" \
   "$BIN_DIR/omarchy-hyprland-window-split" \

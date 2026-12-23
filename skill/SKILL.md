@@ -48,6 +48,21 @@ oma-use bg peek [start|stop|status] [--size 480x360]   # live floating corner Pi
 oma-use bg record start [--out FILE] && oma-use bg record stop --json
 oma-use bg clean                               # close all bg windows
 oma-use bg stop
+
+# Fast-loop runner, declarative safety policy & resident native daemon (`oma-used`, background-first):
+oma-use run "click \"Search\" then type \"hyprland\" and press Return"  # default --bg, Tier-0 ~1ms + OpenAI-compatible VLM
+oma-use run --bg --allow auth "click \"Verify Login\" then type \"482-917\" into \"Login Code\""
+oma-use run --live --hud "scroll down 3"       # opt-in live steering with <15ms hardware preemption & click-through HUD
+oma-use policy show                            # Safe defaults out of the box. Your machine, your policy.
+oma-use policy allow auth localhost            # per-domain/app allowlists (`privilege` / sudo always stays gated)
+oma-use policy deny auth localhost             # remove allowlist entry or deny category
+oma-use policy reset                           # reset to safe defaults ("ask")
+oma-use swarm [--tile] [--max-slots N] [--range 1..8] [--observer auto]  # parallel multi-desktop swarm (alias: factory)
+oma-use swarm submit "<goal>" [--name LABEL] [--allow CATS] [--wait]
+oma-use swarm status [--json] && oma-use swarm stop <SLOT|--all>
+oma-use voice [--bg|--live|--swarm] [status]   # always-open silent voice channel (local ASR, <100ms 'stop', zero TTS)
+oma-use annotate --text "<note>" [--box X,Y,W,H] [--point X,Y] [--ttl 5] [--clear|--list]
+oma-use daemon status                          # inspect oma-used AF_UNIX daemon (<1ms cached state, capture ring, virtual input)
 ```
 
 ## Seeing the User's Screen, Workspace, or Window (Read-Only, Zero Disruption)
@@ -80,7 +95,7 @@ When the user asks to inspect or rearrange their **live** Hyprland workspace:
 2. **Rearrange declaratively in 1 atomic frame (~20ms, zero dwindle tree algebra, auto-pulls windows from other workspaces, restores focus):**
    ```bash
    # `|` = columns, `/` = vertical stack, `( )` = grouping, `:weight` = relative size (e.g. `:2`)
-   oma-use arrange --workspace 2 "0xA/0xB | 0xC | 0xD/0xE | 'Soma Messages'"
+   oma-use arrange --workspace 2 "0xA/0xB | 0xC | 0xD/0xE | 'Messages'"
    oma-use arrange "0xA:2 | 0xB:1" --dry-run   # preview tree + exact hyprctl batch ops
    oma-use arrange --append-rest "0xA | 0xB"   # keep any unmentioned workspace windows in a trailing column
    ```
@@ -109,12 +124,16 @@ oma-use drag <x1> <y1> <x2> <y2> [--steps 12]
 oma-use key <combo> [--window ADDR]            # send_key_state down/up (no stuck keys)
 oma-use type [--window ADDR] <text>
 oma-use find <query> [--json]                  # searches live `omarchy commands --json` + Hyprland Lua bindings
-oma-use doctor [--json]
+oma-use world show [HOST] | distill latest [--dry-run] | reset HOST   # what live runs learned per website
+oma-use doctor [--json] [--offline]            # read-only health check, with a fix for each problem
+oma-use mcp --print-config --host claude       # MCP setup snippet (also codex, cursor, opencode, antigravity, agy)
 ```
 
 ## Rules
 - **Never use the user's live desktop or live browsers unless explicitly requested** — always run GUI apps, browser QA, and visual checks inside `oma-use bg` (which enforces an isolated hidden display and isolated browser profile so Chromium/Brave never leaks tabs via `SingletonSocket`), or mock openers in tests. Set `OMA_USE_NO_LIVE_LAUNCH=1` in agent environments to hard-block `oma-use launch` against the live desktop.
 - **Never pop any visual preview, image viewer, or QA window over the user's live desktop** — including `omarchy agent look plugin/app/theme` (which flashes a floating window on live Hyprland even with `no_initial_focus`), `imv`, `mpv`, `omaview`, or browser previews. Do all visual inspection, app/UI review, and screenshot QA inside `oma-use bg` (or by reading PNG files directly without opening a window on the user's workspace).
+- **Hyprland 0.57 uses Lua dispatchers** — never guess legacy `hyprctl dispatch closewindow|exec|focuswindow ...` syntax; use `oma-use window close|focus|...`, `oma-use launch`, `oma-use arrange`, or `oma-use batch` (and use `oma-use state --workspace all` / `oma-use layout show last` for 1-call workspace + TUI thread discovery).
+- **Hyprland reuses window `0x...` addresses immediately after close** — when closing and relaunching windows in a script, always distinguish old vs. new windows by **`pid`**, never by Hyprland window `address`.
 - Never run `ydotool` or send clicks/typing to the user's live desktop unless explicitly asked — use `oma-use bg` for background GUI work.
 - Never run raw `omarchy screenrecord` across multiple tool calls — use `oma-use record start` / `stop` (or `oma-use bg record`).
 - Never read the user's live clipboard (`oma-use clip get`) unless explicitly asked.

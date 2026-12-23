@@ -441,6 +441,39 @@ def match_terminal_app_rule(node: dict[str, Any], rules: list[dict[str, Any]]) -
     return None
 
 
+def _local_work_dir(cwd: str | None, fallback: str | None = None) -> str:
+    """Return a locally accessible non-root working directory, falling back to $HOME."""
+    for cand in (cwd, fallback):
+        if cand and isinstance(cand, str) and cand.startswith("/") and cand != "/":
+            if os.path.isdir(cand) and os.access(cand, os.X_OK):
+                return cand
+    return str(Path.home())
+
+
+def _sanitize_terminal_workdir_args(cmd: list[str]) -> list[str]:
+    """Rewrite nonexistent/remote terminal --working-directory / --directory flags to $HOME at restore time."""
+    if not cmd:
+        return cmd
+    out: list[str] = []
+    home = str(Path.home())
+    i = 0
+    while i < len(cmd):
+        arg = cmd[i]
+        if arg.startswith("--working-directory="):
+            val = arg.split("=", 1)[1]
+            out.append(f"--working-directory={_local_work_dir(val)}")
+            i += 1
+            continue
+        if arg in ("--working-directory", "--directory") and i + 1 < len(cmd):
+            out.append(arg)
+            out.append(_local_work_dir(cmd[i + 1]))
+            i += 2
+            continue
+        out.append(arg)
+        i += 1
+    return out
+
+
 def build_terminal_launch(
     term_class: str,
     cwd: str | None,
@@ -448,7 +481,7 @@ def build_terminal_launch(
     shell_wrap: bool = False,
 ) -> list[str]:
     cls = term_class.lower()
-    work_dir = cwd if cwd and cwd.startswith("/") and cwd != "/" else str(Path.home())
+    work_dir = _local_work_dir(cwd)
     if inner_cmd and shell_wrap:
         inner_str = " ".join(shlex.quote(x) for x in inner_cmd) + "; exec bash"
         exec_args = ["bash", "-lc", inner_str]
@@ -829,13 +862,17 @@ def resolve_launch_spec(
                         meta[field] = str(val)
                 if pin and pin.get("title"):
                     meta["title"] = pin["title"]
+                local_cwd = _local_work_dir(
+                    cwd,
+                    fallback=n.get("cwd") or (proc_tree.get("cwd") if proc_tree else None),
+                )
                 cmd = build_terminal_launch(
                     cls_l or "foot",
-                    cwd,
+                    local_cwd,
                     app_cmd,
                     shell_wrap=bool(rule.get("shell_wrap", True)),
                 )
-                return {"kind": "terminal-app", "cmd": cmd, "cwd": cwd, "meta": meta}
+                return {"kind": "terminal-app", "cmd": cmd, "cwd": local_cwd, "meta": meta}
 
         # Standard terminal: find deepest shell cwd & any foreground non-shell app
         shell_cwd = None
@@ -1176,9 +1213,10 @@ class HyprBackend:
         return self.dispatch(f'hl.dsp.layout("preselect {direction}")', f"layoutmsg preselect {direction}")
 
     def set_splitratio(self, ratio_0_to_1: float) -> bool:
-        # Hyprland dwindle splitratio ranges 0.1..1.9 where 1.0 == 50/50
+        # Hyprland dwindle splitratio ranges 0.1..1.9 where 1.0 == 50/50; Lua takes delta from 1.0.
         hypr_ratio = round(max(0.1, min(1.9, ratio_0_to_1 * 2.0)), 3)
-        return self.dispatch(f'hl.dsp.layout("splitratio exact {hypr_ratio}")', f"splitratio exact {hypr_ratio}")
+        delta_str = f"{round(hypr_ratio - 1.0, 3):+.3f}"
+        return self.dispatch(f'hl.dsp.layout("splitratio {delta_str}")', f"splitratio exact {hypr_ratio}")
 
     def resize_relative(self, addr: str, dx: int, dy: int) -> bool:
         return self.batch([
@@ -1746,9 +1784,10 @@ def wait_for_services_ready(
 def _spawn_process(cmd: list[str], cwd: str | None = None, env: dict[str, str] | None = None) -> None:
     if not cmd:
         return
-    work_dir = cwd if cwd and os.path.isdir(cwd) else str(Path.home())
+    work_dir = _local_work_dir(cwd)
+    safe_cmd = _sanitize_terminal_workdir_args(cmd)
     subprocess.Popen(
-        cmd,
+        safe_cmd,
         cwd=work_dir,
         env=env,
         stdin=subprocess.DEVNULL,

@@ -127,6 +127,135 @@ def get_sway_windows(swaysock: str | None) -> list[dict]:
     return wins
 
 
+def normalize_hyprland_clients(clients: list[dict], active_address: str = "") -> list[dict]:
+    """Convert Hyprland `j/clients` (or oma-used state windows) into uniform window rects for AT-SPI2 mapping."""
+    wins = []
+    for c in clients or []:
+        if "rect" in c and isinstance(c["rect"], list) and len(c["rect"]) == 4:
+            rect = [int(v) for v in c["rect"]]
+        else:
+            at = c.get("at") or [0, 0]
+            sz = c.get("size") or [0, 0]
+            rect = [int(at[0]), int(at[1]), int(sz[0]), int(sz[1])]
+        addr = c.get("address") or c.get("id") or ""
+        wins.append({
+            "id": addr,
+            "pid": int(c.get("pid") or 0),
+            "app_id": c.get("class") or c.get("app_id") or "",
+            "title": c.get("title") or "",
+            "focused": bool(c.get("focused") or (active_address and addr == active_address)),
+            "rect": rect,
+        })
+    return wins
+
+
+def get_hyprland_windows(clients: list[dict] | None = None) -> list[dict]:
+    """Fetch Hyprland window rects via direct .socket.sock (or normalize pre-fetched clients)."""
+    if clients is not None:
+        return normalize_hyprland_clients(clients)
+    import glob
+    import socket
+
+    rt = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
+    if not sig:
+        cands = sorted(glob.glob(os.path.join(rt, "hypr", "*")), key=os.path.getmtime, reverse=True)
+        for c in cands:
+            if os.path.exists(os.path.join(c, ".socket.sock")):
+                sig = os.path.basename(c)
+                break
+    if not sig:
+        return []
+    sock_path = os.path.join(rt, "hypr", sig, ".socket.sock")
+    if not os.path.exists(sock_path):
+        return []
+
+    def _req(cmd: str):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(0.8)
+        try:
+            s.connect(sock_path)
+            s.sendall(cmd.encode("utf-8"))
+            chunks = []
+            while True:
+                d = s.recv(65536)
+                if not d:
+                    break
+                chunks.append(d)
+            return json.loads(b"".join(chunks).decode("utf-8", "replace"))
+        finally:
+            s.close()
+
+    try:
+        raw_clients = _req("j/clients")
+        active = _req("j/activewindow")
+        active_addr = active.get("address", "") if isinstance(active, dict) else ""
+        return normalize_hyprland_clients(raw_clients if isinstance(raw_clients, list) else [], active_addr)
+    except Exception:
+        return []
+
+
+def resolve_compositor_windows(swaysock: str | None = None, windows: list[dict] | None = None) -> list[dict]:
+    if windows is not None:
+        return normalize_hyprland_clients(windows)
+    if swaysock:
+        return get_sway_windows(swaysock)
+    return get_hyprland_windows()
+
+
+def _ax_item_key(it: dict) -> tuple:
+    return (
+        it.get("app", ""),
+        str(it.get("window_id", "")),
+        it.get("role", ""),
+        it.get("name", ""),
+    )
+
+
+def diff_ax_trees(prev_items: list[dict], curr_items: list[dict]) -> dict:
+    """Compute a pruned incremental AX diff between two element snapshots."""
+    prev_map: dict[tuple, list[dict]] = {}
+    for it in prev_items or []:
+        prev_map.setdefault(_ax_item_key(it), []).append(it)
+
+    curr_map: dict[tuple, list[dict]] = {}
+    for it in curr_items or []:
+        curr_map.setdefault(_ax_item_key(it), []).append(it)
+
+    added: list[dict] = []
+    removed: list[dict] = []
+    changed: list[dict] = []
+    unchanged = 0
+
+    all_keys = set(prev_map.keys()) | set(curr_map.keys())
+    for k in all_keys:
+        p_list = prev_map.get(k, [])
+        c_list = curr_map.get(k, [])
+        shared = min(len(p_list), len(c_list))
+        for i in range(shared):
+            p, c = p_list[i], c_list[i]
+            if abs(p.get("cx", 0) - c.get("cx", 0)) <= 4 and abs(p.get("cy", 0) - c.get("cy", 0)) <= 4 and p.get("box") == c.get("box"):
+                unchanged += 1
+            else:
+                changed.append({"before": p, "after": c})
+        if len(c_list) > shared:
+            added.extend(c_list[shared:])
+        if len(p_list) > shared:
+            removed.extend(p_list[shared:])
+
+    added.sort(key=lambda it: it.get("ref", 0))
+    removed.sort(key=lambda it: it.get("ref", 0))
+    changed.sort(key=lambda pair: pair["after"].get("ref", 0))
+    return {
+        "has_changes": bool(added or removed or changed),
+        "total": len(curr_items or []),
+        "unchanged_count": unchanged,
+        "added": added,
+        "removed": removed,
+        "changed": changed,
+    }
+
+
 def match_window_rect(app_name: str, frame_name: str, frame_w: int, frame_h: int, wins: list[dict]) -> dict | None:
     if not wins:
         return None
@@ -159,6 +288,54 @@ def match_window_rect(app_name: str, frame_name: str, frame_w: int, frame_h: int
     return best
 
 
+def _verify_atspi_bus_reachable() -> None:
+    """Pre-check AT-SPI2/D-Bus AF_UNIX socket before calling libatspi, which aborts (SIGABRT) via g_error if unreachable."""
+    import socket
+
+    addr = (os.environ.get("AT_SPI_BUS_ADDRESS") or "").strip()
+    if not addr:
+        addr = (os.environ.get("DBUS_SESSION_BUS_ADDRESS") or "").strip()
+    if not addr:
+        raise RuntimeError("AT-SPI2 bus unavailable (neither AT_SPI_BUS_ADDRESS nor DBUS_SESSION_BUS_ADDRESS is set)")
+
+    # Parse D-Bus address entries (`unix:path=/run/...` or `unix:abstract=...`)
+    checked_any = False
+    for entry in addr.split(";"):
+        entry = entry.strip()
+        if not entry.startswith("unix:"):
+            continue
+        params = {}
+        for part in entry[5:].split(","):
+            if "=" in part:
+                k, v = part.split("=", 1)
+                params[k.strip()] = v.strip()
+        target = None
+        if "path" in params:
+            p = params["path"]
+            checked_any = True
+            if not os.path.exists(p):
+                continue
+            target = p
+        elif "abstract" in params:
+            checked_any = True
+            target = "\0" + params["abstract"]
+        if target is not None:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(0.15)
+            try:
+                s.connect(target)
+                return
+            except OSError:
+                continue
+            finally:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+    if checked_any:
+        raise RuntimeError(f"AT-SPI2 bus socket unreachable ({addr})")
+
+
 def _load_atspi():
     try:
         import gi
@@ -169,9 +346,16 @@ def _load_atspi():
         raise RuntimeError(f"AT-SPI2 Python bindings unavailable: {exc}")
 
 
-def collect_tree(window_query: str = "", include_all: bool = False, swaysock: str | None = None, limit: int = 120) -> list[dict]:
+def collect_tree(
+    window_query: str = "",
+    include_all: bool = False,
+    swaysock: str | None = None,
+    limit: int = 120,
+    windows: list[dict] | None = None,
+) -> list[dict]:
+    _verify_atspi_bus_reachable()
     Atspi = _load_atspi()
-    wins = get_sway_windows(swaysock)
+    wins = resolve_compositor_windows(swaysock=swaysock, windows=windows)
     wq = window_query.lower().strip()
     desktop = Atspi.get_desktop(0)
     n_apps = desktop.get_child_count()
@@ -285,10 +469,35 @@ def collect_tree(window_query: str = "", include_all: bool = False, swaysock: st
     return items
 
 
-def collect_text(window_query: str = "", swaysock: str | None = None, limit: int = 200) -> list[dict]:
+def read_text_iface(Atspi, node, max_chars: int = 2000) -> str:
+    """Text of a node's AT-SPI2 Text interface, or "".
+
+    get_text_iface() hands back the Accessible itself, whose own deprecated
+    get_text() takes no range and shadows Atspi.Text.get_text(start, end), so the
+    Text interface functions are called unbound on the node. A GTK3 TextView has
+    no accessible name, so without this its text was never read.
+    """
+    try:
+        if not node.get_text_iface():
+            return ""
+        n_chars = Atspi.Text.get_character_count(node)
+        if not 0 < n_chars <= max_chars:
+            return ""
+        return Atspi.Text.get_text(node, 0, n_chars) or ""
+    except Exception:
+        return ""
+
+
+def collect_text(
+    window_query: str = "",
+    swaysock: str | None = None,
+    limit: int = 200,
+    windows: list[dict] | None = None,
+) -> list[dict]:
     """Read visible text directly from AT-SPI2 without taking screenshots."""
+    _verify_atspi_bus_reachable()
     Atspi = _load_atspi()
-    wins = get_sway_windows(swaysock)
+    wins = resolve_compositor_windows(swaysock=swaysock, windows=windows)
     wq = window_query.lower().strip()
     desktop = Atspi.get_desktop(0)
     n_apps = desktop.get_child_count()
@@ -320,16 +529,10 @@ def collect_text(window_query: str = "", swaysock: str | None = None, limit: int
 
             if (showing or visible) and role in TEXT_ROLES:
                 txt = ""
-                try:
-                    ti = node.get_text_iface()
-                    if ti:
-                        n_chars = ti.get_character_count()
-                        if 0 < n_chars <= 2000:
-                            raw = ti.get_text(0, n_chars) or ""
-                            # Strip object replacement characters Chromium emits for inline children
-                            txt = " ".join(raw.replace("\ufffc", " ").split())
-                except Exception:
-                    pass
+                raw = read_text_iface(Atspi, node)
+                if raw:
+                    # Strip object replacement characters Chromium emits for inline children
+                    txt = " ".join(raw.replace("\ufffc", " ").split())
                 if not txt:
                     txt = name
 
@@ -613,7 +816,49 @@ def main():
     p_ann.add_argument("--refs-file", default="")
     p_ann.add_argument("--backend", choices=["auto", "pil", "magick"], default="auto")
 
+    p_srv = sub.add_parser("serve")
+    p_srv.add_argument("--swaysock", default=os.environ.get("SWAYSOCK", ""))
+
     args = ap.parse_args()
+
+    if args.cmd == "serve":
+        # Persistent resident AT-SPI2 worker bound to one session's AT_SPI_BUS_ADDRESS.
+        # Eliminates ~95ms Python + PyGObject startup overhead on every ax.tree / ax.text turn.
+        _load_atspi()
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                req = json.loads(line)
+                op = str(req.get("op") or "")
+                wins = req.get("windows") if isinstance(req.get("windows"), list) else None
+                if op == "ping":
+                    resp = {"ok": True, "pong": True}
+                elif op == "tree":
+                    items = collect_tree(
+                        window_query=str(req.get("window") or ""),
+                        include_all=bool(req.get("all", False)),
+                        swaysock=args.swaysock or None,
+                        limit=int(req.get("limit") or 120),
+                        windows=wins,
+                    )
+                    resp = {"ok": True, "items": items}
+                elif op == "read":
+                    items = collect_text(
+                        window_query=str(req.get("window") or ""),
+                        swaysock=args.swaysock or None,
+                        limit=int(req.get("limit") or 200),
+                        windows=wins,
+                    )
+                    resp = {"ok": True, "items": items}
+                else:
+                    resp = {"ok": False, "error": f"unknown_op:{op}"}
+            except Exception as exc:
+                resp = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            sys.stdout.write(json.dumps(resp) + "\n")
+            sys.stdout.flush()
+        return
 
     if args.cmd == "tree":
         items = collect_tree(args.window, args.all, args.swaysock, args.limit)

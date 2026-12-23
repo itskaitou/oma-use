@@ -6,9 +6,15 @@ set -euo pipefail
 # Isolate mocked CLI tests from caller-level agent live-display guard variables and live display sockets
 unset OMA_USE_NO_LIVE_LAUNCH OMA_ALLOW_LIVE_DISPLAY WAYLAND_DISPLAY DISPLAY HYPRLAND_INSTANCE_SIGNATURE
 
+# Never answer a request that is really waiting, nor follow this machine's own policy or safety mode
+export OMA_USE_GATES_DIR
+# Never probe a real browser
+export OMA_USE_LIVE_CDP_URL="http://127.0.0.1:9"
 REPO_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
+OMA_USE_GATES_DIR="$TMP/gates"
+export XDG_STATE_HOME="$TMP/state"  # logs of the code under test stay out of ~/.local/state
 
 PASS=0
 assert_eq() {
@@ -215,7 +221,7 @@ find_bind=$(oma-use find togglesplit --json)
 assert_eq "find.bindings" "$(jq '.bindings | length' <<<"$find_bind")" "1"
 
 # Doctor
-doc_json=$(oma-use doctor --json)
+doc_json=$(oma-use doctor --json --offline)
 assert_eq "doctor.lua" "$(jq -r '.hyprlandLua' <<<"$doc_json")" "true"
 
 lua_log=$(cat "$MOCK_LOG")
@@ -255,6 +261,8 @@ cat >"$FAKE_OMA_BIN/omarchy" <<EOF
 printf 'omarchy %s\n' "\$*" >>"$FAKE_OMA_LOG"
 EOF
 chmod +x "$FAKE_OMA_BIN/omarchy-shell" "$FAKE_OMA_BIN/omarchy"
+OLD_ID=$(sed -n 's/^ *OLD_PLUGIN_ID="\(.*\)"$/\1/p' "$REPO_DIR/install.sh")  # the bar plugin's ID up to 0.4
+mkdir -p "$FAKE_HOME/.config/omarchy/plugins/$OLD_ID" "$FAKE_HOME/.config/omarchy/plugins/someone.else"
 HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_HOME/.config" XDG_STATE_HOME="$FAKE_HOME/.local/state" \
   WAYLAND_DISPLAY="wayland-mock" PATH="$FAKE_OMA_BIN:$PATH" "$REPO_DIR/install.sh" >/dev/null
 [[ -x "$FAKE_HOME/.local/bin/oma-use" ]] || { echo "FAIL: oma-use not installed" >&2; exit 1; }
@@ -270,9 +278,12 @@ HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_HOME/.config" XDG_STATE_HOME="$FAKE_HOM
 [[ -r "$FAKE_HOME/.local/state/oma-use/bg/status.json" ]] || { echo "FAIL: status.json seed missing" >&2; exit 1; }
 [[ -L "$FAKE_HOME/.claude/skills/oma-use" ]] || { echo "FAIL: claude skill link missing" >&2; exit 1; }
 [[ -L "$FAKE_HOME/.codex/skills/oma-use" ]] || { echo "FAIL: codex skill link missing" >&2; exit 1; }
+[[ -n $OLD_ID && ! -e "$FAKE_HOME/.config/omarchy/plugins/$OLD_ID" ]] || { echo "FAIL: old bar plugin not removed" >&2; exit 1; }
+[[ -d "$FAKE_HOME/.config/omarchy/plugins/someone.else" ]] || { echo "FAIL: another plugin was removed" >&2; exit 1; }
 oma_inst_log=$(cat "$FAKE_OMA_LOG")
+assert_contains "install.oldplugin.remove" "$oma_inst_log" "omarchy bar remove $OLD_ID"
 assert_contains "install.plugin.rescan" "$oma_inst_log" "omarchy-shell shell rescanPlugins"
-assert_contains "install.plugin.enable" "$oma_inst_log" "omarchy plugin enable itskaitou.oma-use --section right"
+assert_contains "install.plugin.enable" "$oma_inst_log" "omarchy plugin enable itskaitou.oma-use --section centerBegin"
 HOME="$FAKE_HOME" "$FAKE_HOME/.local/bin/oma-use" version | grep -q '^oma-use '
 (( ++PASS ))
 
@@ -324,7 +335,7 @@ fi
 
 echo "=== 7. Test oma-use layout save/restore/auto & shutdown-storm guard ==="
 python3 -m py_compile "$REPO_DIR/lib/oma-use-layout.py"
-python3 -m unittest discover -s "$REPO_DIR/test" -p "test_*.py" -v
+OMA_USE_CONFIG="$TMP/no-config.toml" python3 -m unittest discover -s "$REPO_DIR/test" -p "test_*.py" -v
 (( ++PASS ))
 
 echo "=== 8. Test live-launch guard & bg browser SingletonSocket wrapper ==="
@@ -838,5 +849,21 @@ if PATH="$BG_X11_MOCK:$REPO_DIR/bin:$PATH" XDG_RUNTIME_DIR="$BG_X11_HOST_RT" OMA
   exit 1
 fi
 (( ++PASS ))
+
+echo "=== 12. Test swarm, factory alias, voice status, and annotate CLI wiring ==="
+swarm_help=$("$REPO_DIR/bin/oma-use" swarm --help 2>&1)
+assert_contains "cli.swarm.help.tile" "$swarm_help" "--tile"
+swarm_ui_help=$("$REPO_DIR/bin/oma-use" swarm ui --help 2>&1)
+assert_contains "cli.swarm.ui.help.max_slots" "$swarm_ui_help" "--max-slots"
+assert_contains "cli.swarm.ui.help.tile" "$swarm_ui_help" "--tile"
+factory_help=$("$REPO_DIR/bin/oma-use" factory --help 2>&1)
+assert_contains "cli.factory.alias.prog" "$factory_help" "oma-use factory"
+ann_help=$("$REPO_DIR/bin/oma-use" annotate --help 2>&1)
+assert_contains "cli.annotate.help.box" "$ann_help" "--box"
+assert_contains "cli.annotate.help.ttl" "$ann_help" "--ttl"
+voice_st=$(HOME="$TMP/fakehome" "$REPO_DIR/bin/oma-use" voice status --json)
+assert_eq "cli.voice.status.ok" "$(jq -r '.ok' <<<"$voice_st")" "true"
+assert_eq "cli.voice.status.zero_tts" "$(jq -r '.tts_enabled' <<<"$voice_st")" "false"
+assert_eq "cli.voice.status.pointer_aware" "$(jq -r '.pointer_aware' <<<"$voice_st")" "true"
 
 echo "ALL TESTS PASSED ($PASS assertions)"

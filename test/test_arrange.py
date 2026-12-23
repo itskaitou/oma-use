@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import isolate  # noqa: F401
 import importlib.util
 import sys
 import unittest
@@ -73,9 +74,9 @@ class TestArrangeParser(unittest.TestCase):
         self.assertAlmostEqual(tree.first.ratio, 0.5, places=3)
 
     def test_quoted_selectors_and_address_prefix(self):
-        tree = arr.parse_spec('address:0xaa1 | "Soma Messages":2')
+        tree = arr.parse_spec('address:0xaa1 | "Team Messages":2')
         leaves = arr.iter_leaves(tree)
-        self.assertEqual([lf.token for lf in leaves], ["address:0xaa1", "Soma Messages"])
+        self.assertEqual([lf.token for lf in leaves], ["address:0xaa1", "Team Messages"])
         self.assertAlmostEqual(tree.ratio, 1.0 / 3.0, places=3)
 
     def test_invalid_specs_raise_spec_error(self):
@@ -92,9 +93,9 @@ class TestArrangeResolutionAndPlanning(unittest.TestCase):
             _client("0xb1", ws=2, title="Mid", x=850, y=0),
             _client("0xc1", ws=2, title="Right Top", x=1700, y=0),
             _client("0xc2", ws=2, title="Right Bot", x=1700, y=700),
-            _client("0xd1", ws=11, cls="messages", title="Soma Messages", floating=True),
+            _client("0xd1", ws=11, cls="messages", title="Team Messages", floating=True),
         ]
-        parsed = arr.parse_spec("0xa1/0xa2 | 0xb1 | 0xc1/0xc2 | 'Soma Messages'")
+        parsed = arr.parse_spec("0xa1/0xa2 | 0xb1 | 0xc1/0xc2 | 'Team Messages'")
         tree, by_addr = arr.resolve_tree(parsed, clients, target_ws=2)
         ops = arr.plan_arrange_ops(tree, by_addr, target_ws=2, restore_focus="0xc1")
 
@@ -117,7 +118,9 @@ class TestArrangeResolutionAndPlanning(unittest.TestCase):
         tree, by_addr = arr.resolve_tree(parsed, clients, target_ws=2)
         ops = arr.plan_arrange_ops(tree, by_addr, target_ws=2)
         lua_cmds = [lu for lu, _ in ops]
-        self.assertTrue(any("splitratio exact 0.667" in c for c in lua_cmds))
+        legacy_cmds = [lg for _, lg in ops]
+        self.assertTrue(any("splitratio -0.333" in c for c in lua_cmds))
+        self.assertTrue(any("splitratio exact 0.667" in c for c in legacy_cmds))
 
     def test_unmentioned_window_fails_unless_append_rest_or_rest_token(self):
         clients = [_client("0x1", ws=2), _client("0x2", ws=2), _client("0x3", ws=2)]

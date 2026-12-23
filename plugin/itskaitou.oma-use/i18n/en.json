@@ -1,18 +1,29 @@
 {
-  "title": "oma-use bg",
-  "live": "LIVE",
-  "tooltip": "oma-use hidden display active — hover to peek, click to pin",
+  "title": "oma-use",
+  "live": "live",
+  "tooltipIdle": "oma-use · Click or Alt+/ to speak",
+  "tooltipListening": "oma-use · Listening — click or Alt+/ to stop",
+  "tooltipWorking": "oma-use · Hover to glance, click to pin",
+  "tooltipNeedsYou": "oma-use · Paused for your review",
+  "needsYou": "Needs you",
+  "listeningPlaceholder": "Listening…",
+  "listeningSub": "Alt+/ · %1",
+  "bothScreens": "Both screens",
+  "activeHeader": "Active · %1",
+  "hiddenDisplay": "hidden display",
+  "workspace8": "workspace 8",
+  "previewLoading": "Capturing live preview…",
+  "noWindows": "Empty hidden display",
+  "voice": "Voice",
+  "popOut": "Pop Out",
+  "jump": "Jump",
+  "clean": "Clean",
+  "stop": "Stop",
+  "continueAction": "Continue",
+  "safetyDefaultTitle": "Paused on protected field",
+  "safetyDefaultDetail": "It will not act here without you.",
   "windows": {
     "one": "%1 window",
     "other": "%1 windows"
-  },
-  "sessions": {
-    "one": "%1 session",
-    "other": "%1 sessions"
-  },
-  "previewLoading": "Capturing live preview…",
-  "noWindows": "Empty hidden display",
-  "popOut": "Pop Out",
-  "clean": "Clean",
-  "stop": "Stop"
+  }
 }

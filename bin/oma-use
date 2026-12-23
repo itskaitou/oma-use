@@ -4,7 +4,7 @@
 
 set -euo pipefail
 
-OMA_USE_VERSION="0.4.0"
+OMA_USE_VERSION="0.5.0"
 
 # Resolve script directory (follows symlinks)
 SCRIPT_PATH="${BASH_SOURCE[0]}"
@@ -80,9 +80,23 @@ Window & Tiling (Hyprland 0.57+ Lua & legacy compatible, zero focus theft):
                                                  Workspace inspection and switching
   layout <save|restore|list|show|auto> ...       Save/restore Hyprland dwindle layouts & toggle once-per-boot auto-restore
 
-Capture, Background Desktop & Apps:
+Capture, Background Desktop, Daemon & Fast-Loop Runner:
   bg <start|stop|status|run|tree|click|type|shot|record|batch|...> ...
                                                  Isolated hidden desktop (own cursor/keyboard/clipboard + AT-SPI2 tree & --som)
+  run [--bg|--live] [-S NAME] [--hud] [--allow CATS] [--confirm-irreversible] [--json] "<goal>"
+                                                 Background-first fast-loop runner (Tier-0 grammar + OpenAI-compatible VLM)
+  swarm [--tile] [--max-slots N] [submit|status|stop|config] ...
+                                                 Multi-desktop parallel agent swarm (configurable concurrency + native Hyprland --tile)
+  factory [...]                                  Backwards-compatible alias for `oma-use swarm`
+  voice [--bg|--live|--swarm] [status]           Always-open silent voice channel (local ASR + <100ms 'stop' + on-screen notes, zero TTS)
+  voice --live --record-video                    Also film the whole monitor (off by default; masked frames, trace and voice clips are always kept)
+  voice <approve [--always-domain]|deny> [--gate ID]
+                                                 Answer a live run paused by SafetyGuard (bar, voice or your terminal; not agents)
+  voice mode [ask|auto|read_only]                Safety mode for live browser runs
+  annotate [--text STR] [--box X,Y,W,H] [--point X,Y] [--ttl SEC] [--clear|--list]
+                                                 Click-through Wayland Layer-Shell highlight boxes, pointers & 1-line notes
+  policy <show|allow|deny|reset> [CAT] [TARGET]  Declarative safety allowlists ("Safe defaults. Your machine, your policy.")
+  daemon <start|stop|status|ping|rpc ...>        Resident native Wayland/Hyprland daemon (oma-used: <5ms state, capture ring, virtual input)
   record <start|stop|status> ...                 Agent-safe persistent screen recording (survives across tool calls)
   launch <target> [--url|--tui|--app] [--wait] [--timeout SEC] [--json]
                                                  Launch app/URL/TUI and optionally wait for its window address
@@ -98,7 +112,10 @@ Input, Clipboard & Discovery (zero root / zero ydotool):
   cursor [pos|move X Y]                          Read or move cursor coordinates
   clip <get|set> [text]                          Wayland clipboard helper (wl-paste / wl-copy)
   find <query> [--json]                          Search live omarchy commands & Hyprland Lua bindings
-  doctor [--json]                                Check stock Omarchy/Wayland/AT-SPI2 capabilities and Hyprland mode
+  doctor [--json] [--offline]                    Read-only health check: desktop, daemon, browser, mic, model servers, bar
+  world <distill [latest|DIR]|show [HOST]|reset HOST|--all>
+                                                 What live runs learned about each website (learning is manual by default)
+  mcp [--print-config [--host NAME]]             MCP server over stdio for agents: look and annotate only (no input, no approvals)
   version                                        Show version
 
 Run `oma-use <command> --help` for details on any command.
@@ -807,6 +824,18 @@ cmd_record_is_active() {
   return 1
 }
 
+oma_faststart_mp4() {
+  local f="$1"
+  [[ -n $f && -f $f && ${f,,} == *.mp4 ]] || return 0
+  command -v ffmpeg >/dev/null 2>&1 || return 0
+  local tmp="${f%.*}.faststart.$$.mp4"
+  if ffmpeg -y -v error -i "$f" -c copy -movflags +faststart "$tmp" >/dev/null 2>&1 && [[ -s $tmp ]]; then
+    mv -f "$tmp" "$f" || rm -f "$tmp"
+  else
+    rm -f "$tmp"
+  fi
+}
+
 cmd_record() {
   local sub="${1:-}"
   case "$sub" in
@@ -974,6 +1003,7 @@ EOF
 
       local bytes=0 dur="0" w=0 h=0 fps=""
       if [[ -n $rec_out && -f $rec_out ]]; then
+        oma_faststart_mp4 "$rec_out"
         bytes=$(stat -c%s "$rec_out" 2>/dev/null || echo 0)
         if command -v ffprobe >/dev/null 2>&1; then
           dur=$(ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$rec_out" 2>/dev/null || echo 0)
@@ -1395,57 +1425,6 @@ cmd_find() {
   fi
 }
 
-# ---------- doctor ----------
-cmd_doctor() {
-  local json=false
-  [[ ${1:-} == "-j" || ${1:-} == "--json" ]] && json=true
-
-  local hypr_ver="missing" lua_mode=false
-  if command -v hyprctl >/dev/null 2>&1; then
-    hypr_ver=$(hyprctl version 2>/dev/null | head -n 1 || echo "installed")
-    if hyprctl eval 'return 1' >/dev/null 2>&1; then
-      lua_mode=true
-    fi
-  fi
-
-  local tools=(hyprctl jq grim wf-recorder wtype wl-copy wl-paste systemd-run omarchy ffprobe magick mpv sway python3 tesseract)
-  local rows=()
-  local t p
-  for t in "${tools[@]}"; do
-    p=$(command -v "$t" 2>/dev/null || true)
-    rows+=("$(jq -n --arg name "$t" --arg path "$p" '{name: $name, present: ($path != ""), path: $path}')")
-  done
-  local pil_ok=false
-  if command -v python3 >/dev/null 2>&1 && python3 -c "import PIL" >/dev/null 2>&1; then
-    pil_ok=true
-  fi
-  rows+=("$(jq -n --argjson ok "$pil_ok" '{name: "python-pillow", present: $ok, path: (if $ok then "PIL" else "" end)}')")
-  local atspi_reg=""
-  for p in /usr/lib/at-spi2-registryd /usr/libexec/at-spi2-registryd; do
-    [[ -x $p ]] && { atspi_reg="$p"; break; }
-  done
-  local atspi_py=false
-  if command -v python3 >/dev/null 2>&1 && python3 -c "import gi; gi.require_version('Atspi','2.0'); from gi.repository import Atspi" >/dev/null 2>&1; then
-    atspi_py=true
-  fi
-  local atspi_ok=false
-  [[ -n $atspi_reg && $atspi_py == true ]] && atspi_ok=true
-  rows+=("$(jq -n --arg path "$atspi_reg" --argjson ok "$atspi_ok" '{name: "at-spi2", present: $ok, path: $path}')")
-  local tools_json
-  tools_json=$(printf '%s\n' "${rows[@]}" | jq -s '.')
-
-  if [[ $json == true ]]; then
-    jq -n --arg version "$OMA_USE_VERSION" --arg hyprland "$hypr_ver" --argjson lua "$lua_mode" \
-      --arg wayland "${WAYLAND_DISPLAY:-}" --argjson tools "$tools_json" \
-      '{version: $version, hyprland: $hyprland, hyprlandLua: $lua, waylandDisplay: $wayland, tools: $tools}'
-  else
-    printf 'oma-use %s\n' "$OMA_USE_VERSION"
-    printf 'Hyprland: %s (lua_dispatch=%s)\n' "$hypr_ver" "$lua_mode"
-    printf 'Wayland:  %s\n' "${WAYLAND_DISPLAY:-(unset)}"
-    jq -r '.[] | "  \(if .present then "[ok]" else "[--]" end) \(.name)\(if .present then "  " + .path else "" end)"' <<<"$tools_json"
-  fi
-}
-
 # ---------- main router ----------
 sub="${1:-}"
 [[ -n $sub ]] || { usage; exit 1; }
@@ -1455,6 +1434,13 @@ case "$sub" in
   -h|--help|help)  usage; exit 0 ;;
   -v|--version|version) echo "oma-use $OMA_USE_VERSION"; exit 0 ;;
   bg)              exec "$(helper_bin oma-use-bg)" "$@" ;;
+  run)             exec python3 "$(lib_file oma_use_runner.py)" "$@" ;;
+  swarm)           exec python3 "$(lib_file oma_used_factory.py)" --prog "oma-use swarm" "$@" ;;
+  factory)         exec python3 "$(lib_file oma_used_factory.py)" --prog "oma-use factory" "$@" ;;
+  voice)           exec python3 "$(lib_file oma_use_voice.py)" "$@" ;;
+  annotate)        exec python3 "$(lib_file oma_used_hud.py)" --cli "$@" ;;
+  policy)          exec python3 "$(lib_file oma_use_runner.py)" policy "$@" ;;
+  daemon)          exec "$(helper_bin oma-used)" "$@" ;;
   state)           cmd_state "$@" ;;
   windows|ls)      exec "$(helper_bin omarchy-hyprland-window-list)" "$@" ;;
   batch)           exec "$(helper_bin omarchy-hyprland-window-batch)" "$@" ;;
@@ -1473,7 +1459,10 @@ case "$sub" in
   cursor)          cmd_cursor "$@" ;;
   clip|clipboard)  cmd_clip "$@" ;;
   find|search)     cmd_find "$@" ;;
-  doctor)          cmd_doctor "$@" ;;
+  doctor)          export OMA_USE_VERSION; exec python3 "$(lib_file oma_use_doctor.py)" "$@" ;;
+  world)           exec python3 "$(lib_file oma_use_world.py)" "$@" ;;
+  mcp)             export OMA_USE_VERSION OMA_USE_BIN="$OMA_USE_BIN_DIR/oma-use"
+                   exec python3 "$(lib_file oma_use_mcp.py)" "$@" ;;
   *)
     echo "oma-use: unknown command '$sub' (run 'oma-use --help')" >&2
     exit 1 ;;

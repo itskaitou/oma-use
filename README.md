@@ -32,6 +32,35 @@ cd oma-use
 
 > **Note for `oma-use bg` & recording:** Core live desktop control runs on stock Omarchy packages (`hyprctl`, `jq`, `grim`, `wtype`, `wl-clipboard`, `systemd-run`). For the isolated hidden display (`oma-use bg`), install `sway` once (`omarchy pkg add sway`); for screen recording and the bar widget's live **Pop Out** peek window, install `wf-recorder` (`omarchy pkg add wf-recorder`) — or run `./install.sh --with-deps`.
 
+### Setting up a fresh Omarchy machine
+
+1. **Packages.** `./install.sh --with-deps` installs what is missing, or do it yourself:
+   ```bash
+   omarchy pkg add sway wf-recorder python-pillow python-gobject gtk4-layer-shell at-spi2-core
+   ```
+   Pillow scales and masks screenshots. PyGObject with `gtk4-layer-shell` draws the on-screen notes and the agent's cursor, and with AT-SPI2 it reads apps by element.
+2. **Browser, for live control.** Add one line to `~/.config/brave-flags.conf` (Chromium: `~/.config/chromium-flags.conf`) and restart the browser:
+   ```
+   --remote-debugging-port=9222
+   ```
+   Any program running under your user can then control that browser, so keep the port local.
+3. **Models.** Put your servers into `~/.config/oma-use/config.toml` (all settings are [below](#safe-defaults-out-of-the-box-your-machine-your-policy)). They can run on another computer:
+   ```toml
+   [vlm]
+   base_url = "http://gpu-box:8000/v1"
+   model = "your-vision-model"
+
+   [voice]
+   asr_url = "http://gpu-box:8178/inference"
+   ```
+   Screenshots and voice go to these addresses, so over plain `http` use only a network you trust, such as a VPN.
+4. **Voice key.** The installer sets no shortcut. For Alt+/ (tap to open or close, hold to talk), add this to `~/.config/hypr/bindings.lua`:
+   ```lua
+   o.bind_hold("ALT + slash", "oma-use voice", "oma-use voice trigger down", "oma-use voice released", "oma-use voice trigger up")
+   ```
+   Write the full path, `/home/you/.local/bin/oma-use`, if `~/.local/bin` is not on Hyprland's `PATH`.
+5. **Check.** `oma-use doctor` names whatever is still missing and how to fix it.
+
 Installs into `~/.local/bin/`, `~/.local/lib/oma-use/`, and `~/.agents/skills/oma-use/` (auto-symlinking into Claude Code, Codex, Gemini/Antigravity, and OpenCode skill directories). Never modifies `/usr/share/omarchy`. Uninstall anytime with `./uninstall.sh`.
 
 ## 1. Isolated Hidden Background Display (`oma-use bg`)
@@ -88,7 +117,132 @@ oma-use bg clean
 oma-use bg stop
 ```
 
-## 2. Live Omarchy Desktop Control (`oma-use`)
+## 2. Resident Daemon (`oma-used`) & Background-First Fast Runner (`oma-use run`)
+
+`oma-used` is an on-demand local `AF_UNIX` daemon supporting both hidden `oma-use bg` displays and live Hyprland:
+- **Sub-5ms state & <2ms dispatch:** Persistent Hyprland `.socket.sock`/`.socket2.sock` and Sway binary `i3-ipc` listeners eliminate repeated CLI spawn overhead.
+- **Change-gated DPMS-safe capture ring:** Uses `ext_image_copy_capture_v1` (with `grim` fallback), `<1ms` strided thumbnail frame-diffing, and instant DPMS-off detection so sleeping monitors never hang.
+- **Persistent native virtual input:** Holds `zwlr_virtual_pointer_v1` + `zwp_virtual_keyboard_v1` open with zero per-click/per-key spawn and `<1ms` `release_all()`.
+- **`DisplayFrameFence` & `<15ms` live hardware preemption:** Stale actions after focus/window changes return `fence.stale`; in opt-in `--live` mode, physical mouse/key input or double-Esc immediately releases held modifiers and emits `input.nack` (never interferes in `--bg`).
+- **Hyprland + Sway AT-SPI2 incremental AX diffs & optional `--hud`:** Maps AT-SPI2 elements onto both Hyprland and Sway coordinates with pruned incremental diffs, plus an opt-in click-through `zwlr_layer_shell` HUD for `--live`.
+
+```bash
+# Background-first fast runner (default: --bg; deterministic Tier-0 grammar runs in ~1ms)
+oma-use run "click \"Search\" then type \"hyprland\" and press Return"
+oma-use run --bg --session work "focus Chromium then scroll down 5"
+
+# Opt-in live steering with hardware preemption and click-through HUD
+oma-use run --live --hud "scroll down 3"
+
+# Declarative safety policy ("Safe defaults out of the box. Your machine, your policy.")
+oma-use policy show                                  # inspect categories & per-domain/app allowlists
+oma-use policy allow auth localhost                  # allow login/OTP flows on localhost (127.0.0.1)
+oma-use policy allow financial amazon.com            # allow checkout on amazon.com only
+oma-use policy deny financial amazon.com             # remove from allowlist (or deny globally)
+oma-use policy reset                                 # reset all categories back to "ask"
+
+# Per-run category overrides (privilege / sudo ALWAYS stays gated unless --confirm-irreversible)
+oma-use run --bg --allow auth "click \"Verify Login\" then type \"482-917\" into \"Login Code\""
+oma-use run --confirm-irreversible "click \"Delete Draft\""
+
+# Daemon inspection
+oma-use daemon status
+oma-use daemon ping
+```
+
+### Multi-Desktop Parallel Agent Swarm (`oma-use swarm`, alias `oma-use factory`)
+
+Run up to **32 isolated Wayland desktops simultaneously** (default concurrency threshold `max_slots = 8` via `[swarm]` in `~/.config/oma-use/config.toml` or `--max-slots N`; overflow tasks queue cleanly and drain automatically as slots complete). View active slots either as **native Hyprland tiled windows (`--tile`)** — zero custom chrome, inheriting your real theme, gaps, borders, and top bar — or inside the auto-tiling **Mission Control + Esports Observer** viewer (`0`/`Esc` Bird's-Eye wall, `1`–`8` or click for full-res Pro-View closeup, `A`/`Tab` for Auto-Observer cuts):
+
+```bash
+# Native Hyprland tile mode: each live slot opens as its own frameless tiled window
+oma-use swarm --tile --max-slots 8
+
+# Single-monitor or dual-monitor Mission Control viewer with Esports Auto-Observer
+oma-use swarm --range 1..8 --observer auto
+oma-use swarm --range 9..16 --app-id dev.omause.factory.m2 --observer auto
+
+# Submit parallel tasks (jobs beyond --max-slots queue cleanly and auto-dispatch as slots finish)
+oma-use swarm submit "Verify login code 482-917" --name "OTP Auth" --allow auth
+oma-use swarm submit "Export analytics CSV" --name "Analytics" --wait
+
+# Inspect, tune concurrency threshold live, or stop slots (zero orphaned processes)
+oma-use swarm config --max-slots 12
+oma-use swarm status --json
+oma-use swarm stop slot-1
+oma-use swarm stop --all
+```
+
+### Always-Open Pointer-Aware Silent Voice Channel (`oma-use voice`) & On-Screen Writing (`oma-use annotate`)
+
+`oma-use voice` opens a continuous, local-first microphone channel (`pw-record` / `arecord` + PCM16 energy VAD) backed by any OpenAI-compatible `/v1/audio/transcriptions` or local `/inference` ASR endpoint. **Pointer-aware hover routing is ON by default (`--pointer-aware`)**: simply hover over any `--tile` slot (`dev.omause.slot<N>`), any cell in the Swarm grid, or any live desktop window and talk naturally — target selection locks at **VAD speech onset** (`<1 ms`) so mid-sentence cursor drift never misroutes, while global verbs (`"stop all"`, `"open 2 more ..."`, `"swarm ..."`) override globally. **Strictly zero TTS** — it never talks back; all feedback is written silently on screen via click-through Wayland Layer-Shell annotations (`oma-use annotate`).
+
+```bash
+# Check configured ASR endpoint, mic backend, and click-through Layer-Shell readiness
+oma-use voice status
+
+# Start continuous silent voice steering (default --bg, or --live / --swarm)
+oma-use voice --bg
+oma-use voice --swarm --max-slots 8
+
+# Write click-through highlight boxes, directional pointers, or 1-line notes directly on screen
+oma-use annotate --text "Found 3 matching invoices" --box 120,240,420,88 --ttl 5
+oma-use annotate --text "Click here to export" --point 640,360 --color amber --ttl 4
+oma-use annotate --list
+oma-use annotate --clear
+```
+
+### Safe Defaults Out of the Box. Your Machine, Your Policy.
+
+Every sensitive category defaults to `"ask"` (fail-closed, `exit 3`), while reading, copying, and verbatim transcription to local terminals/agents are never blocked. Configure allowlists, swarm concurrency, VLM, and local ASR via `oma-use policy` or `~/.config/oma-use/config.toml`:
+
+```toml
+[safety]
+auth        = "ask"   # login codes, 2FA, password fields
+financial   = "ask"   # checkout, pay, buy, place order, any form on a payment page; a plain "Buy" link to a product page just opens
+publish     = "ask"   # post, send, submit
+destructive = "ask"   # delete, remove, wipe
+privilege   = "ask"   # sudo / root (ALWAYS gated — config cannot permanently set "allow")
+
+[safety.allow]
+# Optional per-domain / per-app allowlists (matched against active window title / URL / app_id):
+auth      = ["localhost", "github.com"]
+financial = ["amazon.com"]
+
+[swarm]
+max_slots = 8         # configurable concurrency threshold (1..32; overflow queues & drains automatically)
+
+[voice]
+asr_url        = "http://127.0.0.1:8178/inference"   # or OpenAI-compatible .../v1/audio/transcriptions
+asr_model      = "whisper-1"
+vad_silence_ms = 350
+idle_timeout_s = 120
+step_delay_ms  = 0      # pause between live actions; say "slower", "faster" or "normal speed" to change it
+understand     = true   # one short text call to the [vlm] model decides what you meant; false = built-in rules
+                        # while it works: "no, the other one" replaces the request, "and then ..." waits its turn (up to 3)
+
+record_video   = false  # true (or --record-video) also films the whole monitor into session.mp4 while live voice runs
+                        # always kept, newest 20 sessions: masked keyframes, trace, voice clips and summary
+
+[vlm]
+base_url = "http://127.0.0.1:8000/v1"
+model = "your-vision-model"
+api_key_env = "OPENAI_API_KEY"
+timeout_s = 15
+vision_max_width = 480
+reasoning_effort = "none"
+live_max_tokens = 224   # room for one live browser action
+# Optional 2-tier fast GUI Reflex grounder (sub-200ms visual click grounding; auto-escalates to base_url for planning):
+# reflex_url = "http://127.0.0.1:8195/v1"
+# reflex_model = "your-fast-gui-grounder"
+
+[live]
+thinking      = "low"    # how much the model thinks before each step of a task: none, low, medium or high
+step_thinking = "none"   # the same for one spoken step ("next", "go back twice"), which should be quick
+text_fast_lane = true    # ask for such a step without a screenshot first; one is sent when the page's text does not settle it
+```
+
+## 3. Live Omarchy Desktop Control (`oma-use`)
 
 ### Observe & See (`state`, `windows`, `shot`)
 Ask your agent *"look at my screen"*, *"look at workspace 3"*, or *"look at my X window"* — `oma-use shot` captures cleanly via `grim` without stealing focus, touching the clipboard, or switching workspaces (using Hyprland 0.57 `grim -T` offscreen capture for hidden windows/workspaces, and refusing safely unless `--peek` is passed):
@@ -138,7 +292,37 @@ oma-use shot --grid 200 --out /tmp/live-grid.png
 
 # Live discovery over installed `omarchy commands --json` + default Hyprland Lua bindings
 oma-use find screenrecord
-oma-use doctor
+oma-use doctor                                # read-only health check; --json, --offline
+```
+
+### Per-Site World Model (`world`)
+oma-use can learn how a website works from your recorded live sessions: where controls lead, what wastes steps, and which steps finish a task. On later live runs, the few rules that fit the page are added to the prompt (180 tokens at most). Rules that work gain hits, and two misses in a row remove one. Nothing is built in for any site.
+```bash
+oma-use world distill latest --dry-run        # show what the last session would teach, save nothing
+oma-use world distill latest                  # learn from it
+oma-use world show [github.com] [--json]
+oma-use world reset github.com                # or --all
+```
+Session events are scrubbed of URLs' query strings, credentials, e-mails and long numbers, then sent to the distiller. That is your `[vlm]` model unless you set another one. Rules are plain JSON in `~/.local/state/oma-use/world/`. After a redesign, the next distill can also remove the views and rules that no longer hold.
+
+A `distiller_cmd` runs without a shell and gets the events on stdin; its answer is read from stdout. Without the placeholders, `--model` (if `distiller_model` is set) and `--system-prompt` are added at the end. `"claude-cli"` runs Claude Code with no tools, MCP servers or user settings. A hosted distiller sees the scrubbed events, including page titles, button names and what you said. Automatic runs are logged as `world.distill_auto` in `events.jsonl`.
+```toml
+[world]
+enabled = true            # false: never add hints to live runs
+auto_distill = "off"      # "smart": learn in the background after a live voice session that met a new site or page, went wrong,
+                          # or was corrected; smooth repeats cost no model call. "always": after every session. true means "smart"
+# distiller_url = "https://api.example.com/v1"
+# distiller_model = "your-strongest-model"
+# distiller_api_key_env = "DISTILLER_API_KEY"   # or distiller_api_key
+# distiller_cmd = "claude-cli"                  # or a command instead of a server: ["my-cli", "--model", "{model}", "--system-prompt", "{system}"]
+distiller_timeout_s = 240
+reasoning_effort = "low"
+```
+
+### MCP Server (`mcp`)
+`oma-use mcp` lets any MCP client look at the desktop over stdio: `oma_state`, `oma_shot`, `oma_ax_tree`, `oma_annotate`, `oma_bg_status`, `oma_doctor`. It has no mouse, keyboard, approval or safety-mode tools.
+```bash
+oma-use mcp --print-config --host claude      # or codex, cursor, opencode, antigravity, agy, all
 ```
 
 ## Upstream Compatibility

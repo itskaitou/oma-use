@@ -1525,6 +1525,14 @@ cmd_record() {
       fi
       local bytes=0 dur="0" w=0 h=0
       if [[ -n $out && -f $out ]]; then
+        if [[ ${out,,} == *.mp4 ]] && command -v ffmpeg >/dev/null 2>&1; then
+          local fstmp="${out%.*}.faststart.$$.mp4"
+          if ffmpeg -y -v error -i "$out" -c copy -movflags +faststart "$fstmp" >/dev/null 2>&1 && [[ -s $fstmp ]]; then
+            mv -f "$fstmp" "$out" || rm -f "$fstmp"
+          else
+            rm -f "$fstmp"
+          fi
+        fi
         bytes=$(stat -c%s "$out" 2>/dev/null || echo 0)
         if command -v ffprobe >/dev/null 2>&1; then
           dur=$(ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$out" 2>/dev/null || echo 0)

@@ -1,19 +1,19 @@
 {
   "schemaVersion": 1,
   "id": "itskaitou.oma-use",
-  "name": "oma-use Hidden Display",
-  "version": "0.4.0",
+  "name": "oma-use",
+  "version": "0.5.0",
   "author": "itskaitou",
-  "description": "Bar indicator and live hover-peek preview for oma-use bg hidden agent displays",
+  "description": "Center-bar toggle and dead-centered hover glance for oma-use live voice, active tasks, and hidden background displays",
   "kinds": ["bar-widget"],
   "entryPoints": {
     "barWidget": "BarWidget.qml"
   },
   "barWidget": {
-    "displayName": "oma-use Hidden Display",
-    "description": "Shows active oma-use bg sessions with a live hover-peek preview",
+    "displayName": "oma-use",
+    "description": "Click or Alt+/ to toggle voice across both screens; hover when active for a dead-centered glance panel",
     "category": "Tools",
     "allowMultiple": false,
-    "defaultSection": "right"
+    "defaultSection": "centerBegin"
   }
 }
