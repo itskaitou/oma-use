@@ -135,6 +135,7 @@ NEW_TAB_S = 4.0  # for a tab our own click opened to show its page
 NOT_DONE_MAX = 2  # how often a "done" that lacks what was asked for is sent back
 FILLING_S = 5.0  # a page that arrived this recently may still be filling in when the model says done
 WALL_WAIT_S = 6.0  # some checks ("Just a moment...") let a browser through by themselves
+BEHIND = "That tab went behind another one, so I stopped. Ask again for the tab in front."
 HUMAN_CHECK = "A human check is in the way. Do it yourself, then ask me again"
 _HUMAN_WORDS = (r"(i\s*a?['\u2019]?m\s+(a\s+)?human|not\s+a\s+(ro)?bot|verify\s+(that\s+)?you\s*(['\u2019]re|are)\s+(a\s+)?human"
                 r"|(prove|confirm)\s+(that\s+)?you\s*(['\u2019]re|are)\s+(a\s+|not\s+a\s+)?(human|robot))")
@@ -784,6 +785,9 @@ _SECRET_FIELDS_JS = r"""
     }
     return '';
   };
+  // A tick box is called by its label, else by the line it stands in
+  const TICK = 'input[type="checkbox"], input[type="radio"], [role="checkbox"], [role="radio"]';
+  const tickName = (el) => el.matches(TICK) ? [...(el.labels || [])].map((l) => textOf(l)).find(says) || rowText(el) : '';
   const secretLabel = (el) => attrLabel(el) || (isPw(el) ? 'password' : 'sensitive input');
   const isSecretFrame = (el) => {
     if (secretPage) return true;
@@ -1003,6 +1007,33 @@ _SCROLL_JS = r"""
     const top = document.elementFromPoint(x, y);
     return !!(top && (top === el || el.contains(top) || top.contains(el)));
   };
+  // Where a click ticks a box: on the box, or the one drawn in its place, else on its label but not on a link in it.
+  // el is the box or its label, in view. Null: covered, or its label is nothing but a link.
+  const tickPoint = (el) => {
+    const OTHER = 'a[href], button, input, select, textarea, [role="button"], [role="link"]';
+    const box = el.matches(TICK) ? el : el.control || el.querySelector(TICK);
+    const hosts = [box, el, ...(box.labels || [])];
+    const free = (top) => !!top && (!top.closest(OTHER) || top.closest(OTHER).contains(box));  // a row that is a link around the box is fine
+    const ok = ([x, y]) => { const top = document.elementFromPoint(x, y); return free(top) && hosts.some((h) => h.contains(top)); };
+    const mid = (n) => { const r = n.getBoundingClientRect(); return [Math.round(r.left + r.width / 2), Math.round(r.top + r.height / 2)]; };
+    const own = box.getBoundingClientRect();
+    if (own.width >= 6 && own.height >= 6 && ok(mid(box))) return mid(box);
+    const drawn = hosts.flatMap((h) => [...h.querySelectorAll('*')]).find((n) => {
+      const r = n.getBoundingClientRect();
+      return Math.min(r.width, r.height) >= 8 && Math.max(r.width, r.height) <= 60 && !(n.textContent || '').trim() && ok(mid(n));
+    });
+    if (drawn) return mid(drawn);
+    if (hitsEl(el, ...mid(el)) && free(document.elementFromPoint(...mid(el)))) return mid(el);
+    for (const h of hosts) for (const r of h.getClientRects()) {
+      const rows = [r.top + r.height / 2];  // the middle first, then from the top
+      for (let y = r.top + Math.min(8, r.height / 2); y < r.bottom; y += Math.max(8, r.height / 12)) rows.push(y);
+      for (let x = r.left + Math.min(8, r.width / 2); x < r.right; x += Math.max(8, r.width / 60)) {
+        const y = rows.find((y) => ok([Math.round(x), Math.round(y)]));
+        if (y !== undefined) return [Math.round(x), Math.round(y)];
+      }
+    }
+    return null;
+  };
 """
 
 _MASK_RGB = (17, 24, 39)
@@ -1113,6 +1144,10 @@ def parse_key(combo: Any) -> tuple[str, str, int, str, int]:
             shifted = last == pair[1] or bool(mods & 8)
             return pair[shifted], code, vk, "" if mods & 7 else pair[shifted], mods | (8 if shifted else 0)
     raise InvalidKey(f"unknown key {raw[:40]!r}")
+
+
+class _NoAnswer(TimeoutError):
+    """The page did not answer a CDP call in time."""
 
 
 class _TabHidden(RuntimeError):
@@ -1291,7 +1326,9 @@ class CdpPageClient:
                             return {"ok": False, "error": msg["error"]}
                         res = msg.get("result")
                         return res if isinstance(res, dict) else {"value": res}
-                raise TimeoutError(f"CDP call timed out: {method}")
+                raise TimeoutError
+            except TimeoutError:
+                raise _NoAnswer(f"CDP call timed out: {method}") from None
             finally:
                 if self._sock is not None and timeout is not None:
                     self._sock.settimeout(old_t)
@@ -1487,11 +1524,16 @@ class CdpPageClient:
             const secret = isSecret(el);
             const rawText = scrub((secret ? secretLabel(el) : (textOf(el) || (isCheckable ? '' : isInput && !/^(submit|button|reset)$/.test(el.type) ? openValue(el) : el.value) || '')).replace(/\s+/g, ' ').trim());
             if (!rawText && !isInput && !isCheckable) continue;
-            const label = (rawText || (isCheckable && scrub(rowText(el))) || tag).slice(0, 48);
-            const cx = Math.round(r.left + r.width / 2);
-            const cy = Math.round(r.top + r.height / 2);
+            const label = (rawText || (isCheckable && scrub(tickName(el).replace(/\s+/g, ' '))) || tag).slice(0, 48);
+            let cx = Math.round(r.left + r.width / 2);
+            let cy = Math.round(r.top + r.height / 2);
             // Inside the viewport is not enough: a drawer or pane may clip it
             const inView = cx >= 6 && cx <= vw - 6 && reachOf(el, 10).ok;
+            if (inView && isCheckable) {
+              const at = tickPoint(el);
+              if (!at) continue;
+              [cx, cy] = at;
+            }
             const key = (inView ? 'v:' : 'o:') + label.toLowerCase() + (secret || tag === 'select' || !says(label) ? `@${cx},${cy}` : '');
             const it = linkedInput || el, first = seen.get(key);
             if (first) {  // listed once; a tick box and its label, or a button in a link, are one control
@@ -1508,7 +1550,7 @@ class CdpPageClient:
             }
             const giveId = () => { el.setAttribute('data-oma-id', String(nextId)); return nextId++; };
             if (inView) {
-              if (!hitsEl(el, cx, cy)) continue;
+              if (!isCheckable && !hitsEl(el, cx, cy)) continue;
               const item = { name: label, x: cx, y: cy, role, w: Math.round(r.width), h: Math.round(r.height), ...(list.list ? { id: giveId() } : {}), ...list, ...moneyFacts(el) };
               const value = isInput && !secretPage ? openValue(el) : '';
               if (value && value !== label && !allSecrets.has(value)) item.value = scrub(value).slice(0, __VALUE_MAX__);
@@ -1635,16 +1677,18 @@ class CdpPageClient:
           const vw = window.innerWidth || 1, vh = window.innerHeight || 1;
           // Only button captions: a text/password field's value is user data, never a label
           const btnValue = ['submit', 'button', 'reset'].includes(el.type) ? el.value : '';
-          const label = (isSecret(el) ? secretLabel(el) : (textOf(el) || btnValue || '')).replace(/\s+/g, ' ').trim().slice(0, 48);
+          const label = (isSecret(el) ? secretLabel(el) : (textOf(el) || btnValue || tickName(el))).replace(/\s+/g, ' ').trim().slice(0, 48);
           const role = isPw(el) ? 'password' : (el.getAttribute('role') || el.tagName.toLowerCase());
-          const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
           const reach = reachOf(el, 20);
+          const tick = el.matches(TICK) || (el.tagName === 'LABEL' && (el.control ? el.control.matches(TICK) : el.querySelector(TICK)));
+          const at = tick && reach.ok ? tickPoint(el) : null;
+          const [cx, cy] = at || [r.left + r.width / 2, r.top + r.height / 2];
           const pt = reach.movable ? wheelPoint(reach.box, reach.frame) : null;
           return {
             cx: Math.round(cx), cy: Math.round(cy),
             rw: Math.round(r.width), rh: Math.round(r.height),
             vw, vh,
-            inView: reach.ok && cx >= 2 && cx <= vw - 2 && hitsEl(el, cx, cy),
+            inView: reach.ok && cx >= 2 && cx <= vw - 2 && (tick ? !!at : hitsEl(el, cx, cy)),
             sx: pt ? pt.x : null, sy: pt ? pt.y : null,
             dy: Math.round(reach.dy),
             label, role, facts: moneyFacts(el),
@@ -1670,7 +1714,7 @@ class CdpPageClient:
           const el = hit.closest('button, a, label, input, textarea, select, [role="button"], [role="link"], [role="menuitem"], [role="option"], [role="tab"]');
           const t = el || hit;
           const btnValue = ['submit', 'button', 'reset'].includes(t.type) ? t.value : '';
-          const label = !el ? '' : (isSecret(el) ? secretLabel(el) : (textOf(el) || btnValue || ''));
+          const label = !el ? '' : (isSecret(el) ? secretLabel(el) : (textOf(el) || btnValue || tickName(el)));
           let box = t;
           for (let i = 0; i < 3 && box.parentElement && box.parentElement !== document.body; i++) box = box.parentElement;
           const one = (s) => String(s || '').replace(/\s+/g, ' ').trim();
@@ -2261,7 +2305,7 @@ def run_live_cdp_goal(
             to_front(cdp)
             stop.wait(0.1)
         if cdp.is_hidden():
-            raise _TabHidden("That tab went behind another one, so I stopped. Ask again for the tab in front.")
+            raise _TabHidden(BEHIND)
         go_on()
         if clocks is not None:
             clocks.mark("action")
@@ -2738,6 +2782,7 @@ def run_live_cdp_goal(
             glide(x, y)
             act_now()
             t["away"] = kind != "click_type" and cdp.link_at(x, y)
+            t["pressed"] = True
             cdp.dispatch_click(x, y)
             did("scroll_click" if kind == "scroll_click" else "click", t["name"], x, y)
             if kind != "click_type":
@@ -2751,12 +2796,14 @@ def run_live_cdp_goal(
                 return f"clicked {t['name'] or f'({int(x)},{int(y)})'}, but there is no text field there, so nothing was typed", True
         if kind in ("click_type", "type"):
             act_now()
+            t["pressed"] = True
             cdp.dispatch_text(text, submit=bool(a.get("submit")), clear=kind == "click_type" and a.get("clear") is not False)
             did(kind, t["name"])
             return f"typed {str(shown.get('text') or '')[:60]!r}" + (" and pressed Return" if a.get("submit") else ""), True
         if kind == "key":
             combo = str(a.get("combo") or "Return")
             act_now()
+            t["pressed"] = True
             try:
                 if cdp.dispatch_key(combo) is False:
                     return "NO_CHANGE (no page to go to in that direction)", False
@@ -2775,6 +2822,7 @@ def run_live_cdp_goal(
             if not to.startswith(("http://", "https://")):
                 return "NO_CHANGE (invalid url)", False
             act_now()
+            t["pressed"] = True
             cdp.dispatch_navigate(to)
             did("navigate")
             return f"navigated to {to[:80]}", True
@@ -2806,6 +2854,19 @@ def run_live_cdp_goal(
             stop.wait(max(0.5, min(15.0, float(a.get("seconds") or 1.5))))
             return "waited", False
         return f"NO_CHANGE (there is no action {kind[:20]!r})", False
+
+    def no_answer(exc: OSError, kind: str, t: dict[str, Any]) -> tuple[str, bool]:
+        """An input got no answer. Our own press may have opened a tab over this one: that is an outcome like any other. All else ends the run."""
+        go_on()
+        _append_live_log(f"NO_ANSWER {kind} {type(exc).__name__}: {exc}")
+        if not isinstance(exc, TimeoutError):
+            raise _End("error", "Lost the connection to the tab")
+        if t.get("pressed") and tabs_before is not None and len(_quiet(cdp.opened_tabs, set()) - tabs_before) == 1:
+            did(kind, t["name"], t["x"], t["y"])
+            return f"{kind} {t['name']}".strip(), True
+        if cdp.is_hidden():
+            raise _TabHidden(BEHIND)
+        raise _End("timeout", "The page stopped answering" + (f", so I can't tell whether this went through: {kind} {t['name']}".rstrip() if t.get("pressed") else ", so I stopped"))
 
     def result(end: _End) -> dict[str, Any]:
         ok = end.more.pop("ok", end.status == "done")
@@ -3034,10 +3095,14 @@ def run_live_cdp_goal(
                     # Nothing was done between these two looks, so whatever differs moves on its own
                     ticking |= {_line_kind(x) for pair in _changed_lines(seen_text, before["text"], ticking) for x in pair if x}
                     world.acted(kind, str(((t["els"] or [None])[-1 if kind == "scroll_click" or t["picks"] else 0] or {}).get("name") or ""))
-                    if kind == "scroll":
-                        outcome, sent = scroll(a)
-                    else:
-                        outcome, sent = carry_out(a, kind, t, shown)
+                    try:
+                        outcome, sent = scroll(a) if kind == "scroll" else carry_out(a, kind, t, shown)
+                    except OSError as exc:  # a TimeoutError is one
+                        try:
+                            outcome, sent = no_answer(exc, kind, t)
+                        except (_End, _TabHidden) as over_now:
+                            record(f"no answer: {over_now}")
+                            raise
                 changed = sent and "NO_CHANGE" not in outcome
                 if changed and kind != "scroll":
                     leads_away = t.get("away") or kind in ("back", "navigate") or bool(a.get("submit") or t["enter"])
@@ -3092,6 +3157,9 @@ def run_live_cdp_goal(
         end = _End("preempted")
     except _TabHidden as exc:
         end = _End("tab_hidden", str(exc))
+    except _NoAnswer as exc:  # while looking, not while acting
+        _append_live_log(f"NO_ANSWER {exc}")
+        end = _End("tab_hidden", BEHIND) if cdp.is_hidden() else _End("timeout", "The page stopped answering, so I stopped")
     except NoAction as exc:
         _append_live_log(f"NO_ACTION {exc}")
         end = _End("error", "The model did not say what to do next")
