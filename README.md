@@ -145,10 +145,23 @@ oma-use policy reset                                 # reset all categories back
 oma-use run --bg --allow auth "click \"Verify Login\" then type \"482-917\" into \"Login Code\""
 oma-use run --confirm-irreversible "click \"Delete Draft\""
 
+# Wait for a person instead of ending the run when SafetyGuard stops an action (also: oma-use swarm submit --ask)
+oma-use run --bg --ask "delete the draft"             # prints the request ID; no answer in 120 s (--ask-timeout) means no
+oma-use voice gates                                  # what is waiting, in which session
+oma-use voice approve --gate ID                      # or: oma-use voice deny --gate ID
+
 # Daemon inspection
 oma-use daemon status
 oma-use daemon ping
 ```
+
+### Web pages in hidden sessions
+
+With a Chromium-family browser in front of a hidden session, `oma-use run --bg` and swarm jobs drive the page over the browser's debugging port, with the same loop as live voice mode: `<select>` lists, reading long pages, tabs its own clicks opened, what was learned about the site, and a full stop at human checks. Other apps, and Firefox, are driven by picture, AT-SPI2 and the session's own pointer and keyboard.
+
+- `oma-use bg run` starts each browser with `--remote-debugging-port=0`: the kernel picks a free loopback port, and the browser writes it to `chromium-profile/DevToolsActivePort` in the session's state folder. No two sessions share one, and port 9222 is never used. Any program of your user can connect to such a port, so treat a hidden browser's logins like files in your home. `OMA_USE_BG_CDP=0` turns it off.
+- A run goes to the browser that owns the focused window, and only after that browser has proved the port is its own.
+- `--trace` keeps the prompts, answers and pictures of a page run in the session's `traces` folder. Runs are logged to `~/.local/state/oma-use/bg.log`.
 
 ### Multi-Desktop Parallel Agent Swarm (`oma-use swarm`, alias `oma-use factory`)
 

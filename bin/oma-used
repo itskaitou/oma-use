@@ -658,6 +658,7 @@ class OmaUsedServer:
                     keep_open=bool(params.get("keep_open", False)),
                     max_steps=int(params["max_steps"]) if params.get("max_steps") is not None else 0,
                     confirm_irreversible=bool(params.get("confirm_irreversible", False)),
+                    ask=bool(params.get("ask", False)),
                     mode=str(params.get("mode") or "run"),
                     session=str(params.get("session") or ""),
                     slot_num=sn_raw,

@@ -63,6 +63,7 @@ install -m 0755 "$SRC_DIR/lib/oma_used_compositor.py" "$LIB_DIR/oma_used_composi
 install -m 0755 "$SRC_DIR/lib/oma_used_hud.py" "$LIB_DIR/oma_used_hud.py"
 install -m 0755 "$SRC_DIR/lib/oma_used_skydive.py" "$LIB_DIR/oma_used_skydive.py"
 install -m 0755 "$SRC_DIR/lib/oma_use_approval.py" "$LIB_DIR/oma_use_approval.py"
+install -m 0755 "$SRC_DIR/lib/oma_use_bg_cdp.py" "$LIB_DIR/oma_use_bg_cdp.py"
 install -m 0755 "$SRC_DIR/lib/oma_use_cdp_live.py" "$LIB_DIR/oma_use_cdp_live.py"
 install -m 0755 "$SRC_DIR/lib/oma_use_doctor.py" "$LIB_DIR/oma_use_doctor.py"
 install -m 0755 "$SRC_DIR/lib/oma_use_mcp.py" "$LIB_DIR/oma_use_mcp.py"

@@ -1873,7 +1873,8 @@ class VoiceController:
         if spoken_at is None or not (want or stop):
             return None  # typed or scripted text never answers a gate
         try:
-            gates = approval.pending_gates()
+            # Not those of hidden sessions: whoever speaks has not been shown them
+            gates = [g for g in approval.pending_gates() if not str(g.get("origin") or "").startswith("bg:")]
         except OSError:
             return None
         if not gates:
@@ -3205,6 +3206,17 @@ def voice_main(argv: list[str] | None = None) -> int:
         if ns.json:
             print(json.dumps(res, indent=2))
         return 0 if res.get("ok", True) else 1
+
+    if args_list and args_list[0] == "gates":
+        p = argparse.ArgumentParser(prog="oma-use voice gates", description="List the actions that wait for a person's approval")
+        p.add_argument("-j", "--json", action="store_true")
+        ns = p.parse_args(args_list[1:])
+        gates = approval.pending_gates()
+        if ns.json:
+            print(json.dumps(gates))
+        for g in [] if ns.json else gates:
+            print(f"{g['gate_id']}  {g.get('origin') or 'live'}  {g['category']}  {g.get('action') or ''} \"{g.get('label') or ''}\"  {g['domain']}")
+        return 0
 
     if args_list and args_list[0] in ("approve", "deny"):
         cmd = args_list[0]

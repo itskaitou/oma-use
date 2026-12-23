@@ -794,6 +794,31 @@ class SafetyGuard:
         return SafetyVerdict(allowed=True)
 
 
+class AskingGuard(SafetyGuard):
+    """Asks a person before it refuses. approval_fn may block; it returns once, always, deny, timeout or cancel."""
+
+    def __init__(self, approval_fn, **kw) -> None:
+        super().__init__(**kw)
+        self.approval_fn = approval_fn
+        self.waited = False  # somebody was asked, so what is on the screen may have changed
+        self._approved: tuple[tuple, float] = ((), 0.0)
+
+    def check(self, action: dict, target_element: dict | None = None, window_title: str = "", window_app: str = "", window_url: str = "") -> SafetyVerdict:
+        v = super().check(action, target_element, window_title, window_app, window_url)
+        if v.allowed or self.policy.modes.get(v.category) == "deny":
+            return v
+        label = str((target_element or {}).get("name") or action.get("name") or action.get("into") or "")
+        this = (v.category, str(action.get("action")), label, str(action.get("text") or ""), window_app, window_title)
+        if self._approved[0] == this and time.monotonic() < self._approved[1]:  # the same action, tried again on a fresh look
+            self._approved = ((), 0.0)
+            return SafetyVerdict(allowed=True)
+        answer = self.approval_fn({"category": v.category, "domain": "", "action": this[1], "label": label or window_title, "can_always": False})
+        if answer not in ("once", "always"):
+            return v
+        self.waited, self._approved = True, (this, time.monotonic() + 10.0)
+        return SafetyVerdict(allowed=True)
+
+
 # ---------- Deterministic Local Tier-0 Grammar (~1ms) ----------
 
 def _split_clauses(goal: str) -> list[str]:
@@ -1656,10 +1681,12 @@ def _rescale_norm_action(act: dict, scr_w: int, scr_h: int) -> dict:
 
 def _cdp_eval(target: str, js: str, timeout: float = 0.45):
     """Evaluate a JS expression in an isolated swarm slot's loopback Chromium CDP page (<6ms)."""
-    m = re.match(r"^bg:factory-slot-(\d+)$", str(target or "").strip())
-    if not m:
+    if not re.match(r"^bg:factory-slot-\d+$", str(target or "").strip()):  # elsewhere the browser may be beside the app that is meant
         return None
-    port = 19300 + int(m.group(1))
+    from oma_use_bg_cdp import session_port
+    port = session_port(target[3:])
+    if not port:
+        return None
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/json", timeout=min(timeout, 0.25)) as resp:
             targets = json.loads(resp.read().decode("utf-8"))
@@ -2345,6 +2372,10 @@ def execute_action(
     win_title, win_app, win_url = _active_window_info(state)
     eff_url = win_url or str(page_url or "")
 
+    if not ax_items and kind in ("click", "double_click", "right_click", "click_type") and action.get("x") is not None and not guard.confirm_irreversible:
+        # A point picked from a picture says nothing about what it presses, and SafetyGuard has to know
+        ax_items = rpc_fn("ax.tree", {"target": target}).get("items") or []
+
     resolved_el: dict | None = None
     if action.get("ref") is not None or action.get("name") or action.get("into"):
         resolved_el = _match_ax_item(
@@ -2374,8 +2405,16 @@ def execute_action(
         window_app=win_app,
         window_url=eff_url,
     )
+    if cancel_event is not None and cancel_event.is_set():
+        return {"ok": False, "status": "preempted", "cancelled": True}
     if not verdict.allowed:
         return {"ok": False, "status": "blocked_safety", "category": verdict.category, "reason": verdict.reason, "action": action}
+    if getattr(guard, "waited", False):
+        # The approval covers what the person was asked about: look again, and only go on if that is still there
+        guard.waited = False
+        fresh = rpc_fn("state", {"target": target})
+        items = (rpc_fn("ax.tree", {"target": target}).get("items") or []) if ax_items else []
+        return execute_action(rpc_fn, target, action, fresh, items, guard, hud=hud, smooth_cursor=smooth_cursor, cancel_event=cancel_event, page_url=page_url)
 
     if kind == "done":
         return {"ok": True, "status": "done", "summary": str(action.get("summary") or "completed")}
@@ -2634,7 +2673,7 @@ def run_goal(
     mode: str = "bg",
     session: str = "default",
     hud: bool = False,
-    max_steps: int = 12,
+    max_steps: int | None = None,
     confirm_irreversible: bool = False,
     allow_auth: bool | None = None,
     allow_categories: set[str] | list[str] | tuple[str, ...] | None = None,
@@ -2646,9 +2685,19 @@ def run_goal(
     on_step=None,
     cancel_event: threading.Event | None = None,
     active_slots_fn=None,
+    approval_fn=None,
+    recorder=None,
 ) -> dict:
-    """Execute a goal via deterministic Tier-0 grammar (~1ms) or OpenAI-compatible VLM loop."""
+    """Execute a goal via deterministic Tier-0 grammar (~1ms) or OpenAI-compatible VLM loop.
+
+    In a hidden session with a browser in front, what Tier-0 cannot do goes to the page loop (oma_use_bg_cdp).
+    max_steps 0 means no cap; None means 24 for that loop and 12 otherwise.
+    approval_fn(info) is asked when SafetyGuard stops an action, and may block; it returns once, always, deny, timeout
+    or cancel (oma_use_bg_cdp.gate_approval is one). Without it a stopped action ends the run.
+    recorder (oma_use_recorder.LiveSessionRecorder) gets the steps of the page loop.
+    """
     t_start = time.monotonic()
+    page_steps, max_steps = max_steps, 12 if max_steps is None else max_steps
     eff_smooth = (
         os.environ.get("OMA_USE_INSTANT_CURSOR", "0") != "1"
         if smooth_cursor is None
@@ -2679,11 +2728,8 @@ def run_goal(
             modes={**eff_policy.modes, "auth": "ask"},
             allow={k: list(v) for k, v in eff_policy.allow.items() if k != "auth"},
         )
-    guard = SafetyGuard(
-        confirm_irreversible=confirm_irreversible,
-        policy=eff_policy,
-        allow_categories=run_allows,
-    )
+    guard_args = {"confirm_irreversible": confirm_irreversible, "policy": eff_policy, "allow_categories": run_allows}
+    guard = AskingGuard(approval_fn, **guard_args) if approval_fn is not None else SafetyGuard(**guard_args)
     steps_log: list[dict] = []
 
     def _notify_step(info: dict) -> None:
@@ -2798,7 +2844,20 @@ def run_goal(
                     "total_ms": round((time.monotonic() - t_start) * 1000.0, 2),
                 }
 
-        # 2) Open-ended visual loop via GPU-batched fast_vision (0 serial vision calls) or OpenAI-compatible VLM
+        # 2) A browser in front of a hidden session: the page loop, over that session's own debugging port
+        if not is_live and os.environ.get("OMA_USE_BG_CDP") != "0":
+            import oma_use_bg_cdp as bg_cdp  # imports this module
+            tab = bg_cdp.find_bg_tab(rpc_fn("state", {"target": target}))
+            if tab is not None:
+                res = bg_cdp.run_bg_cdp_goal(
+                    goal, tab, session=session, max_steps=page_steps, on_step=_notify_step, cancel_event=cancel_event, vlm_config=vlm_config,
+                    policy=eff_policy, allow_categories=sorted(run_allows), confirm_irreversible=confirm_irreversible,
+                    approval_fn=approval_fn, recorder=recorder,
+                )
+                if res["status"] != "no_vlm_configured":
+                    return res
+
+        # 3) Open-ended visual loop via GPU-batched fast_vision (0 serial vision calls) or OpenAI-compatible VLM
         cfg = vlm_config if vlm_config is not None else load_vlm_config()
         if not cfg.configured and not cfg.reflex_configured and not cfg.fast_vision_configured:
             return {
@@ -4175,7 +4234,10 @@ def main(argv: list[str] | None = None) -> int:
     mode_grp.add_argument("--live", action="store_true", help="Opt-in live Hyprland steering with preemption")
     ap.add_argument("-S", "--session", default=os.environ.get("OMA_USE_BG_SESSION", "default"), help="bg session name")
     ap.add_argument("--hud", action="store_true", help="Enable click-through layer-shell HUD (live opt-in only)")
-    ap.add_argument("--max-steps", type=int, default=12)
+    ap.add_argument("--max-steps", type=int, default=None, help="Step cap (default: 24 on a web page, 12 otherwise; 0 = no cap)")
+    ap.add_argument("--ask", action="store_true", help="When SafetyGuard stops an action, wait for a person to approve or deny it (--bg only)")
+    ap.add_argument("--ask-timeout", type=float, default=120.0, metavar="SEC", help="How long --ask waits before it counts as denied (default 120)")
+    ap.add_argument("--trace", action="store_true", help="Keep a trace of a web page run: prompts, answers and pictures (--bg only)")
     ap.add_argument("--allow", action="append", default=[], help="Per-run category allowlist (e.g. --allow auth or --allow auth,financial)")
     ap.add_argument("--allow-auth", action="store_true", help="Convenience alias for --allow auth")
     ap.add_argument("--confirm-irreversible", action="store_true", help="Confirm irreversible external/system actions for this run")
@@ -4193,6 +4255,22 @@ def main(argv: list[str] | None = None) -> int:
 
     goal_str = " ".join(args.goal).strip()
     mode = "live" if args.live else "bg"
+    if args.live and (args.ask or args.trace):
+        ap.error("--ask and --trace are for --bg runs")
+    approval_fn = recorder = None
+    if args.ask:
+        from oma_use_bg_cdp import gate_approval
+
+        def waiting(info: dict | None) -> None:
+            if info:
+                print(f"oma-use run: waiting for approval ({info['category']}): {info['action']} \"{info['label']}\" {info['domain']}\n"
+                      f"  oma-use voice approve --gate {info['gate_id']}   or   oma-use voice deny --gate {info['gate_id']}", file=sys.stderr, flush=True)
+        approval_fn = gate_approval(args.session, timeout_s=args.ask_timeout, on_wait=waiting)
+    if args.trace:
+        from oma_use_bg_cdp import session_state_dir
+        from oma_use_recorder import LiveSessionRecorder
+        recorder = LiveSessionRecorder(root_dir=os.path.join(session_state_dir(args.session), "traces"))
+        recorder.start()
     res = run_goal(
         goal=goal_str,
         mode=mode,
@@ -4203,7 +4281,11 @@ def main(argv: list[str] | None = None) -> int:
         allow_categories=allow_cats,
         sock_path=args.socket,
         smooth_cursor=args.smooth_cursor,
+        approval_fn=approval_fn,
+        recorder=recorder,
     )
+    if recorder is not None:
+        res["trace"] = recorder.stop().get("session_dir")
     if args.json:
         print(json.dumps(res, indent=2))
     else:

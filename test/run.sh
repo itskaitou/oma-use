@@ -381,6 +381,29 @@ wrap_out2=$(HOME="$TMP/fakehome" OMA_USE_BG_STATE_DIR="$BG_WRAP_DIR/state" OMA_U
   PATH="$BG_WRAP_DIR/state/bin:$BG_WRAP_DIR/real:$PATH" brave "--user-data-dir=$TMP/fakehome/.config/BraveSoftware/Brave-Browser" https://example.com)
 grep -q -- "--user-data-dir=$BG_WRAP_DIR/state/chromium-profile" <<<"$wrap_out2" || { echo "FAIL: wrapper did not rewrite live profile: $wrap_out2" >&2; exit 1; }
 if grep -q "BraveSoftware" <<<"$wrap_out2"; then echo "FAIL: live profile leaked: $wrap_out2" >&2; exit 1; fi
+# Each browser gets a debugging port of its own, never the one of the desktop's browser
+bg_brave() {
+  HOME="$TMP/fakehome" OMA_USE_BG_STATE_DIR="$BG_WRAP_DIR/state" PATH="$BG_WRAP_DIR/state/bin:$BG_WRAP_DIR/real:$PATH" brave "$@" | grep remote-debugging | paste -sd' '
+}
+assert_eq "wrap.port" "$(bg_brave https://example.com)" "--remote-debugging-port=0"
+assert_eq "wrap.port.live" "$(bg_brave --remote-debugging-port=9222)" "--remote-debugging-port=0"
+assert_eq "wrap.port.chosen" "$(bg_brave --remote-debugging-port=9377)" "--remote-debugging-port=9377"
+assert_eq "wrap.port.off" "$(OMA_USE_BG_CDP=0 bg_brave https://example.com || true)" ""
+bg_run_brave() (
+  BG_STATE_DIR="$BG_WRAP_DIR/state" BG_SESSION=t BG_CHROME_PROFILE="$BG_WRAP_DIR/state/chromium-profile" BG_HOST_RT_DIR=/x BG_RT_DIR=/x BG_WAYLAND_DISPLAY=w BG_SWAYSOCK=/x
+  # shellcheck disable=SC1090
+  source <(awk '/^cmd_run\(\)/{f=1} f{print} f && /^}/{exit}' "$REPO_DIR/bin/oma-use-bg")
+  load_bg_env() { :; }
+  bg_ensure_browser_shims() { :; }
+  bg_is_live_browser_profile() { return 1; }
+  bg_systemctl() { echo 0; }
+  bg_systemd_run() { printf '%s\n' "$@" | grep -- '^--remote-debugging' >&2; }
+  { cmd_run -- brave "$@" >/dev/null; } 2>&1 | paste -sd' '
+)
+assert_eq "run.port" "$(bg_run_brave https://example.com)" "--remote-debugging-port=0"
+assert_eq "run.port.live" "$(bg_run_brave --remote-debugging-port=9222)" "--remote-debugging-port=0"
+assert_eq "run.port.chosen" "$(bg_run_brave --remote-debugging-port=9377)" "--remote-debugging-port=9377"
+assert_eq "run.port.off" "$(OMA_USE_BG_CDP=0 bg_run_brave https://example.com || true)" ""
 wrap_ff=$(HOME="$TMP/fakehome" OMA_USE_BG_STATE_DIR="$BG_WRAP_DIR/state" \
   PATH="$BG_WRAP_DIR/state/bin:$BG_WRAP_DIR/real:$PATH" firefox --profile "$TMP/fakehome/.mozilla/firefox/default" https://example.com)
 grep -q -- "--no-remote" <<<"$wrap_ff" || { echo "FAIL: firefox wrapper missing --no-remote: $wrap_ff" >&2; exit 1; }

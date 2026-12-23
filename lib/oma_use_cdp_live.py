@@ -43,6 +43,7 @@ from oma_use_recorder import get_active_recorder  # noqa: E402
 from oma_use_runner import (  # noqa: E402
     PERMANENTLY_GATED_CATEGORIES,
     SafetyGuard,
+    SafetyPolicy,
     SafetyVerdict,
     _rescale_norm_action,
     allow_domain,
@@ -59,6 +60,7 @@ _READ_ONLY_ACTIONS = frozenset({"scroll", "wait", "read", "read_text", "zoom", "
 # What auto mode passes without asking. auth (passwords, codes, keys) and privilege still stop.
 _AUTO_CATEGORIES = ("financial", "publish", "destructive")
 _LIVE_CDP_RUN_LOCK = threading.Lock()
+_BG_RUN_LOCKS: dict[str, threading.Lock] = {}  # one for each browser of a hidden session
 _LAST_DRIVEN_TAB: dict[str, Any] = {"ws_url": "", "window": "", "ts": 0.0}
 
 _LIVE_CUA_SYSTEM_PROMPT = """You control one live browser tab to carry out the user's goal. Each turn you get the page (a picture, its controls, your last steps with what they really did, your notes) and reply with ONLY one JSON action object:
@@ -243,12 +245,15 @@ def _is_static_artifact_url(url: str) -> bool:
     )
 
 
+_LOG = threading.local()  # .name is bg.log in the thread of a run in a hidden session
+
+
 def _append_live_log(line: str) -> None:
     try:
         base = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "oma-use")
         os.makedirs(base, exist_ok=True)
         ts = time.strftime("%H:%M:%S")
-        with open(os.path.join(base, "live.log"), "a", encoding="utf-8") as fh:
+        with open(os.path.join(base, getattr(_LOG, "name", "live.log")), "a", encoding="utf-8") as fh:
             fh.write(f"[{ts}] {line.rstrip()}\n")
     except OSError:
         pass
@@ -2171,6 +2176,10 @@ def run_live_cdp_goal(
     step_delay_fn: Callable[[], int] | None = None,
     on_action: Callable[[dict[str, Any]], None] | None = None,
     recent_turns_fn: Callable[[], str] | None = None,
+    isolated: bool = False,
+    vlm_config: Any = None,
+    policy: SafetyPolicy | None = None,
+    confirm_irreversible: bool = False,
 ) -> dict[str, Any]:
     """Drive a live browser tab: look, ask for one action, do it, say plainly what happened, repeat.
 
@@ -2184,8 +2193,17 @@ def run_live_cdp_goal(
     "faster" or a stop takes effect at once.
     on_action gets each action right after it went out: kind, label, x and y (0 to 1000), title and url, never typed text.
     recent_turns_fn gives one line about the requests before this one; it is read once the previous run has let go.
+    isolated: the browser belongs to a hidden session (oma_use_bg_cdp) and nobody else uses it. The run then leaves the
+    desktop, its recorder and the memory of live runs alone, waits only for runs in the same browser, and logs to bg.log.
+    vlm_config and policy replace the user's configuration; confirm_irreversible lets every action through.
     """
-    t_start, cfg = time.monotonic(), load_vlm_config()
+    if isolated and getattr(_LOG, "name", "") != "bg.log":
+        _LOG.name = "bg.log"
+        try:
+            return run_live_cdp_goal(**{**locals(), "rpc_fn": None})
+        finally:
+            del _LOG.name
+    t_start, cfg = time.monotonic(), vlm_config or load_vlm_config()
     url, model, key, effort = _resolve_live_vlm_endpoint(cfg)
     url, model = live_vlm_url or url, live_vlm_model or model
     if step_count > 0:
@@ -2200,11 +2218,13 @@ def run_live_cdp_goal(
     real_vlm, own_cdp = isinstance(vlm, LiveCuaVlmClient), cdp_client is None
     cdp: Any = cdp_client or CdpPageClient(tab_match["ws_url"])
     stop = cancel_event or threading.Event()
-    rec = recorder if recorder is not None else get_active_recorder()
-    policy, world = load_safety_policy(), LiveWorld(goal)
+    rec = recorder if recorder is not None or isolated else get_active_recorder()
+    own_policy, world = policy is not None, LiveWorld(goal)
+    policy = policy or load_safety_policy()
     tabs: list[dict[str, Any]] = list(tab_match.get("tabs") or [])
     win_rect = tab_match.get("window_rect")
-    _LAST_DRIVEN_TAB["window"] = str((tab_match.get("window") or {}).get("address") or "")
+    if not isolated:
+        _LAST_DRIVEN_TAB["window"] = str((tab_match.get("window") or {}).get("address") or "")
     cursor: tuple[float, float] | None = None  # where our own pointer was last drawn
     history: list[dict[str, Any]] = []
     steps: list[list[str]] = []  # [what was tried and why, what it did], for the prompt
@@ -2237,6 +2257,9 @@ def run_live_cdp_goal(
     def act_now() -> None:
         """Last look before an input goes out: after a stop, or on a tab that went behind another, nothing more reaches the page."""
         go_on()
+        if cdp.is_hidden() and isolated:  # nobody chose the other tab: the page opened it by itself
+            to_front(cdp)
+            stop.wait(0.1)
         if cdp.is_hidden():
             raise _TabHidden("That tab went behind another one, so I stopped. Ask again for the tab in front.")
         go_on()
@@ -2271,7 +2294,7 @@ def run_live_cdp_goal(
 
     def follow_own_tab() -> bool:
         """Our own press opened a tab in front of this one: go on there. A tab anyone else brought to the front is left alone."""
-        if not own_cdp or tabs_before is None or not cdp.is_hidden():
+        if not own_cdp or tabs_before is None or not (isolated or cdp.is_hidden()):  # a hidden session may show it in a window beside this one
             return False
         mine, old = sorted(cdp.opened_tabs() - tabs_before), cdp.ws_url
         if len(mine) != 1:
@@ -2425,7 +2448,7 @@ def run_live_cdp_goal(
         allows = list(allow_categories or [])
         if mode() == "auto":
             allows += [c for c in _AUTO_CATEGORIES if policy.modes.get(c) != "deny"]
-        guard = SafetyGuard(policy=policy, allow_categories=allows)
+        guard = SafetyGuard(confirm_irreversible=confirm_irreversible, policy=policy, allow_categories=allows)
         for el in elements:
             v = guard.check(action, target_element=el, window_title=title, window_app="brave-browser", window_url=here)
             if not v.allowed:
@@ -2460,7 +2483,7 @@ def run_live_cdp_goal(
         if gate == "always" and host and cat not in PERMANENTLY_GATED_CATEGORIES:
             try:
                 allow_domain(cat, host)
-                policy = load_safety_policy()
+                policy = SafetyPolicy(modes=policy.modes, allow={**policy.allow, cat: [*policy.allow.get(cat, []), host]}) if own_policy else load_safety_policy()
             except Exception as exc:  # still approved for this one action
                 _append_live_log(f"RUN_SAFETY_ALWAYS err={exc}")
         now = target()  # the approval covers what the person was shown, not whatever is there by now
@@ -2789,10 +2812,11 @@ def run_live_cdp_goal(
         ms = round((time.monotonic() - t_start) * 1000.0, 1)
         text = end.text[:ANSWER_MAX if ok else 200]
         _append_live_log(f"RUN_{end.status.upper()} steps={len(history)} total_ms={ms} {text!r}")
-        return {"ok": ok, "status": end.status, "lane": "live_cdp", "model": model, "url": here, "steps": history, "total_ms": ms,
+        return {"ok": ok, "status": end.status, "lane": "bg_cdp" if isolated else "live_cdp", "model": model, "url": here, "steps": history, "total_ms": ms,
                 **({"summary" if ok else "error": text} if text else {}), **end.more}
 
     end, run_id, locked = _End("error"), 0, False
+    run_lock = _BG_RUN_LOCKS.setdefault(tab_match["ws_url"].split("/devtools/")[0], threading.Lock()) if isolated else _LIVE_CDP_RUN_LOCK
     over = threading.Event()
 
     def hang_up() -> None:
@@ -2804,14 +2828,14 @@ def run_live_cdp_goal(
 
     try:
         if own_cdp:
-            _LIVE_CDP_RUN_LOCK.acquire()
+            run_lock.acquire()
             locked = True
             go_on()
             cdp.gate = go_on
             cdp.connect()
         if real_vlm and vlm_client is None and cancel_event is not None:
             threading.Thread(target=hang_up, name="oma-live-hang-up", daemon=True).start()
-        with _no_focus_steal(own_cdp and (rpc_fn is not None or bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")))):
+        with _no_focus_steal(own_cdp and not isolated and (rpc_fn is not None or bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")))):
             to_front(cdp)
             _append_live_log(f"RUN_START model={model} thinking={effort} url={here[:80]} goal={goal!r}")
             if rec is not None:
@@ -3084,8 +3108,9 @@ def run_live_cdp_goal(
         if rpc_fn is not None:
             _try(lambda: rpc_fn("cursor.hide", {"agent_id": "oma-use-live"}))
         if own_cdp:
-            _LAST_DRIVEN_TAB.update(ws_url=str(getattr(cdp, "ws_url", "") or tab_match.get("ws_url") or ""), ts=time.monotonic())
+            if not isolated:
+                _LAST_DRIVEN_TAB.update(ws_url=str(getattr(cdp, "ws_url", "") or tab_match.get("ws_url") or ""), ts=time.monotonic())
             cdp.close()
         if locked:
-            _LIVE_CDP_RUN_LOCK.release()
+            run_lock.release()
     return result(end)

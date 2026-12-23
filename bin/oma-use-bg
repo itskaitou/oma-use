@@ -452,7 +452,7 @@ EOF
 
 cmd_stop() {
   bg_stop_session_units
-  rm -f "$BG_ENV_FILE" "$BG_REC_STATE" "$BG_REFS_FILE" "$BG_RT_DIR"/wayland-* "$BG_RT_DIR"/sway-ipc.*.sock "$BG_RT_DIR"/at-spi.sock 2>/dev/null || true
+  rm -f "$BG_ENV_FILE" "$BG_REC_STATE" "$BG_REFS_FILE" "$BG_CHROME_PROFILE/DevToolsActivePort" "$BG_RT_DIR"/wayland-* "$BG_RT_DIR"/sway-ipc.*.sock "$BG_RT_DIR"/at-spi.sock 2>/dev/null || true
   if command -v fusermount3 >/dev/null 2>&1; then
     fusermount3 -uz "$BG_RT_DIR/doc" 2>/dev/null || true
     fusermount3 -uz "$BG_RT_DIR/gvfs" 2>/dev/null || true
@@ -664,6 +664,7 @@ case "$cmd" in
     has_udd=false
     has_ozone=false
     has_a11y=false
+    has_cdp=false
     while (( $# > 0 )); do
       case "$1" in
         --user-data-dir=*)
@@ -678,6 +679,10 @@ case "$cmd" in
           has_ozone=true; out+=("$1"); shift ;;
         --force-renderer-accessibility)
           has_a11y=true; out+=("$1"); shift ;;
+        --remote-debugging-port=9222)  # the custom port of the desktop's own browser
+          has_cdp=true; out+=("--remote-debugging-port=0"); shift ;;
+        --remote-debugging-port=*|--remote-debugging-pipe|--remote-debugging-pipe=*)
+          has_cdp=true; out+=("$1"); shift ;;
         *)
           out+=("$1"); shift ;;
       esac
@@ -686,6 +691,8 @@ case "$cmd" in
     [[ $has_udd == false ]] && extra+=("--user-data-dir=$prof" "--no-first-run" "--no-default-browser-check")
     [[ $has_ozone == false ]] && extra+=("--ozone-platform=wayland")
     [[ $has_a11y == false ]] && extra+=("--force-renderer-accessibility")
+    # A free loopback port, written to DevToolsActivePort in the profile
+    [[ $has_cdp == false && ${OMA_USE_BG_CDP:-1} != 0 ]] && extra+=("--remote-debugging-port=0")
     exec "$real" "${extra[@]}" "${out[@]}" ;;
   firefox|firefox-esr|librewolf|zen-browser)
     prof="${OMA_USE_BG_STATE_DIR:-/tmp}/firefox-profile"
@@ -786,7 +793,7 @@ cmd_run() {
     local has_safe_profile=false arg
     case "$base" in
       chromium|chromium-browser|google-chrome|google-chrome-stable|brave|brave-browser|brave-origin|vivaldi|microsoft-edge|microsoft-edge-stable|helium)
-        local cleaned=() i=$((bin_idx + 1)) has_ozone=false has_a11y=false
+        local cleaned=() i=$((bin_idx + 1)) has_ozone=false has_a11y=false has_cdp=false
         while (( i < ${#cmd[@]} )); do
           arg="${cmd[$i]}"
           if [[ $arg == --user-data-dir=* ]]; then
@@ -812,6 +819,12 @@ cmd_run() {
           elif [[ $arg == "--force-renderer-accessibility" ]]; then
             has_a11y=true
             cleaned+=("$arg")
+          elif [[ $arg == "--remote-debugging-port=9222" ]]; then  # the custom port of the desktop's own browser
+            has_cdp=true
+            cleaned+=("--remote-debugging-port=0")
+          elif [[ $arg == --remote-debugging-port=* || $arg == --remote-debugging-pipe* ]]; then
+            has_cdp=true
+            cleaned+=("$arg")
           else
             cleaned+=("$arg")
           fi
@@ -823,6 +836,8 @@ cmd_run() {
         fi
         [[ $has_ozone == false ]] && extra_flags+=("--ozone-platform=wayland")
         [[ $has_a11y == false ]] && extra_flags+=("--force-renderer-accessibility")
+        # A free loopback port, written to DevToolsActivePort in the profile: no two sessions can share one
+        [[ $has_cdp == false && ${OMA_USE_BG_CDP:-1} != 0 ]] && extra_flags+=("--remote-debugging-port=0")
         cmd=(
           "${cmd[@]:0:$((bin_idx + 1))}"
           "${extra_flags[@]}"
@@ -890,6 +905,7 @@ cmd_run() {
     --setenv=OMA_USE_BG_SESSION="$BG_SESSION"
     --setenv=OMA_USE_BG_STATE_DIR="$BG_STATE_DIR"
     --setenv=OMA_USE_BG_CHROME_PROFILE="$BG_CHROME_PROFILE"
+    --setenv=OMA_USE_BG_CDP="${OMA_USE_BG_CDP:-1}"
     --setenv=XDG_RUNTIME_DIR="$BG_RT_DIR"
     --setenv=WAYLAND_DISPLAY="$BG_WAYLAND_DISPLAY"
     --setenv=SWAYSOCK="$BG_SWAYSOCK"

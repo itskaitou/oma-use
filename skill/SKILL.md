@@ -52,13 +52,14 @@ oma-use bg stop
 # Fast-loop runner, declarative safety policy & resident native daemon (`oma-used`, background-first):
 oma-use run "click \"Search\" then type \"hyprland\" and press Return"  # default --bg, Tier-0 ~1ms + OpenAI-compatible VLM
 oma-use run --bg --allow auth "click \"Verify Login\" then type \"482-917\" into \"Login Code\""
+oma-use run --bg --ask "delete the draft"     # a stopped action waits for the person (oma-use voice gates); without --ask the run ends
 oma-use run --live --hud "scroll down 3"       # opt-in live steering with <15ms hardware preemption & click-through HUD
 oma-use policy show                            # Safe defaults out of the box. Your machine, your policy.
 oma-use policy allow auth localhost            # per-domain/app allowlists (`privilege` / sudo always stays gated)
 oma-use policy deny auth localhost             # remove allowlist entry or deny category
 oma-use policy reset                           # reset to safe defaults ("ask")
 oma-use swarm [--tile] [--max-slots N] [--range 1..8] [--observer auto]  # parallel multi-desktop swarm (alias: factory)
-oma-use swarm submit "<goal>" [--name LABEL] [--allow CATS] [--wait]
+oma-use swarm submit "<goal>" [--name LABEL] [--allow CATS] [--ask] [--wait]
 oma-use swarm status [--json] && oma-use swarm stop <SLOT|--all>
 oma-use voice [--bg|--live|--swarm] [status]   # always-open silent voice channel (local ASR, <100ms 'stop', zero TTS)
                                                # --live: a web page in front over CDP (own cursor), else the native app in front with the real mouse

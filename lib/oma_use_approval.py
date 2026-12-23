@@ -74,13 +74,15 @@ def _unlink(path: str) -> None:
 class ApprovalGate:
     """One pending question. The waiting run owns it and must close() it."""
 
-    def __init__(self, category: str, domain: str = "", can_always: bool = False, timeout_s: float = GATE_TIMEOUT_S) -> None:
+    def __init__(self, category: str, domain: str = "", can_always: bool = False, timeout_s: float = GATE_TIMEOUT_S, **shown: str) -> None:
+        """shown: what else helps a person decide, such as origin ("bg:SESSION" for a hidden session), action and label."""
         self.gate_id = secrets.token_hex(8)
         self.timeout_s = float(timeout_s)
         self._deadline = time.monotonic() + self.timeout_s
         base = os.path.join(gates_dir(), self.gate_id)
         self._pending, self._decision = base + ".json", base + ".decision"
         _write_private(self._pending, {
+            **shown,
             "gate_id": self.gate_id, "category": category, "domain": domain, "can_always": bool(can_always),
             "pid": os.getpid(), "opened": time.monotonic(), "expires": self._deadline,
         })

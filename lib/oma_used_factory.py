@@ -46,7 +46,6 @@ from oma_use_telemetry import (  # noqa: E402
 MAX_FACTORY_SLOTS = 32
 DEFAULT_MAX_SLOTS = 8
 DEFAULT_SLOT_SIZE = "960x540"
-SLOT_CDP_BASE_PORT = 19300
 
 
 def _ws_send_text(sock: socket.socket, text: str) -> None:
@@ -349,6 +348,7 @@ class FactoryJob:
     keep_open: bool = False
     max_steps: int = 0
     confirm_irreversible: bool = False
+    ask: bool = False  # wait for a person when SafetyGuard stops an action, instead of ending the job
     mode: str = "run"  # "run" | "attach"
     session_override: str = ""
     preferred_slot: int | None = None
@@ -393,6 +393,7 @@ class FactorySlot:
     finished_at: float | None = None
     safety_category: str = ""
     safety_reason: str = ""
+    gate_id: str = ""  # the question that waits for a person (oma_use_approval)
     summary: str = ""
     error: str = ""
     ripples: list[dict] = field(default_factory=list)
@@ -445,6 +446,7 @@ class FactorySlot:
             "elapsed_ms": self.elapsed_ms,
             "safety_category": self.safety_category,
             "safety_reason": self.safety_reason,
+            "gate_id": self.gate_id,
             "summary": self.summary,
             "error": self.error,
             "ripples": [
@@ -564,6 +566,7 @@ class FactoryManager:
         keep_open: bool = False,
         max_steps: int = 0,
         confirm_irreversible: bool = False,
+        ask: bool = False,
         mode: str = "run",
         session: str = "",
         slot_num: int | None = None,
@@ -585,6 +588,7 @@ class FactoryManager:
             keep_open=bool(keep_open),
             max_steps=max(0, int(max_steps)),
             confirm_irreversible=bool(confirm_irreversible),
+            ask=bool(ask),
             mode="attach" if mode == "attach" else "run",
             session_override=str(session or "").strip(),
             preferred_slot=pref,
@@ -625,6 +629,7 @@ class FactoryManager:
                     if s.job.keep_open
                     and s.job.mode == "run"
                     and s.state in ("done", "failed", "safety_paused")
+                    and not s.gate_id
                     and not s._finalizing
                     and s._pending_job is None
                 ]
@@ -794,7 +799,6 @@ class FactoryManager:
         launch_url = slot.job.url
         if not launch_url and not slot.job.cmd and slot.job.mode == "run":
             launch_url = "https://duckduckgo.com/"
-        cdp_port = SLOT_CDP_BASE_PORT + int(slot.slot_num)
 
         # Fast Warm Path A: browser -> browser in-place CDP Page.navigate (<35ms, ZERO Sway/Chromium/tile restart!)
         if recycle and slot.warm and slot.app_kind == "browser" and launch_url and slot.cdp_port:
@@ -831,8 +835,6 @@ class FactoryManager:
                 "--ozone-platform=wayland",
                 f"--app={launch_url}",
                 f"--window-size={slot.width},{slot.height}",
-                f"--remote-debugging-port={cdp_port}",
-                "--remote-debugging-address=127.0.0.1",
                 "--force-device-scale-factor=1",
                 "--disable-infobars",
                 "--disable-extensions",
@@ -845,7 +847,7 @@ class FactoryManager:
             )
             bg_swaymsg(slot.session, "gaps inner all set 0; gaps outer all set 0; [all] border none", timeout=3.0)
             slot.app_kind = "browser"
-            slot.cdp_port = cdp_port
+            slot.cdp_port = self._wait_cdp_port(slot)
             if recycle:
                 wait_shm_settle(shm_path, baseline_sig=base_sig, quiet_ms=110.0, max_wait_s=1.2, no_change_timeout_s=0.45, cancel_event=slot._stop_event)
             else:
@@ -861,6 +863,30 @@ class FactoryManager:
             else:
                 slot._stop_event.wait(timeout=0.25)
         return "sway_in_place" if recycle else "cold_boot"
+
+    def _wait_cdp_port(self, slot: FactorySlot, timeout: float = 3.0) -> int:
+        """The debugging port `oma-use bg run` gave the slot's browser; 0 if it does not answer in time."""
+        from oma_use_bg_cdp import session_port
+        end = time.monotonic() + timeout
+        while not (port := session_port(slot.session)) and time.monotonic() < end and not slot._stop_event.wait(0.05):
+            pass
+        return port
+
+    def _on_gate(self, slot: FactorySlot, info: dict | None) -> None:
+        """A job waits for a person (info says for what), or goes on (None)."""
+        with self._lock:
+            if slot._finalizing:
+                return
+            slot.gate_id = str((info or {}).get("gate_id") or "")
+            slot.safety_category = str((info or {}).get("category") or "")
+            slot.safety_reason = f"Waiting for approval: {info['action']} '{info['label']}'" if info else ""
+            slot.state = "safety_paused" if info else "running"
+            slot.step_label = f"⚠ Approve {info['category']}?" if info else slot.job.goal[:48]
+            slot.last_activity_at = time.monotonic()
+            if info:
+                self._emit("slot.safety_paused", slot, category=slot.safety_category, reason=slot.safety_reason, gate_id=slot.gate_id)
+            else:
+                self._emit("slot.step", slot, step=slot.step, label=slot.step_label)
 
     def _stop_bg_session(self, slot: FactorySlot) -> None:
         if self._close_ctx_fn is not None:
@@ -950,6 +976,12 @@ class FactoryManager:
                         def _on_step(info: dict) -> None:
                             if slot._stop_event.is_set() or slot._finalizing:
                                 return
+                            if info.get("subtier") == "cdp":  # no input.* RPC tells about these
+                                at = info.get("target_xy")
+                                self.note_input(slot.target, "input.click" if at and info["raw_action"] != "scroll" else "input.move" if at else "input.cdp", {
+                                    "label": str((info.get("action") or {}).get("label") or info["raw_action"]),
+                                    **({"x": at[0] * slot.width // 1000, "y": at[1] * slot.height // 1000} if at else {}),
+                                })
                             with self._lock:
                                 slot.step = int(info.get("step") or slot.step)
                             log_event(
@@ -971,6 +1003,7 @@ class FactoryManager:
                                 f"xy={info.get('target_xy')} ms={info.get('latency_ms')} ok={info.get('ok')} err={info.get('error') or ''}",
                             )
 
+                        from oma_use_bg_cdp import gate_approval
                         res_dict = runner.run_goal(
                             goal=slot.job.goal,
                             mode="bg",
@@ -982,6 +1015,7 @@ class FactoryManager:
                             on_step=_on_step,
                             cancel_event=slot._job_cancel_event,
                             active_slots_fn=lambda: len(self._slots),
+                            approval_fn=gate_approval(slot.session, slot._job_cancel_event, on_wait=lambda info: self._on_gate(slot, info)) if slot.job.ask else None,
                         )
                         if slot._stop_event.is_set():
                             return
@@ -1452,6 +1486,7 @@ def factory_main(argv: list[str] | None = None, prog: str = "oma-use swarm") -> 
     p_sub.add_argument("--reap-delay", type=float, default=1.4, help="Seconds to flash Done before reaping slot")
     p_sub.add_argument("--max-steps", type=int, default=0, help="Hard step cap (0 = unified progress/churn guard)")
     p_sub.add_argument("--confirm-irreversible", action="store_true")
+    p_sub.add_argument("--ask", action="store_true", help="When SafetyGuard stops an action, wait up to 120 s for a person to approve or deny it")
     p_sub.add_argument("--wait", action="store_true", help="Wait until submitted job completes")
     p_sub.add_argument("--socket", default=None)
     p_sub.add_argument("-j", "--json", action="store_true")
@@ -1635,6 +1670,7 @@ def factory_main(argv: list[str] | None = None, prog: str = "oma-use swarm") -> 
                 "reap_delay_s": args.reap_delay,
                 "max_steps": args.max_steps,
                 "confirm_irreversible": bool(args.confirm_irreversible),
+                "ask": bool(args.ask),
             },
             sock_path=sock,
             auto_start=True,

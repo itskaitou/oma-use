@@ -92,6 +92,7 @@ Capture, Background Desktop, Daemon & Fast-Loop Runner:
   voice --live --record-video                    Also film the whole monitor (off by default; masked frames, trace and voice clips are always kept)
   voice <approve [--always-domain]|deny> [--gate ID]
                                                  Answer a live run paused by SafetyGuard (bar, voice or your terminal; not agents)
+  voice gates [--json]                           Actions that wait for a person, also in hidden sessions
   voice mode [ask|auto|read_only]                Safety mode for live browser runs
   annotate [--text STR] [--box X,Y,W,H] [--point X,Y] [--ttl SEC] [--clear|--list]
                                                  Click-through Wayland Layer-Shell highlight boxes, pointers & 1-line notes
