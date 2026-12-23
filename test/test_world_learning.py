@@ -299,6 +299,36 @@ sys.exit({code})
 """
 
 
+class TestApps(WorldCase):
+    """Android apps and desktop windows beside websites."""
+
+    def test_places(self) -> None:
+        self.assertEqual(world.android_url("com.example.app", ".ui.NoteListActivity"), "android://com.example.app/note-list-activity")
+        for given, want in (("android://com.example.app/note-list", "android:com.example.app"), ("android:com.example.app", "android:com.example.app"), ("app:org.gnome.Nautilus", "app:org.gnome.nautilus"),
+                            ("https://www.example.com/a", "example.com")):
+            self.assertEqual(world.normalize_host(given), want)
+        self.assertEqual(world.url_path("android://com.example.app/note-list"), "/note-list")
+
+    def test_each_has_its_own_file_and_scope(self) -> None:
+        for host in ("android:com.example.app", "app:foot", HOST):
+            self.store(host=host)
+        self.assertEqual(sorted(world.list_hosts()), sorted(["android:com.example.app", "app:foot", HOST]))
+        self.assertEqual([world.load_world(h)["scope"] for h in ("android:com.example.app", "app:foot", HOST)], ["android:com.example.app", "app:foot", f"web:{HOST}"])
+
+    def test_a_desktop_app_is_learned_by_its_control_and_not_by_what_changed(self) -> None:
+        ev = run(1, "open downloads", (HOST, "/", "click", {"control": "Downloads", "outcome": "clicked Downloads changed: private-file.pdf"}), (HOST, "/", "done"))
+        for e in ev:
+            if e["event"] == "run.step":
+                e["url"] = "app:org.gnome.nautilus"
+        said = repr(world.extract_events(ev))
+        self.assertIn("Downloads", said)
+        self.assertNotIn("private-file", said)
+
+    def test_the_distiller_is_told_what_it_looks_at(self) -> None:
+        self.assertEqual(world._system_for(HOST), world._SYSTEM)
+        self.assertNotEqual(world._system_for("android:com.example.app"), world._SYSTEM)
+
+
 class TestCommand(WorldCase):
     def setUp(self) -> None:
         super().setUp()

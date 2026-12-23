@@ -327,6 +327,8 @@ oma-use world distill latest                  # learn from it
 oma-use world show [github.com] [--json]
 oma-use world reset github.com                # or --all
 ```
+Apps have models too: `android:com.example.app` for Android (views are activities) and `app:<class>` for desktop windows. What is sent to learn from them includes the names of the controls that were used, scrubbed the same way, and no other text from the screen.
+
 Session events are scrubbed of URLs' query strings, credentials, e-mails and long numbers, then sent to the distiller. That is your `[vlm]` model unless you set another one. Rules are plain JSON in `~/.local/state/oma-use/world/`. After a redesign, the next distill can also remove the views and rules that no longer hold.
 
 A `distiller_cmd` runs without a shell and gets the events on stdin; its answer is read from stdout. Without the placeholders, `--model` (if `distiller_model` is set) and `--system-prompt` are added at the end. `"claude-cli"` runs Claude Code with no tools, MCP servers or user settings. A hosted distiller sees the scrubbed events, including page titles, button names and what you said. Automatic runs are logged as `world.distill_auto` in `events.jsonl`.
@@ -369,6 +371,29 @@ oma-use remote token --rotate                # a new token; phones have to pair 
 | `GET /api/events` | Server-Sent Events: `hello` (everything as it is now), `run.start`, `run.phase`, `run.end`, `gate.pending`, `gate.resolved`, `session.closed` |
 
 Send `Authorization: Bearer TOKEN`. `?token=` works for `events` and `frame.jpg` only, for clients that cannot set a header. A run ends as `done`, `cannot`, `stopped`, `replaced`, `blocked_safety`, `human_check`, `max_steps`, `error` or another status of `oma-use run`.
+
+### On an Android phone (`android`)
+Ask about what is on the screen, or give a goal in the app you are in. Only the phone you name is ever used.
+
+```bash
+oma-use android --serial SERIAL screen                      # what the model gets: numbered controls and text
+oma-use android --serial SERIAL ask "is this true?"         # one look, nothing pressed, an answer in 1 to 5 lines
+oma-use android --serial SERIAL run "archive the first conversation"
+adb -s SERIAL forward tcp:8791 tcp:8791                     # for the companion app
+oma-use android --companion http://127.0.0.1:8791 --token-file ~/.config/oma-use/phone-token say "check my order" \
+  --bg-display 7 --remote http://my-computer:8789 --remote-token-file ~/.config/oma-use/remote-token
+```
+
+| | ADB (`--serial`) | Companion app (`--companion`, in [`android/`](android/)) |
+|---|---|---|
+| To set up | USB or wireless debugging | build and install the app, turn on its accessibility service |
+| Reading a screen | `uiautomator dump`, usually 1 to 2 s | the app reads the tree itself |
+| Typing | taps the field; plain English characters | any text, without the keyboard |
+| Other displays | no | yes, a display that something else made; no Back there |
+
+- **`say` picks one of four lanes:** `ask` (answer only), `phone_live` (the app on the screen), `phone_bg` (another app on `--bg-display`), `remote` (a computer running `oma-use remote serve`). A lane that isn't set up is reported, never replaced by another one.
+- **Text first:** a routine step sends about 2 KB of text. The model gets a picture when it asks for one, when a name is missing or not unique, after a step without effect, and before it may say it is done.
+- **Safety:** `SafetyGuard` stops purchases, sending and calls, deleting, sign-ins and permission dialogs before the tap; a CAPTCHA or a locked phone ends the run. It judges by names, in English: an app that names a button misleadingly can get past it. Password fields and card numbers are left out of the text and painted over in pictures. The rest of what is on the screen does go to your `[vlm]` model.
 
 ### MCP Server (`mcp`)
 `oma-use mcp` lets any MCP client look at the desktop over stdio: `oma_state`, `oma_shot`, `oma_ax_tree`, `oma_annotate`, `oma_bg_status`, `oma_doctor`. It has no mouse, keyboard, approval or safety-mode tools.

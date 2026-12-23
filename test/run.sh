@@ -272,6 +272,7 @@ HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_HOME/.config" XDG_STATE_HOME="$FAKE_HOM
 [[ -x "$FAKE_HOME/.local/lib/oma-use/oma-use-bg-pointer.py" ]] || { echo "FAIL: bg pointer helper not installed" >&2; exit 1; }
 [[ -x "$FAKE_HOME/.local/lib/oma-use/oma-use-a11y.py" ]] || { echo "FAIL: a11y helper not installed" >&2; exit 1; }
 [[ -x "$FAKE_HOME/.local/lib/oma-use/oma-use-layout.py" ]] || { echo "FAIL: layout helper not installed" >&2; exit 1; }
+[[ -x "$FAKE_HOME/.local/lib/oma-use/oma_use_android.py" ]] || { echo "FAIL: android not installed" >&2; exit 1; }
 [[ -x "$FAKE_HOME/.local/lib/oma-use/oma_use_remote.py" && -r "$FAKE_HOME/.local/lib/oma-use/oma_use_remote.html" ]] || { echo "FAIL: remote not installed" >&2; exit 1; }
 [[ -r "$FAKE_HOME/.agents/skills/oma-use/SKILL.md" ]] || { echo "FAIL: skill not installed" >&2; exit 1; }
 [[ -r "$FAKE_HOME/.config/omarchy/plugins/itskaitou.oma-use/manifest.json" ]] || { echo "FAIL: bar plugin not installed" >&2; exit 1; }

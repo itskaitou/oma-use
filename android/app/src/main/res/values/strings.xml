@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">oma-use companion</string>
+    <string name="service_description">Lets oma-use on your computer read the screen and tap, type and scroll for you. It listens only on this phone (127.0.0.1) and answers only to the token shown in the app. A small dot shows while it is being used. Turn it off here at any time.</string>
+    <string name="state_on">On. A computer with the token can read this screen and act on it.</string>
+    <string name="state_off">Off. Turn on “oma-use companion” in the accessibility settings.</string>
+    <string name="open_settings">Accessibility settings</string>
+    <string name="show_token">Show the token</string>
+    <string name="new_token">Make a new token</string>
+    <string name="token_hint">Save it on your computer in a file only you can read, then give that file to oma-use with the token-file option.</string>
+</resources>

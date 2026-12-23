@@ -560,6 +560,7 @@ class LiveCuaVlmClient:
 
     text_only = True  # it can be asked without a picture
     system_prompt = _LIVE_CUA_SYSTEM_PROMPT
+    text_prompt = _TEXT_ONLY_PROMPT
 
     _no_effort: set[tuple[str, str]] = set()  # servers and models that refused reasoning_effort
 
@@ -662,7 +663,7 @@ class LiveCuaVlmClient:
 
     def next_action(self, prompt_text: str, image_bytes: bytes, scr_w: int, scr_h: int, zoom_bytes: bytes = b"") -> dict[str, Any]:
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": self.system_prompt if image_bytes else _TEXT_ONLY_PROMPT},
+            {"role": "system", "content": self.system_prompt if image_bytes else self.text_prompt},
             {"role": "user", "content": [{"type": "text", "text": prompt_text}, *([_picture(image_bytes)] if image_bytes else []), *([_picture(zoom_bytes)] if zoom_bytes else [])]},
         ]
         room = self.max_tokens if self.reasoning_effort == "none" else max(2400, self.max_tokens)

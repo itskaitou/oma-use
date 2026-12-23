@@ -90,6 +90,8 @@ Capture, Background Desktop, Daemon & Fast-Loop Runner:
   factory [...]                                  Backwards-compatible alias for `oma-use swarm`
   remote [serve [--bind tailscale]|url|token|status]
                                                  Watch, steer and approve hidden sessions from a phone (token, loopback or Tailscale)
+  android (--serial S | --companion URL) <screen|shot|apps|ask|run|say> ...
+                                                 Read and use the Android phone you name, over ADB or the companion app
   voice [--bg|--live|--swarm] [status]           Always-open silent voice channel (local ASR + <100ms 'stop' + on-screen notes, zero TTS)
   voice --live --record-video                    Also film the whole monitor (off by default; masked frames, trace and voice clips are always kept)
   voice <approve [--always-domain]|deny> [--gate ID]
@@ -117,7 +119,7 @@ Input, Clipboard & Discovery (zero root / zero ydotool):
   find <query> [--json]                          Search live omarchy commands & Hyprland Lua bindings
   doctor [--json] [--offline]                    Read-only health check: desktop, daemon, browser, mic, model servers, bar
   world <distill [latest|DIR]|show [HOST]|reset HOST|--all>
-                                                 What live runs learned about each website (learning is manual by default)
+                                                 What live runs learned about each website and app (learning is manual by default)
   mcp [--print-config [--host NAME]]             MCP server over stdio for agents: look and annotate only (no input, no approvals)
   version                                        Show version
 
@@ -1463,6 +1465,7 @@ case "$sub" in
   clip|clipboard)  cmd_clip "$@" ;;
   find|search)     cmd_find "$@" ;;
   doctor)          export OMA_USE_VERSION; exec python3 "$(lib_file oma_use_doctor.py)" "$@" ;;
+  android)         exec python3 "$(lib_file oma_use_android.py)" "$@" ;;
   remote)          export OMA_USE_VERSION; exec python3 "$(lib_file oma_use_remote.py)" "$@" ;;
   world)           exec python3 "$(lib_file oma_use_world.py)" "$@" ;;
   mcp)             export OMA_USE_VERSION OMA_USE_BIN="$OMA_USE_BIN_DIR/oma-use"

@@ -126,9 +126,10 @@ oma-use drag <x1> <y1> <x2> <y2> [--steps 12]
 oma-use key <combo> [--window ADDR]            # send_key_state down/up (no stuck keys)
 oma-use type [--window ADDR] <text>
 oma-use find <query> [--json]                  # searches live `omarchy commands --json` + Hyprland Lua bindings
-oma-use world show [HOST] | distill latest [--dry-run] | reset HOST   # what live runs learned per website
+oma-use world show [HOST] | distill latest [--dry-run] | reset HOST   # what live runs learned per website or app
 oma-use doctor [--json] [--offline]            # read-only health check, with a fix for each problem
 oma-use remote serve --bind tailscale           # the person's phone page for hidden sessions; never read, print or use its token, and never answer its questions yourself
+oma-use android --serial S screen|ask "..."|run "..."   # a phone, only when the person named it for this; never pass --allow yourself
 oma-use mcp --print-config --host claude       # MCP setup snippet (also codex, cursor, opencode, antigravity, agy)
 ```
 

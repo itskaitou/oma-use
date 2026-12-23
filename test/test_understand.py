@@ -191,6 +191,46 @@ class TestUnderstander(unittest.TestCase):
         self.assertEqual(len(asked), 1)
 
 
+class TestPhone(unittest.TestCase):
+    """The same router for a phone: a lane beside the kind, and nothing different for the desktop."""
+
+    def reply(self, **k):
+        return json.dumps({"kind": "task", "goal": "g", "count": 1, "pace": "", "scope": "", **k})
+
+    def test_a_lane_is_read_only_on_a_phone(self) -> None:
+        self.assertEqual(und.parse(self.reply(lane="phone_bg"), "x").lane, "")
+        for lane in und.LANES:
+            self.assertEqual(und.parse(self.reply(lane=lane), "x", phone=True).lane, lane)
+        for bad in ("", "swarm", None):
+            self.assertIsNone(und.parse(self.reply(lane=bad), "x", phone=True))
+        self.assertEqual(und.parse(self.reply(kind="stop", lane="ask"), "x", phone=True).lane, "")
+
+    def test_a_step_is_only_in_the_app_on_the_screen(self) -> None:
+        self.assertEqual([(g.kind, g.count) for lane in ("phone_live", "phone_bg") for g in [und.parse(self.reply(kind="step", count=2, lane=lane), "x", phone=True)]], [("step", 2), ("task", 0)])
+
+    def test_the_context_decides_which_instructions_are_sent(self) -> None:
+        sent = []
+
+        def answer(path, body):
+            sent.append(json.loads(body)["messages"])
+            return 200, "application/json", json.dumps({"choices": [{"message": {"content": self.reply(lane="remote")}}]}).encode()
+        with serve(answer) as port:
+            u = und.Understander(f"http://127.0.0.1:{port}/v1", "m", timeout_s=3)
+            desk = u("look it up", {})
+            phone = u("look it up", {"surface": "android", "current_app": "com.example.notes", "available_targets": ["phone_live"]})
+            every = u("look it up", {"surface": "android"})
+        self.assertEqual([m[0]["content"] for m in sent], [und.SYSTEM_PROMPT, und.PHONE_PROMPT, und.PHONE_PROMPT])
+        self.assertNotIn("App on the screen", sent[0][1]["content"])
+        self.assertIn("App on the screen: com.example.notes", sent[1][1]["content"])
+        self.assertEqual([(g.lane, g.reachable) for g in (desk, phone, every)], [("", True), ("remote", False), ("remote", True)])
+
+    def test_rules_without_a_model(self) -> None:
+        for said, lane in (("compare laptops on my work computer", "remote"), ("okay, what does this mean", "ask"), ("summarize this", "ask"), ("open the second one", "phone_live"), ("turn on my mac address filter", "phone_live")):
+            self.assertEqual(und.phone_fallback(said).lane, lane, said)
+        self.assertFalse(und.phone_fallback("do it on my pc", ["phone_live"]).reachable)
+        self.assertTrue(und.phone_fallback("what is this", []).reachable)
+
+
 class Rig:
     """A live-mode controller with a scripted router and a run that lasts until finish() or a cancel."""
 

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Shown in a corner while the phone is being used. Put your own drawable here under the same name to change it. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="oval">
+    <size android:width="12dp" android:height="12dp" />
+    <solid android:color="#FF2E7D32" />
+    <stroke android:width="2dp" android:color="#FFFFFFFF" />
+</shape>

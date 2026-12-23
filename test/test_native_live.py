@@ -467,6 +467,20 @@ class Loop(unittest.TestCase):
         self.assertEqual(d.kinds(), ["move", "scroll"])
 
     # ---- the desktop itself ----
+    def test_what_is_known_about_the_app_is_told_and_counted(self):
+        import tempfile
+        import oma_use_world as W
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XDG_STATE_HOME": td}):
+            host = "app:org.gnome.nautilus"
+            with W._locked():
+                W._save(W.merge_patch(host, None, {"views": [], "recipes": [], "prefs": [{"rule": "use the list view"}]}))
+            d, vlm = Desktop(desk(APP)), Says(click())
+            go(d, vlm=vlm)
+            self.assertIn("use the list view", vlm.prompts[0])
+            other = Says(click())
+            go(Desktop(desk(win("0x2", "org.example.Paint", "Paint", focused=True))), vlm=other)
+            self.assertNotIn("use the list view", other.prompts[0])
+
     def test_desktop_commands_need_no_model(self):
         d = Desktop(desk(APP))
         self.assertTrue(go(d, command=("workspace", "4"))["ok"])

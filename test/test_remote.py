@@ -615,5 +615,20 @@ class TestCommands(Remote):
         self.assertFalse(os.path.exists(M._where_path()))
 
 
+class FromThePhone(Remote):
+    """The phone's "do it on my computer" lane, against this server."""
+
+    def test_a_goal_from_the_phone_starts_a_run(self):
+        import oma_use_android as android
+        at = f"http://127.0.0.1:{self.srv.server_port}"
+        got = android.run_on_computer("compare five laptops", at, self.token)
+        self.assertEqual((got["ok"], got["status"], got["session"]), (True, "started", "phone"))
+        until(lambda: self.runs.calls)
+        self.assertEqual(self.runs.calls[0][0], "compare five laptops")
+        self.runs.finish.set()
+        self.assertFalse(android.run_on_computer("x", at, "not-the-token")["ok"])
+        self.assertEqual(len(self.runs.calls), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -52,6 +52,7 @@ from oma_use_cdp_live import (  # noqa: E402
     _window_workspace,
 )
 from oma_use_recorder import get_active_recorder  # noqa: E402
+from oma_use_world import LiveWorld  # noqa: E402
 from oma_use_runner import SafetyGuard, SafetyVerdict, load_safety_policy, load_vlm_config  # noqa: E402
 from oma_use_telemetry import log_event  # noqa: E402
 from oma_use_world import scrub_secrets  # noqa: E402
@@ -386,6 +387,7 @@ def run_live_native_goal(
     steps_done, told_early, on_the_way = 0, False, False
     lacks, report, sent_back, unread = "", "", 0, 0
     finished = threading.Event()
+    world = LiveWorld(goal)
 
     # ---- the person comes first ----
     def go_on() -> None:
@@ -873,6 +875,7 @@ def run_live_native_goal(
                     hints.append(f"NOT DONE YET: you said done, but this is still missing or wrong: {lacks}. Get it with an action now, or output done with everything asked for in answer.")
                 if step == max_steps > 1 and step_count <= 0:
                     hints.append("This is your LAST turn: output done with everything you found, and say plainly what is not finished.")
+                hints.append(world.hint(f"app:{app}", title, " ".join(str(it.get("name") or "") for it in items), history[-1]["result"]["changed"] if history else None))
                 hints.append(f"PrevResult: {steps[-1][1]}" if steps else "")
                 prompt = _prompt(goal, step, max_steps, win, items, rect, steps, notes, *hints)
                 tell(on_phase, "thinking")
@@ -958,6 +961,7 @@ def run_live_native_goal(
                             ask_person(v, kind, label or (title[:40] if kind in ("type", "key") else ""),
                                        None if a.get("x") is None else ((a["x"] - rect[0]) * 1000 // rect[2], (a["y"] - rect[1]) * 1000 // rect[3]))
                             no_password_prompt(kind, True)
+                        world.acted("click" if kind.endswith("click") else "", label)
                         outcome = carry_out(a, kind, label)
                         changed = settle(SLOW_EFFECT_S if step_count > 0 else EFFECT_S)
                     except _LookAgain as exc:
@@ -1007,6 +1011,7 @@ def run_live_native_goal(
         raise
     finally:
         finished.set()
+        world.finish(end.status)
         if rec is not None and run_id:
             _try(lambda: rec.end_run(run_id=run_id, status=end.status, steps=len(history), total_ms=(time.monotonic() - t_start) * 1000.0, summary=end.text[:ANSWER_MAX], url=f"app:{app}"))
         if vlm_client is None:

@@ -8,6 +8,9 @@ and task (reach a result, however many actions that takes).
 Clear stops and bare pace words are decided here without the model, so they never wait for it. When the model
 cannot be reached, understand() returns None and the caller falls back to its own rules.
 
+On a phone the same call also says which lane a request belongs to (LANES): answer from the screen, act in the app in
+front, act in another app out of sight, or hand it to the person's computer.
+
 The idea of one fast text call in place of phrase rules comes from paraglide (MIT/Apache-2.0), and the split
 between one press and an outcome from Doppio (MIT). This is an independent implementation.
 """
@@ -31,6 +34,7 @@ if _HERE not in sys.path:
 from oma_use_runner import extract_json_object, load_vlm_config  # noqa: E402
 
 KINDS = ("stop", "ignore", "wait", "pace", "replace", "queue", "step", "task")
+LANES = ("ask", "phone_live", "phone_bg", "remote")
 PACES = ("slower", "faster", "normal")
 PACE_LEVELS_MS = (0, 600, 1200, 2000, 2500)
 MAX_PACE_MS = PACE_LEVELS_MS[-1]
@@ -72,6 +76,33 @@ Rules:
 - "do that again" repeats the last request, even one that was stopped.
 - Context marked unfinished is the start of a sentence: if the new words continue it, join both into one task."""
 
+def _phone_prompt() -> str:
+    """The same instructions with a lane added, so both keep the same idea of what a step or a correction is."""
+    out = SYSTEM_PROMPT
+    for old, new in (
+        ("to a browser assistant that acts on the page they are looking at.", "to the assistant on their phone. It can look at the app on their screen and act in it, act in another app out of sight, or pass work on to their computer."),
+        ('"scope":S,"goal":G}', '"scope":S,"lane":L,"goal":G}'),
+        ("\nRules:\n", """
+lane: who does it. Always one of the first four for replace, queue, step and task, otherwise "":
+ask - they only want to know something about what is on the screen now, or what follows from it ("is this true?", "summarize this", "what song is this", "how much is that one"). Nothing gets pressed. kind is task.
+phone_live - do something in the app on the screen ("scroll down", "open the second one", "tap back", "reply that I'm late", "find his older posts"). Also opening another app when seeing it is all they want ("open the camera"), and anything that could be meant for the app on the screen.
+phone_bg - do or look something up in a DIFFERENT phone app while they stay where they are ("check my delivery order", "open music and queue some jazz", "what's my next meeting" while reading the news). The app they mean is not the one on the screen.
+remote - work for their computer: they say so ("on my computer", "on my PC", "on the desktop", "back home on the laptop"), or it is long web research with many sites to compare.
+
+Rules:
+- If the app they mean is already the one on the screen, it is phone_live, never phone_bg.
+- A question about something that is not on the screen and lives in another app ("did my package arrive?") is phone_bg, not ask.
+- Leave "on my computer" and the like out of goal. A step is always phone_live.
+"""),
+    ):
+        if old not in out:
+            raise AssertionError(old)
+        out = out.replace(old, new)
+    return out
+
+
+PHONE_PROMPT = _phone_prompt()
+
 _STOP_WORDS = frozenset({"stop", "halt", "cancel", "abort", "pause", "freeze", "quit"})
 _STOP_FILLER = frozenset({
     "it", "that", "this", "now", "please", "just", "ok", "okay", "no", "wait", "oh", "hey", "alright", "right", "there",
@@ -94,6 +125,8 @@ class Understood:
     count: int = 0
     pace: str = ""
     scope: str = ""
+    lane: str = ""  # on a phone, for what is to be done: one of LANES
+    reachable: bool = True  # False: that lane is not set up here. The caller says so; another one would do something else than asked
     source: str = "model"  # or "instant", or "rule" when there was no answer
     ms: float = 0.0
 
@@ -148,7 +181,23 @@ def next_pace_ms(current: int, pace: str, default: int = 0) -> int:
     return max(0, min(MAX_PACE_MS, int(default))) if pace == "normal" else current
 
 
-def parse(reply: str, text: str) -> Understood | None:
+_ON_COMPUTER = re.compile(r"\b(?:on|from|using|with|to)\s+(?:my|the|our)\s+(?:\w+\s+)?(?:computer|pc|desktop|laptop|workstation|mac(?! address))\b", re.I)
+_QUESTION = re.compile(r"^(?:(?:okay|ok|so|um|uh|hey|and)[\s,]+)*(?:is|are|was|were|what|what's|who|who's|why|how|when|where|which|does|do|did|summari[sz]e|explain|translate)\b", re.I)
+
+
+def phone_fallback(text: str, targets: Any = LANES) -> Understood:
+    """Without a model: their computer when they name it, an answer to a plain question, else the app on the screen."""
+    said = " ".join((text or "").split())
+    lane = "remote" if _ON_COMPUTER.search(said) else "ask" if _QUESTION.match(said) else "phone_live"
+    return with_targets(Understood("task", goal=said, lane=lane, source="rule"), targets)
+
+
+def with_targets(got: Understood, targets: Any) -> Understood:
+    """Mark a decision for a lane that is not available. ask only needs the screen, so it always is."""
+    return dataclasses.replace(got, reachable=got.lane in ("", "ask") or got.lane in targets)
+
+
+def parse(reply: str, text: str, phone: bool = False) -> Understood | None:
     """Read the model's reply; None when it is not a usable decision."""
     obj = extract_json_object(reply or "")
     if not isinstance(obj, dict):
@@ -158,6 +207,12 @@ def parse(reply: str, text: str) -> Understood | None:
     pace = pace if pace in PACES else ""
     if kind not in KINDS or (kind == "pace" and not pace):
         return None
+    lane = str(obj.get("lane") or "").strip().lower() if phone and kind in ("replace", "queue", "step", "task") else ""
+    if phone and kind in ("replace", "queue", "step", "task"):
+        if lane not in LANES:
+            return None
+        if kind == "step" and lane != "phone_live":  # one press, but not in the app on the screen: a result to reach there
+            kind = "task"
     goal = " ".join(str(obj.get("goal") or "").split())[:600] if kind in ("replace", "queue", "step", "task") else ""
     if not goal and kind in ("replace", "queue", "step", "task"):
         goal = " ".join((text or "").split())
@@ -168,7 +223,7 @@ def parse(reply: str, text: str) -> Understood | None:
         except (TypeError, ValueError):
             count = 1
     scope = "all" if kind == "stop" and str(obj.get("scope") or "").strip().lower() == "all" else ""
-    return Understood(kind, goal=goal, count=count, pace=pace, scope=scope)
+    return Understood(kind, goal=goal, count=count, pace=pace, scope=scope, lane=lane)
 
 
 def context_text(ctx: dict[str, Any]) -> str:
@@ -178,6 +233,8 @@ def context_text(ctx: dict[str, Any]) -> str:
 
     running, goal, last = bool(ctx.get("running")), _clip("active_goal", 300), _clip("last_goal", 300)
     lines = [f"Running now: {goal or 'a request'}" if running else "Running now: nothing"]
+    if is_phone(ctx):
+        lines.insert(0, f"App on the screen: {_clip('current_app', 80) or 'the home screen'}")
     if running and ctx.get("active_action"):
         lines.append(f"Its last action: {_clip('active_action', 120)}")
     if last and not (running and last == goal):
@@ -194,6 +251,10 @@ def context_text(ctx: dict[str, Any]) -> str:
     if ctx.get("page_title"):
         lines.append(f"Page: {_clip('page_title', 90)}")
     return "\n".join(lines)
+
+
+def is_phone(ctx: dict[str, Any]) -> bool:
+    return str(ctx.get("surface") or "").strip().lower() == "android"
 
 
 class Understander:
@@ -250,6 +311,9 @@ class Understander:
         raise RuntimeError("unreachable")
 
     def __call__(self, text: str, ctx: dict[str, Any]) -> Understood | None:
+        """ctx is what context_text() reads. With surface "android" the answer has a lane; current_app is the app on the
+        screen, and available_targets the lanes that can be used (all of them when it is left out)."""
+        phone = is_phone(ctx)
         with self._lock:
             t0 = time.monotonic()
             if t0 < self._down_until:
@@ -258,14 +322,14 @@ class Understander:
                 "model": self.model, "temperature": 0.0, "max_tokens": 200,
                 "chat_template_kwargs": {"enable_thinking": False},
                 "messages": [
-                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "system", "content": PHONE_PROMPT if phone else SYSTEM_PROMPT},
                     {"role": "user", "content": f"{context_text(ctx)}\nNew words: {' '.join((text or '').split())[:800]}"},
                 ],
             }
             self._deadline = t0 + self.timeout_s
             try:
                 reply = self._post(body)
-                got = parse(reply, text)
+                got = parse(reply, text, phone)
                 if got is None and time.monotonic() - t0 < self.timeout_s / 2:
                     # Now and then a model opens with a heading and writes an essay (about 1 in 150 with several clients
                     # at once). Ask once more and hold it to JSON; not the first time, where that made decisions worse.
@@ -273,10 +337,12 @@ class Understander:
                         reply = self._post({**body, "response_format": {"type": "json_object"}})
                     except RuntimeError:  # refused by a server without JSON mode
                         reply = self._post(body)
-                    got = parse(reply, text)
+                    got = parse(reply, text, phone)
                 self.last_error = "" if got else f"unusable reply: {reply!r}"[:300]
             except Exception as exc:
                 self.last_error = f"{type(exc).__name__}: {exc}"[:160]
                 self._down_until = time.monotonic() + COOLDOWN_S
                 return None
+            if got and phone:
+                got = with_targets(got, LANES if ctx.get("available_targets") is None else ctx["available_targets"])
             return dataclasses.replace(got, ms=round((time.monotonic() - t0) * 1000.0, 1)) if got else None

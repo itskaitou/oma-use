@@ -54,6 +54,33 @@ HELD_OUT = [
 ]
 
 
+# On a phone: (words, app on the screen, running request, lanes that are right). Written like BASE and HELD_OUT.
+NEWS, CHAT, MUSIC, SHOP, SOCIAL = "News", "Messages", "Music", "Shop", "Social"
+PHONE_BASE = [
+    ("Is what this person wrote true?", SOCIAL, "", ("ask",)), ("Summarize this thread", SOCIAL, "", ("ask",)), ("What song is this?", MUSIC, "", ("ask",)),
+    ("how much is the second one", SHOP, "", ("ask",)), ("what does this mean in English", CHAT, "", ("ask",)),
+    ("Scroll down", SOCIAL, "", ("phone_live",)), ("Open the second one", NEWS, "", ("phone_live",)), ("Tap back", SHOP, "", ("phone_live",)),
+    ("okay now like this post", SOCIAL, "", ("phone_live",)), ("find the size chart", SHOP, "", ("phone_live",)), ("skip this song", MUSIC, "", ("phone_live",)),
+    ("Check my delivery order", SOCIAL, "", ("phone_bg",)), ("Open music and queue some jazz", NEWS, "", ("phone_bg",)),
+    ("what's my next meeting", NEWS, "", ("phone_bg",)), ("set a timer for ten minutes", SOCIAL, "", ("phone_bg",)),
+    ("On my computer, compare 3 flights to Tokyo", SOCIAL, "", ("remote",)), ("In the background on my PC, check the weather in Oslo for next week", CHAT, "", ("remote",)),
+    ("have the desktop download the report", NEWS, "", ("remote",)),
+    ("Slower", SOCIAL, "keep scrolling", ("",)), ("Okay stop stop stop", SOCIAL, "keep scrolling", ("",)), ("okay so", NEWS, "", ("",)), ("search for", SHOP, "", ("",)),
+]
+PHONE_HELD_OUT = [
+    ("wait, did she really say that?", NEWS, "", ("ask",)), ("give me the short version of this article", NEWS, "", ("ask",)), ("who is the guy in this picture talking about", SOCIAL, "", ("ask",)),
+    ("is this a good price", SHOP, "", ("ask",)), ("translate that last message for me", CHAT, "", ("ask",)), ("which of these is the cheapest", SHOP, "", ("ask",)),
+    ("go back", NEWS, "", ("phone_live",)), ("keep scrolling until you see the comments", NEWS, "", ("phone_live",)), ("put the blue one in my cart", SHOP, "", ("phone_live",)),
+    ("turn on dark mode in here", SOCIAL, "", ("phone_live",)), ("play the next track", MUSIC, "", ("phone_live",)), ("um, open his profile", SOCIAL, "", ("phone_live",)),
+    ("no, the one below it", NEWS, "open the first article", ("phone_live",)), ("queue some jazz", MUSIC, "", ("phone_live",)),
+    ("did my package arrive yet", NEWS, "", ("phone_bg",)), ("add milk to my shopping list", SOCIAL, "", ("phone_bg",)), ("put on my workout playlist while I read this", NEWS, "", ("phone_bg",)),
+    ("see if there's a table free tonight in the restaurant app", CHAT, "", ("phone_bg",)),
+    ("on my laptop, find the cheapest hotel in Porto for May", SOCIAL, "", ("remote",)), ("tell my computer to look up train times to Berlin", CHAT, "", ("remote",)),
+    ("use the PC at home to compare these three laptops", SHOP, "", ("remote",)), ("could you do the flight search on my desktop instead", CHAT, "", ("remote",)),
+    ("whoa hang on a second", SOCIAL, "open the first post", ("",)), ("a bit faster please", SOCIAL, "keep scrolling", ("",)), ("thanks, that's perfect", CHAT, "", ("",)), ("can you find me", SHOP, "", ("",)),
+]
+
+
 def correct(got: "understand.Understood | None", kinds: tuple, count: int | None, pace: str) -> bool:
     return got is not None and got.kind in kinds and (count is None or got.count == count) and (not pace or got.pace == pace)
 
@@ -76,6 +103,20 @@ def main() -> int:
         ms.sort()
         print(f"{name}: {good}/{len(cases)}, {len(ms)} model calls"
               + (f", median {ms[len(ms) // 2]:.0f} ms, p95 {ms[int(0.95 * (len(ms) - 1))]:.0f} ms" if ms else ""))
+    for name, cases in (("phone base", PHONE_BASE), ("phone held-out", PHONE_HELD_OUT)):
+        good, ms, lanes = 0, [], {}
+        for words, app, running, wanted in cases:
+            got = understand.instant(words) or ask(words, {"surface": "android", "current_app": app, "running": bool(running), "active_goal": running})
+            if got is not None and got.source == "model":
+                ms.append(got.ms)
+            ok = got is not None and got.lane in wanted
+            good += ok
+            hit = lanes.setdefault(wanted[0] or "none", [0, 0])
+            hit[0], hit[1] = hit[0] + ok, hit[1] + 1
+            if not ok or "-v" in sys.argv:
+                print("ok  " if ok else "MISS", repr(words), f"in {app}, wanted", wanted, "got", got or ask.last_error)
+        ms.sort()
+        print(f"{name}: {good}/{len(cases)} ({', '.join(f'{k} {a}/{b}' for k, (a, b) in lanes.items())}), {len(ms)} model calls, median {ms[len(ms) // 2]:.0f} ms, p95 {ms[int(0.95 * (len(ms) - 1))]:.0f} ms")
     return 0
 
 
