@@ -127,6 +127,7 @@ class Understood:
     scope: str = ""
     lane: str = ""  # on a phone, for what is to be done: one of LANES
     reachable: bool = True  # False: that lane is not set up here. The caller says so; another one would do something else than asked
+    show: bool = False  # only point at it
     source: str = "model"  # or "instant", or "rule" when there was no answer
     ms: float = 0.0
 
@@ -165,6 +166,18 @@ def instant(text: str) -> Understood | None:
         return Understood("stop", source="instant")
     pace = only_pace(text)
     return Understood("pace", pace=pace, source="instant") if pace else None
+
+
+_SHOW_ME = re.compile(
+    r"^(?:(?:okay|ok|so|um|uh|hey|no|please|can you|could you)[\s,]+)*(?:just\s+show\s+me\s+|show\s+me\s+where\s+|(?:just\s+)?point\s+(?:me\s+)?(?:to|at)\s+)(?P<what>.+)$", re.I)
+
+
+def show_only(text: str) -> Understood | None:
+    """"Just show me the export button", "point to the total": it is to be pointed at and not pressed. Never left to a model."""
+    m = _SHOW_ME.match(" ".join((text or "").split()).rstrip(".!? "))
+    what = re.sub(r"^where\s+|\s+please$", "", m["what"], flags=re.I) if m else ""
+    what = re.sub(r"^(?:is|are)\s+|\s+(?:is|are)$", "", what, flags=re.I).strip()
+    return Understood("step", goal=what, count=1, show=True, source="instant") if what and what.lower() not in ("it", "me", "that", "this", "where") else None
 
 
 def follow_up(text: str) -> Understood | None:

@@ -47,6 +47,7 @@ from oma_use_cdp_live import PageAhead, _is_browser_window, find_live_cdp_tab, r
 from oma_use_native_live import desktop_command, pick_window, run_live_native_goal, window_match  # noqa: E402
 from oma_use_recorder import LiveSessionRecorder, get_active_recorder, set_active_recorder  # noqa: E402
 import oma_use_understand as understand  # noqa: E402
+from oma_use_second_opinion import for_tasks  # noqa: E402
 from oma_use_turns import Turn, TurnMemory  # noqa: E402
 from oma_use_world import load_world_config  # noqa: E402
 from oma_use_runner import (  # noqa: E402
@@ -1850,7 +1851,7 @@ class VoiceController:
         """What this utterance means for the live browser run; None when the model gave no usable answer."""
         ctx = self._situation(spoken_at)
         running, lead = ctx["running"], ctx["unfinished"]
-        got = understand.instant(text)
+        got = understand.instant(text) or understand.show_only(text)
         verdict = self._judge(guess, text, ctx) if got is None and guess is not None else ""
         if verdict == "used":
             got = guess.got
@@ -1928,8 +1929,8 @@ class VoiceController:
         if spoken_at is None or not (want or stop):
             return None  # typed or scripted text never answers a gate
         try:
-            # Not those of hidden sessions: whoever speaks has not been shown them
-            gates = [g for g in approval.pending_gates() if not str(g.get("origin") or "").startswith("bg:")]
+            # Not those of hidden sessions: whoever speaks has not been shown them. Nor an MCP client's: a page it opened could say "approve"
+            gates = [g for g in approval.pending_gates() if not str(g.get("origin") or "").startswith(("bg:", "mcp:"))]
         except OSError:
             return None
         if not gates:
@@ -2292,6 +2293,8 @@ class VoiceController:
                         self.write_screen(f"Next: {meant.goal[:72]}", color="cyan", ttl=4.0)
                         return {"ok": True, "kind": "queued", "goal": meant.goal, "text": text}
 
+        if kind == "run" and meant is None:  # a hidden desktop is only pointed at too
+            meant = understand.show_only(text)
         if meant is not None and kind == "run":
             route["goal"] = meant.goal
         elif kind == "run" and route.get("goal"):
@@ -2507,9 +2510,16 @@ class VoiceController:
             self._emit({"event": "voice.clocks", **fields})
 
         def _worker() -> dict:
+            show = meant is not None and meant.show
             try:
                 if seen is not None:
-                    lane = {"tab_match": cdp_match} if cdp_match is not None else {"match": native_match, "command": command}
+                    more: dict = {}
+                    if show:
+                        from oma_use_act import pointer
+                        more["show_fn"] = pointer(self._rpc, "live", live_st, seen.get("window_rect"))
+                    elif not (meant is not None and meant.kind == "step") and (check := for_tasks()) is not None:
+                        more["second_fn"] = check  # one spoken step stays instant
+                    lane = {"tab_match": cdp_match} if cdp_match is not None else {"match": native_match, "command": None if show else command}
                     res = (self._live_run_fn if cdp_match is not None else self._native_run_fn)(
                         goal=goal,
                         **lane,
@@ -2527,6 +2537,7 @@ class VoiceController:
                         recent_turns_fn=lambda: self._turns.prompt_line(skip=turn),
                         **({"step_count": meant.count} if meant is not None and meant.kind == "step" else {}),
                         **({"page_ahead": self._page_ahead} if self._page_ahead is not None and cdp_match is not None else {}),
+                        **more,
                     )
                 else:
                     res = self._run_fn(
@@ -2536,6 +2547,7 @@ class VoiceController:
                         allow_categories=self.allow_categories,
                         sock_path=self.sock_path,
                         rpc_fn=self._rpc,
+                        **({"show_only": True} if show else {}),
                     )
             except Exception as exc:
                 res = {"ok": False, "status": "error", "error": str(exc)}

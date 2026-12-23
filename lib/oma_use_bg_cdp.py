@@ -120,14 +120,16 @@ def find_bg_tab(state: dict[str, Any] | None) -> dict[str, Any] | None:
 
 
 def gate_approval(session: str, cancel_event: threading.Event | None = None, timeout_s: float = approval.GATE_TIMEOUT_S,
-                  on_wait: Callable[[dict[str, Any] | None], None] | None = None) -> Callable[[dict[str, Any]], str]:
+                  on_wait: Callable[[dict[str, Any] | None], None] | None = None, origin: str = "") -> Callable[[dict[str, Any]], str]:
     """An approval_fn that opens a gate (oma_use_approval) and waits for a person's answer.
 
     Whoever shows the question lists approval.pending_gates() and answers with approval.decide(decision, gate_id).
-    on_wait gets what is asked, with its gate_id, and None once it is over.
+    on_wait gets what is asked, with its gate_id, and None once it is over. origin is only given for one that is not a hidden session.
     """
+    origin = origin or f"bg:{session}"
+
     def ask(info: dict[str, Any]) -> str:
-        origin, answer = f"bg:{session}", "deny"
+        answer = "deny"
         try:
             gate = approval.ApprovalGate(str(info["category"]), str(info.get("domain") or ""), bool(info.get("can_always")), timeout_s=timeout_s,
                                          origin=origin, action=str(info.get("action") or ""), label=str(info.get("label") or "")[:80])

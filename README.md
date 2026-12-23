@@ -216,6 +216,8 @@ financial   = "ask"   # checkout, pay, buy, place order, any form on a payment p
 publish     = "ask"   # post, send, submit
 destructive = "ask"   # delete, remove, wipe
 privilege   = "ask"   # sudo / root (ALWAYS gated — config cannot permanently set "allow")
+# llm_guard = true    # a second opinion from the [vlm] model on what the rules above let pass. Not set: on for `mcp --allow-act`, off elsewhere.
+                      # true: also for voice tasks and `oma-use run`, never for a single spoken step. false: off everywhere
 
 [safety.allow]
 # Optional per-domain / per-app allowlists (matched against active window title / URL / app_id):
@@ -256,7 +258,16 @@ live_max_tokens = 224   # room for one live browser action
 thinking      = "low"    # how much the model thinks before each step of a task: none, low, medium or high
 step_thinking = "none"   # the same for one spoken step ("next", "go back twice"), which should be quick
 text_fast_lane = true    # ask for such a step without a screenshot first; one is sent when the page's text does not settle it
+
+[mcp]
+allow_act     = false    # true = `oma-use mcp` also offers tools that act, as with --allow-act
+target        = "bg"     # where they act: the hidden display, or "live" for your own desktop
+ask_timeout_s = 120      # no answer within this counts as no
 ```
+
+### Just show me
+
+`oma-use run --show-only "the export button"`, or "just show me ...", "show me where ..." and "point to ..." in live voice mode: oma-use finds the control, glides its own pointer there and draws a box labelled "Here: Export" for 5 seconds. It never clicks, types, presses a key or scrolls. When the control is further up or down the page, it says so. On the hidden display (`--bg`, the default for `run`) there is no overlay to draw on, so the box only shows up in the output and in `oma-use annotate --list`; use `--live` to see it on your screen.
 
 ### Native apps in live voice mode
 
@@ -398,10 +409,26 @@ oma-use android --companion http://127.0.0.1:8791 --token-file ~/.config/oma-use
 - **Safety:** `SafetyGuard` stops purchases, sending and calls, deleting, sign-ins and permission dialogs before the tap; a CAPTCHA or a locked phone ends the run. It judges by names, in English: an app that names a button misleadingly can get past it. Password fields and card numbers are left out of the text and painted over in pictures. The rest of what is on the screen does go to your `[vlm]` model.
 
 ### MCP Server (`mcp`)
-`oma-use mcp` lets any MCP client look at the desktop over stdio: `oma_state`, `oma_shot`, `oma_ax_tree`, `oma_annotate`, `oma_bg_status`, `oma_doctor`. It has no mouse, keyboard, approval or safety-mode tools.
+`oma-use mcp` lets any MCP client look at the desktop over stdio: `oma_state`, `oma_shot`, `oma_ax_tree`, `oma_annotate`, `oma_bg_status`, `oma_doctor`. By default it has no mouse or keyboard tools, and it never has approval or safety-mode ones.
 ```bash
 oma-use mcp --print-config --host claude      # or codex, cursor, opencode, antigravity, agy, all
 ```
+
+**Tools that act are opt-in.** `oma-use mcp --allow-act` adds `oma_look` (controls with ids such as `e12`, and the text), `oma_click`, `oma_type`, `oma_scroll`, `oma_press`, `oma_open`, `oma_show` and `oma_stop`. They act on the hidden display; `--target live` is your own desktop. The client can't choose or change either.
+
+```bash
+oma-use mcp --allow-act --print-config --host claude
+oma-use policy apps                            # sites and apps you always allow; `policy forget NAME` asks again
+```
+
+You are asked, on the bar card or with `oma-use voice gates` and `voice approve|deny`, before:
+- the **first action in each site or app**. "Approve" lasts until the server ends; "always" is kept, apart for the hidden display and your desktop.
+- anything the `SafetyGuard` rules stop, and anything the second opinion below calls risky.
+- every text or key that goes into a terminal.
+
+No answer, a no, or a client that goes away means that nothing was sent. While a question is open, no action goes out. No tool approves, or changes a mode or policy; `oma_type` refuses `oma-use voice approve` and the like, the `oma-use remote` page is off limits, and these questions can't be answered by voice. Another program running as you, or a client with its own shell, is outside of what this can stop.
+
+**Second opinion (`llm_guard`).** The rules go by fixed words, so "Revoke all API keys" gets past them. For what they let pass, one short text question goes to your `[vlm]` model: the action, its label, the typed text and the address without its query, with recognised secrets removed. It can only add a question, never drop one. No answer within 1.2 s, or an unclear one, counts as risky. It is a guard against mistakes, not a sandbox: it judges by labels, so a page that lies about its buttons can fool it. `test/bench_second_opinion.py` scores it on your model.
 
 ## Upstream Compatibility
 

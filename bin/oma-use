@@ -83,7 +83,7 @@ Window & Tiling (Hyprland 0.57+ Lua & legacy compatible, zero focus theft):
 Capture, Background Desktop, Daemon & Fast-Loop Runner:
   bg <start|stop|status|run|tree|click|type|shot|record|batch|...> ...
                                                  Isolated hidden desktop (own cursor/keyboard/clipboard + AT-SPI2 tree & --som)
-  run [--bg|--live] [-S NAME] [--hud] [--allow CATS] [--confirm-irreversible] [--json] "<goal>"
+  run [--bg|--live] [-S NAME] [--hud] [--show-only] [--allow CATS] [--confirm-irreversible] [--json] "<goal>"
                                                  Background-first fast-loop runner (Tier-0 grammar + OpenAI-compatible VLM)
   swarm [--tile] [--max-slots N] [submit|status|stop|config] ...
                                                  Multi-desktop parallel agent swarm (configurable concurrency + native Hyprland --tile)
@@ -100,7 +100,7 @@ Capture, Background Desktop, Daemon & Fast-Loop Runner:
   voice mode [ask|auto|read_only]                Safety mode for live browser runs
   annotate [--text STR] [--box X,Y,W,H] [--point X,Y] [--ttl SEC] [--clear|--list]
                                                  Click-through Wayland Layer-Shell highlight boxes, pointers & 1-line notes
-  policy <show|allow|deny|reset> [CAT] [TARGET]  Declarative safety allowlists ("Safe defaults. Your machine, your policy.")
+  policy <show|allow|deny|reset|apps|forget> ... Declarative safety allowlists ("Safe defaults. Your machine, your policy.")
   daemon <start|stop|status|ping|rpc ...>        Resident native Wayland/Hyprland daemon (oma-used: <5ms state, capture ring, virtual input)
   record <start|stop|status> ...                 Agent-safe persistent screen recording (survives across tool calls)
   launch <target> [--url|--tui|--app] [--wait] [--timeout SEC] [--json]
@@ -121,6 +121,7 @@ Input, Clipboard & Discovery (zero root / zero ydotool):
   world <distill [latest|DIR]|show [HOST]|reset HOST|--all>
                                                  What live runs learned about each website and app (learning is manual by default)
   mcp [--print-config [--host NAME]]             MCP server over stdio for agents: look and annotate only (no input, no approvals)
+  mcp --allow-act [--target bg|live] [-S NAME]   The same plus click, type, scroll, press, open and show; asks you first (never approves itself)
   version                                        Show version
 
 Run `oma-use <command> --help` for details on any command.

@@ -4,7 +4,10 @@
 A run that SafetyGuard stops opens one pending gate and waits. Only `decide()` answers it, and it has three
 callers: the `oma-use voice approve|deny` CLI (bar button or a real terminal), speech heard by the mic, and a phone paired
 with `oma-use remote`.
-Nothing here is reachable from the VLM action space or the browser page.
+Nothing here is reachable from the VLM action space, the browser page or an MCP client.
+
+`oma-use mcp --allow-act` also asks here before the first action in each site or app. "Always" for one of those is kept in
+mcp-apps.json in the state folder, apart for the hidden display and the desktop; `oma-use policy apps|forget` lists and removes them.
 
 Files live in $XDG_RUNTIME_DIR/oma-use/gates (0700): <id>.json while pending, <id>.decision once answered.
 Zero third-party dependencies. MIT License.
@@ -159,6 +162,52 @@ def decide(decision: str, gate_id: str = "") -> dict[str, Any]:
     finally:
         _unlink(tmp)
     return {"ok": True, "decision": decision, "gate_id": g["gate_id"], "category": g.get("category"), "domain": g.get("domain")}
+
+
+# ---------- sites and apps an MCP client may act in without asking first ----------
+
+def _apps_path() -> str:
+    return os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "oma-use", "mcp-apps.json")
+
+
+def app_key(lane: str, name: str) -> str:
+    """lane is bg or live: what is fine on the hidden display may not be fine on the desktop."""
+    return f"{lane}:{' '.join(str(name).split()).lower()}"
+
+
+def allowed_apps() -> list[str]:
+    """Keys from app_key(). A file that others can write counts as empty."""
+    try:
+        st = os.lstat(_apps_path())
+    except OSError:
+        return []
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022:
+        return []
+    apps = (_read(_apps_path()) or {}).get("apps")
+    return sorted({a for a in apps if isinstance(a, str)}) if isinstance(apps, list) else []
+
+
+def _save_apps(apps: list[str]) -> None:
+    path = _apps_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.{secrets.token_hex(4)}"
+    _write_private(tmp, {"apps": sorted(set(apps))})
+    os.replace(tmp, path)
+
+
+def allow_app(key: str) -> None:
+    """Keep a person's "always". Only for the code that got that answer from a gate."""
+    _save_apps([*allowed_apps(), key])
+
+
+def forget_app(key: str) -> list[str]:
+    """Remove one ("all" for every one). Without its lane a name is removed from both."""
+    apps = allowed_apps()
+    want = " ".join(str(key).split()).lower()
+    gone = [a for a in apps if want in ("all", a, a.partition(":")[2])]
+    if gone:
+        _save_apps([a for a in apps if a not in gone])
+    return gone
 
 
 def spoken_decision(text: str) -> str:

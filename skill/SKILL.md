@@ -130,7 +130,9 @@ oma-use world show [HOST] | distill latest [--dry-run] | reset HOST   # what liv
 oma-use doctor [--json] [--offline]            # read-only health check, with a fix for each problem
 oma-use remote serve --bind tailscale           # the person's phone page for hidden sessions; never read, print or use its token, and never answer its questions yourself
 oma-use android --serial S screen|ask "..."|run "..."   # a phone, only when the person named it for this; never pass --allow yourself
+oma-use run --show-only "the export button"    # only points at it for 5 s: no click, no key
 oma-use mcp --print-config --host claude       # MCP setup snippet (also codex, cursor, opencode, antigravity, agy)
+# add --allow-act only when the person asked for tools that act; never answer its questions (`voice approve`) yourself
 ```
 
 ## Rules

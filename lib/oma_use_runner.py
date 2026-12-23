@@ -446,8 +446,11 @@ def _toml_value(v: object) -> str:
     return _toml_quote(str(v))
 
 
-def save_safety_policy(policy: SafetyPolicy, config_path: str | None = None, env: dict[str, str] | None = None) -> str:
-    """Persist `[safety]` and `[safety.allow]` to config.toml while preserving `[vlm]` and other settings."""
+def save_safety_policy(policy: SafetyPolicy, config_path: str | None = None, env: dict[str, str] | None = None, keep_guard: bool = True) -> str:
+    """Persist `[safety]` and `[safety.allow]` to config.toml while preserving `[vlm]` and other settings.
+
+    keep_guard=False also drops llm_guard, which puts it back to its default.
+    """
     cfg_file = default_config_path(config_path, env)
     clean = policy.sanitize()
     existing: dict = {}
@@ -484,6 +487,9 @@ def save_safety_policy(policy: SafetyPolicy, config_path: str | None = None, env
     lines.append("[safety]")
     for cat in SAFETY_CATEGORIES:
         lines.append(f"{cat} = {_toml_quote(clean.modes[cat])}")
+    was = existing.get("safety") if isinstance(existing.get("safety"), dict) else {}
+    if keep_guard and "llm_guard" in was:
+        lines.append(f"llm_guard = {_toml_value(was['llm_guard'])}")
 
     if clean.allow:
         lines.append("")
@@ -643,6 +649,7 @@ class SafetyVerdict:
     allowed: bool
     category: str = ""
     reason: str = ""
+    can_always: bool = False  # for questions that are not one of SAFETY_CATEGORIES: whoever asks keeps the answer
 
 
 class SafetyGuard:
@@ -669,6 +676,7 @@ class SafetyGuard:
         # privilege cannot be bypassed via --allow; requires explicit --confirm-irreversible
         self.run_allows -= PERMANENTLY_GATED_CATEGORIES
         self.allow_auth = bool(allow_auth or self.policy.modes.get("auth") == "allow")
+        self.second_fn = None  # asked about what check() lets pass (oma_use_second_opinion); it can only stop more
 
     def _gate(self, category: str, detail: str, context: tuple[str, str, int | None]) -> SafetyVerdict:
         text, host, port = context
@@ -794,6 +802,29 @@ class SafetyGuard:
         return SafetyVerdict(allowed=True)
 
 
+_NO_SECOND_OPINION = frozenset({"wait", "read", "shot", "scroll", "focus", "move", "done", "refuse", "annotate", "tile"})
+
+
+def with_second_opinion(guard: SafetyGuard, v: SafetyVerdict, action: dict, el: dict | None, title: str, app: str, url: str) -> SafetyVerdict:
+    """v, or a stop where only the second opinion sees a risk. What the rules stop stays stopped."""
+    kind = str(action.get("action") or "").lower()
+    if not v.allowed or guard.second_fn is None or guard.confirm_irreversible or kind in _NO_SECOND_OPINION:
+        return v
+    secret = "password" in str((el or {}).get("role") or (el or {}).get("raw_role") or "").lower()
+    return guard.second_fn({
+        "action": kind, "label": str((el or {}).get("name") or action.get("name") or action.get("into") or action.get("_label") or ""),
+        "text": "[hidden]" if secret else str(action.get("text") or ""), "key": str(action.get("combo") or ""),
+        "enter": bool(action.get("enter") or action.get("submit")), "title": title, "app": app, "url": url,
+    }) or v
+
+
+class CarefulGuard(SafetyGuard):
+    """The rules, then second_fn, for a run where nobody is there to be asked."""
+
+    def check(self, action: dict, target_element: dict | None = None, window_title: str = "", window_app: str = "", window_url: str = "") -> SafetyVerdict:
+        return with_second_opinion(self, super().check(action, target_element, window_title, window_app, window_url), action, target_element, window_title, window_app, window_url)
+
+
 class AskingGuard(SafetyGuard):
     """Asks a person before it refuses. approval_fn may block; it returns once, always, deny, timeout or cancel."""
 
@@ -804,7 +835,7 @@ class AskingGuard(SafetyGuard):
         self._approved: tuple[tuple, float] = ((), 0.0)
 
     def check(self, action: dict, target_element: dict | None = None, window_title: str = "", window_app: str = "", window_url: str = "") -> SafetyVerdict:
-        v = super().check(action, target_element, window_title, window_app, window_url)
+        v = with_second_opinion(self, super().check(action, target_element, window_title, window_app, window_url), action, target_element, window_title, window_app, window_url)
         if v.allowed or self.policy.modes.get(v.category) == "deny":
             return v
         label = str((target_element or {}).get("name") or action.get("name") or action.get("into") or "")
@@ -2688,6 +2719,7 @@ def run_goal(
     approval_fn=None,
     recorder=None,
     on_phase=None,
+    show_only: bool = False,
 ) -> dict:
     """Execute a goal via deterministic Tier-0 grammar (~1ms) or OpenAI-compatible VLM loop.
 
@@ -2696,6 +2728,7 @@ def run_goal(
     approval_fn(info) is asked when SafetyGuard stops an action, and may block; it returns once, always, deny, timeout
     or cancel (oma_use_bg_cdp.gate_approval is one). Without it a stopped action ends the run.
     recorder (oma_use_recorder.LiveSessionRecorder) gets the steps of the page loop, on_phase "thinking" and "acting".
+    show_only finds what the goal is about and draws a box around it; nothing is clicked, typed or scrolled.
     """
     t_start = time.monotonic()
     page_steps, max_steps = max_steps, 12 if max_steps is None else max_steps
@@ -2719,6 +2752,10 @@ def run_goal(
         used = _load_oma_used()
         rpc_fn = lambda method, params=None: used.rpc_call(method, params=params, sock_path=sock_path, auto_start=True)
 
+    if show_only:
+        from oma_use_act import show_goal  # imports this module
+        return show_goal(goal, target, rpc_fn, vlm_config=vlm_config, cancel_event=cancel_event)
+
     eff_policy = policy if policy is not None else load_safety_policy()
     run_allows: set[str] = {str(c).strip().lower() for c in (allow_categories or ()) if str(c).strip()}
     if allow_auth is True:
@@ -2730,7 +2767,7 @@ def run_goal(
             allow={k: list(v) for k, v in eff_policy.allow.items() if k != "auth"},
         )
     guard_args = {"confirm_irreversible": confirm_irreversible, "policy": eff_policy, "allow_categories": run_allows}
-    guard = AskingGuard(approval_fn, **guard_args) if approval_fn is not None else SafetyGuard(**guard_args)
+    guard = AskingGuard(approval_fn, **guard_args) if approval_fn is not None else CarefulGuard(**guard_args)
     steps_log: list[dict] = []
 
     def _notify_step(info: dict) -> None:
@@ -2845,6 +2882,9 @@ def run_goal(
                     "total_ms": round((time.monotonic() - t_start) * 1000.0, 2),
                 }
 
+        from oma_use_second_opinion import for_tasks  # imports this module
+        guard.second_fn = for_tasks()  # not for the plain commands above, which have to stay instant
+
         # 2) A browser in front of a hidden session: the page loop, over that session's own debugging port
         if not is_live and os.environ.get("OMA_USE_BG_CDP") != "0":
             import oma_use_bg_cdp as bg_cdp  # imports this module
@@ -2853,7 +2893,7 @@ def run_goal(
                 res = bg_cdp.run_bg_cdp_goal(
                     goal, tab, session=session, max_steps=page_steps, on_step=_notify_step, cancel_event=cancel_event, vlm_config=vlm_config,
                     policy=eff_policy, allow_categories=sorted(run_allows), confirm_irreversible=confirm_irreversible,
-                    approval_fn=approval_fn, recorder=recorder, on_phase=on_phase,
+                    approval_fn=approval_fn, recorder=recorder, on_phase=on_phase, second_fn=guard.second_fn,
                 )
                 if res["status"] != "no_vlm_configured":
                     return res
@@ -4134,6 +4174,11 @@ def policy_main(argv: list[str] | None = None) -> int:
     p_deny.add_argument("category", help=f"Category: {', '.join(SAFETY_CATEGORIES)}")
     p_deny.add_argument("target", nargs="?", default=None, help="Optional domain or app to remove from the allowlist")
 
+    p_apps = sub.add_parser("apps", help="Sites and apps you always allow `oma-use mcp --allow-act` to act in")
+    p_apps.add_argument("-j", "--json", action="store_true", help="Output JSON")
+    p_forget = sub.add_parser("forget", help="Ask again before an MCP client acts in this site or app")
+    p_forget.add_argument("app", help="As `oma-use policy apps` lists it, or 'all'")
+
     sub.add_parser("reset", help="Reset safety policy to safe defaults (all 'ask', empty allowlists)")
 
     args = ap.parse_args(argv)
@@ -4161,8 +4206,18 @@ def policy_main(argv: list[str] | None = None) -> int:
 
     if cmd == "reset":
         fresh = SafetyPolicy.default()
-        save_safety_policy(fresh, config_path=cfg_file)
+        save_safety_policy(fresh, config_path=cfg_file, keep_guard=False)
         print(f"Reset safety policy to defaults ('ask') in {cfg_file}")
+        return 0
+
+    if cmd in ("apps", "forget"):
+        import oma_use_approval as approval
+        if cmd == "forget":
+            gone = approval.forget_app(args.app)
+            print(f"Forgot {', '.join(gone)}" if gone else f"oma-use policy: '{args.app}' is not on the list", file=sys.stdout if gone else sys.stderr)
+            return 0 if gone else 1
+        apps = approval.allowed_apps()
+        print(json.dumps(apps) if args.json else "\n".join(apps) or "None. Each site and app is asked about the first time.")
         return 0
 
     cat = str(args.category).strip().lower()
@@ -4238,6 +4293,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-steps", type=int, default=None, help="Step cap (default: 24 on a web page, 12 otherwise; 0 = no cap)")
     ap.add_argument("--ask", action="store_true", help="When SafetyGuard stops an action, wait for a person to approve or deny it (--bg only)")
     ap.add_argument("--ask-timeout", type=float, default=120.0, metavar="SEC", help="How long --ask waits before it counts as denied (default 120)")
+    ap.add_argument("--show-only", action="store_true", help="Only point: draw a box around what the goal is about for 5 s. Nothing is clicked, typed or scrolled")
     ap.add_argument("--trace", action="store_true", help="Keep a trace of a web page run: prompts, answers and pictures (--bg only)")
     ap.add_argument("--allow", action="append", default=[], help="Per-run category allowlist (e.g. --allow auth or --allow auth,financial)")
     ap.add_argument("--allow-auth", action="store_true", help="Convenience alias for --allow auth")
@@ -4284,6 +4340,7 @@ def main(argv: list[str] | None = None) -> int:
         smooth_cursor=args.smooth_cursor,
         approval_fn=approval_fn,
         recorder=recorder,
+        show_only=args.show_only,
     )
     if recorder is not None:
         res["trace"] = recorder.stop().get("session_dir")

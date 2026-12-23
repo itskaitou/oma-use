@@ -32,6 +32,7 @@ from oma_use_cdp_live import (  # noqa: E402
     ANSWER_MAX,
     NOT_DONE_MAX,
     STEPS_SHOWN,
+    SHOW_HINT,
     LiveCuaVlmClient,
     NoAction,
     _append_live_log,
@@ -349,6 +350,8 @@ def run_live_native_goal(
     vlm_client: Any = None,
     recorder: Any = None,
     prompt_fn: Callable[[int], str] = terminal_prompt,
+    second_fn: Callable[[dict[str, Any]], SafetyVerdict | None] | None = None,
+    show_fn: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Drive the native window in match (see window_match). The arguments mean the same as in run_live_cdp_goal.
 
@@ -522,7 +525,7 @@ def run_live_native_goal(
                 hang_up()
                 return
             n += 1
-            if n % 2:
+            if n % 2 and show_fn is None:  # pointing at something does not touch the mouse
                 for ev in (_try(lambda: rpc("events.poll")) or {}).get("events") or []:
                     if re.match(r"physical|double_esc", str(ev.get("reason") or "")):
                         _append_live_log(f"NATIVE_HAND_ON {ev.get('reason')}")
@@ -579,7 +582,9 @@ def run_live_native_goal(
         no_prompt_open(front)
         mine = next((w for w in state["windows"] if w.get("address") == win.get("address")), None)
         if front is not None and front.get("address") != win.get("address"):
-            if not steps and mine is not None and sent == 0 and over is None:  # the mouse was on it, the focus was not
+            if show_fn is not None and mine is not None:
+                pass  # only pointed at, so it need not have the focus
+            elif not steps and mine is not None and sent == 0 and over is None:  # the mouse was on it, the focus was not
                 focus(str(win["address"]))
                 front = refresh()
             elif not sent or _shows_pages(front) or str(front.get("address")) in known and front.get("pid") != win.get("pid"):
@@ -694,7 +699,8 @@ def run_live_native_goal(
             _try(lambda: rec.pause_video_sensitive(reason=f"safety_{v.category}"))
         rpc("preempt.disarm")  # the answer may well be a click
         _append_live_log(f"NATIVE_SAFETY_WAIT cat={v.category} app={app}")
-        gate = approval_fn({"category": v.category, "domain": "", "where": title[:40] or app, "action": "click" if kind.endswith("click") else kind, "label": label, "can_always": False})
+        gate = approval_fn({"category": v.category, "domain": "", "where": title[:40] or app, "action": "click" if kind.endswith("click") else kind, "label": label,
+                            "can_always": v.can_always, "why": v.reason})
         _append_live_log(f"NATIVE_SAFETY_ANSWER cat={v.category} answer={gate}")
         if gate == "cancel":
             raise _Stopped()
@@ -709,6 +715,19 @@ def run_live_native_goal(
         spot = _changed_spot(image, shoot()) if at is not None else None
         if spot and at and spot[0] <= at[0] <= spot[2] and spot[1] <= at[1] <= spot[3]:
             raise _LookAgain("what is there changed while you were asked")  # the approval covers what the person was shown
+
+    def second_look(a: dict[str, Any], kind: str, label: str, shown: dict[str, Any], at: tuple[int, int] | None) -> None:
+        """Ask second_fn about an action that the rules let pass. Returns only when it may go out."""
+        if second_fn is None:
+            return
+        on = next((str(it.get("name") or "") for it in items if it.get("focused")), "") if kind in ("type", "key") and at is None else ""
+        v = second_fn({"action": kind, "label": label or scrub_secrets(on), "text": str(shown.get("text") or ""), "key": str(a.get("combo") or ""), "enter": bool(a.get("enter")),
+                       "title": title, "app": app, "url": "", "terminal": bool(_TERMINAL.search(app))})
+        go_on()
+        if v is not None:
+            ask_person(v, kind, label or title[:40], at)
+        elif at is not None and (spot := _changed_spot(image, shoot())) and spot[0] <= at[0] <= spot[2] and spot[1] <= at[1] <= spot[3]:
+            raise _LookAgain("what is there changed just now")
 
     # ---- one action ----
     def tell(fn: Callable[..., Any] | None, *args: Any) -> None:
@@ -846,7 +865,8 @@ def run_live_native_goal(
             locked = _RUN_LOCK.acquire(timeout=0.05)
         go_on()
         rpc("events.poll")  # what happened before is over
-        rpc("preempt.arm")
+        if show_fn is None:
+            rpc("preempt.arm")
         if command is not None:
             run_command()
         threading.Thread(target=watch, name="oma-native-watch", daemon=True).start()
@@ -864,7 +884,9 @@ def run_live_native_goal(
 
                 # ---- ask ----
                 hints = [recent]
-                if step_count > 0:
+                if show_fn is not None:
+                    hints.append(SHOW_HINT.format(also=""))
+                elif step_count > 0:
                     hints.append("Do exactly ONE action for this goal now" + (f" (time {steps_done + 1} of {step_count})" if step_count > 1 else "")
                                  + ", without a note. If what it needs is not in this window, output cannot instead.")
                 if on_the_way:
@@ -877,6 +899,7 @@ def run_live_native_goal(
                     hints.append("This is your LAST turn: output done with everything you found, and say plainly what is not finished.")
                 hints.append(world.hint(f"app:{app}", title, " ".join(str(it.get("name") or "") for it in items), history[-1]["result"]["changed"] if history else None))
                 hints.append(f"PrevResult: {steps[-1][1]}" if steps else "")
+                tell(getattr(vlm, "see", None), items, rect)
                 prompt = _prompt(goal, step, max_steps, win, items, rect, steps, notes, *hints)
                 tell(on_phase, "thinking")
                 try:
@@ -915,6 +938,13 @@ def run_live_native_goal(
                     said = str(a.get("reason") or a.get("why") or a.get("answer") or "it is not in this window").strip()
                     record(f"cannot: {said}")
                     raise _End("cannot", f"Can't do that here: {said}")
+                if show_fn is not None:
+                    record("shown, nothing pressed")
+                    if wrong or a.get("x") is None or kind in ("scroll", "drag"):
+                        raise _End("cannot", "I can't see that here")
+                    spot = {"label": label, "box": list(el["box"]) if el else [a["x"] - 20, a["y"] - 20, 40, 40], "screen": True}
+                    tell(show_fn, spot)
+                    raise _End("shown", f"Here: {label or 'this spot'}", ok=True, spot=spot)
                 if kind == "done":
                     said = str(a.get("answer") or a.get("summary") or f"Done in {title or app}")[:ANSWER_MAX]
                     missing = ""
@@ -957,10 +987,12 @@ def run_live_native_goal(
                     try:
                         go_on()
                         v = no_password_prompt(kind, False) or verdict(a, kind, el)
+                        at = None if a.get("x") is None else ((a["x"] - rect[0]) * 1000 // rect[2], (a["y"] - rect[1]) * 1000 // rect[3])
                         if v is not None:
-                            ask_person(v, kind, label or (title[:40] if kind in ("type", "key") else ""),
-                                       None if a.get("x") is None else ((a["x"] - rect[0]) * 1000 // rect[2], (a["y"] - rect[1]) * 1000 // rect[3]))
+                            ask_person(v, kind, label or (title[:40] if kind in ("type", "key") else ""), at)
                             no_password_prompt(kind, True)
+                        else:
+                            second_look(a, kind, label, shown, at)
                         world.acted("click" if kind.endswith("click") else "", label)
                         outcome = carry_out(a, kind, label)
                         changed = settle(SLOW_EFFECT_S if step_count > 0 else EFFECT_S)
@@ -1019,7 +1051,7 @@ def run_live_native_goal(
         if locked:
             _try(lambda: rpc("preempt.disarm"))
             _RUN_LOCK.release()
-    ok = end.status == "done"
+    ok = end.more.pop("ok", end.status == "done")
     ms = round((time.monotonic() - t_start) * 1000.0, 1)
     _append_live_log(f"NATIVE_{end.status.upper()} steps={len(history)} inputs={sent} total_ms={ms} {end.text[:200]!r}")
     return {"ok": ok, "status": end.status, "lane": "live_native", "model": model, "url": "", "app": app, "steps": history, "inputs": sent, "total_ms": ms,
