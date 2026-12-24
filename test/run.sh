@@ -391,6 +391,7 @@ assert_eq "wrap.port" "$(bg_brave https://example.com)" "--remote-debugging-port
 assert_eq "wrap.port.live" "$(bg_brave --remote-debugging-port=9222)" "--remote-debugging-port=0"
 assert_eq "wrap.port.chosen" "$(bg_brave --remote-debugging-port=9377)" "--remote-debugging-port=9377"
 assert_eq "wrap.port.off" "$(OMA_USE_BG_CDP=0 bg_brave https://example.com || true)" ""
+# shellcheck disable=SC2034,SC2329
 bg_run_brave() (
   BG_STATE_DIR="$BG_WRAP_DIR/state" BG_SESSION=t BG_CHROME_PROFILE="$BG_WRAP_DIR/state/chromium-profile" BG_HOST_RT_DIR=/x BG_RT_DIR=/x BG_WAYLAND_DISPLAY=w BG_SWAYSOCK=/x
   # shellcheck disable=SC1090
