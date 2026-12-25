@@ -356,14 +356,53 @@ EOF
 }
 
 # ---------- shot ----------
+shot_sleep_message() {
+  echo "oma-use shot: $1 asleep (DPMS off), so there is no picture to capture. Try again once the display is awake." >&2
+}
+
+shot_asleep_targets() {
+  # Names the sleeping monitors that `grim -o NAME` or `grim -g "X,Y WxH"` would read; prints nothing when all are awake.
+  hyprctl monitors -j 2>/dev/null | jq -r --arg flag "${1:-}" --arg val "${2:-}" '
+    (if $flag == "-g" then ($val | [scan("-?[0-9]+") | tonumber]) else [] end) as $g
+    | [ .[]
+        | select(.dpmsStatus == false)
+        | (.scale // 1) as $scale
+        | (if ((.transform // 0) % 2) == 1 then [.height, .width] else [.width, .height] end | map(. / $scale)) as $s
+        | select(if $flag == "-o" then .name == $val
+                 elif ($g | length) == 4 then
+                   $g[0] < .x + $s[0] and $g[0] + $g[2] > .x and $g[1] < .y + $s[1] and $g[1] + $g[3] > .y
+                 else false end)
+        | .name ] | join(", ")
+  ' 2>/dev/null || true
+}
+
+shot_require_awake() {
+  # A sleeping monitor never sends a frame, so grim would wait forever. With every monitor asleep nothing can be captured.
+  local asleep
+  asleep=$(hyprctl monitors -j 2>/dev/null | jq -r 'if length > 0 and all(.[]; .dpmsStatus == false) then map(.name) | join(", ") else "" end' 2>/dev/null || true)
+  [[ -z $asleep ]] || { shot_sleep_message "every monitor ($asleep) is"; exit 1; }
+}
+
 shot_grim() {
   # Read-only grim helper: supports OMA_HOST_WAYLAND_DISPLAY when WAYLAND_DISPLAY is stripped in isolated agent shells.
-  local wd="${WAYLAND_DISPLAY:-${OMA_HOST_WAYLAND_DISPLAY:-}}"
+  # Never waits forever: refuses a sleeping monitor, and gives up when no frame arrives in time.
+  local wd="${WAYLAND_DISPLAY:-${OMA_HOST_WAYLAND_DISPLAY:-}}" limit="${OMA_USE_SHOT_TIMEOUT:-10}" asleep rc=0
+  asleep=$(shot_asleep_targets "$@")
+  [[ -z $asleep ]] || { shot_sleep_message "monitor $asleep is"; return 1; }
   if [[ -n $wd ]]; then
-    WAYLAND_DISPLAY="$wd" grim "$@"
+    timeout -k 1 "$limit" env WAYLAND_DISPLAY="$wd" grim "$@" || rc=$?
   else
-    grim "$@"
+    timeout -k 1 "$limit" grim "$@" || rc=$?
   fi
+  if (( rc == 124 || rc == 137 )); then
+    asleep=$(shot_asleep_targets "$@")
+    if [[ -n $asleep ]]; then
+      shot_sleep_message "monitor $asleep is"
+    else
+      echo "oma-use shot: the display sent no picture within ${limit}s." >&2
+    fi
+  fi
+  return "$rc"
 }
 
 shot_grim_has_toplevel() {
@@ -560,6 +599,7 @@ EOF
   fi
 
   command -v grim >/dev/null 2>&1 || { echo "oma-use shot: grim is required" >&2; exit 1; }
+  shot_require_awake
 
   if [[ -z $out ]]; then
     out="${TMPDIR:-/tmp}/oma-use-shot-$(date +%Y%m%d-%H%M%S).png"

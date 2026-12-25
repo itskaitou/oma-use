@@ -432,6 +432,10 @@ LOG="${SHOT_LOG:?}"
 case "$1" in
   eval) echo "ok"; exit 0 ;;
   monitors)
+    [[ -z ${MOCK_ASLEEP:-} ]] || exec jq -nc --arg off "$MOCK_ASLEEP" '
+      [{name:"HDMI-A-1",x:3440,y:0,width:3440,height:1440,scale:1,focused:true,activeWorkspace:{id:3,name:"3"}},
+       {name:"HDMI-A-2",x:0,y:0,width:3440,height:1440,scale:1,focused:false,activeWorkspace:{id:11,name:"11"}}]
+      | map(.dpmsStatus = ((.name as $n | $off | split(",") | index($n)) == null))'
     cat <<'JSON'
 [
   {"name":"HDMI-A-1","x":3440,"y":0,"width":3440,"height":1440,"scale":1.0,"focused":true,"activeWorkspace":{"id":3,"name":"3"}},
@@ -487,6 +491,7 @@ if [[ ${1:-} == "-h" ]]; then
 fi
 printf 'grim %s\n' "$*" >>"${SHOT_LOG:?}"
 out="${@: -1}"
+[[ ${MOCK_GRIM_HANG:-0} != "1" ]] || exec sleep 60
 if [[ ${1:-} == "-T" && ${MOCK_GRIM_TOPLEVEL_FAIL:-0} == "1" ]]; then
   exit 1
 fi
@@ -547,6 +552,35 @@ s_miss_rc=$?
 set -e
 assert_eq "shot.miss.rc" "$s_miss_rc" "1"
 assert_contains "shot.miss.msg" "$s_miss" "no window matching 'NonExistentApp99'"
+
+# 9d2. Sleeping monitors never send a frame: say so at once instead of waiting on grim forever
+shot_asleep() {
+  local asleep="$1" want="$2"; shift 2
+  local msg rc=0
+  : >"$SHOT_LOG"
+  msg=$(SHOT_LOG="$SHOT_LOG" MOCK_ASLEEP="$asleep" MOCK_GRIM_HANG=1 PATH="$SHOT_MOCK:$REPO_DIR/bin:$PATH" timeout 8 oma-use shot "$@" --out "$TMP/s-asleep.png" 2>&1) || rc=$?
+  assert_eq "shot.asleep.rc ($*)" "$rc" "1"
+  assert_contains "shot.asleep.msg ($*)" "$msg" "$want"
+  assert_eq "shot.asleep.no_grim ($*)" "$(cat "$SHOT_LOG")" ""
+}
+BOTH_ASLEEP="every monitor (HDMI-A-1, HDMI-A-2) is asleep (DPMS off)"
+shot_asleep HDMI-A-1,HDMI-A-2 "$BOTH_ASLEEP"
+shot_asleep HDMI-A-1,HDMI-A-2 "$BOTH_ASLEEP" --window 0x1111
+shot_asleep HDMI-A-1,HDMI-A-2 "$BOTH_ASLEEP" --window Discord
+shot_asleep HDMI-A-1,HDMI-A-2 "$BOTH_ASLEEP" --workspace 12
+shot_asleep HDMI-A-1 "monitor HDMI-A-1 is asleep (DPMS off)"
+shot_asleep HDMI-A-1 "monitor HDMI-A-1 is asleep (DPMS off)" --window 0x1111
+shot_asleep HDMI-A-1 "monitor HDMI-A-1 is asleep (DPMS off)" --region 3000,0,900,400
+# The awake monitor beside a sleeping one still captures, by name, window and region
+for sel in "--monitor HDMI-A-2" "--window 0x4444" "--region 0,0,3440,400"; do
+  # shellcheck disable=SC2086
+  SHOT_LOG="$SHOT_LOG" MOCK_ASLEEP=HDMI-A-1 PATH="$SHOT_MOCK:$REPO_DIR/bin:$PATH" oma-use shot $sel --out "$TMP/s-awake.png" >/dev/null || { echo "FAIL: shot $sel refused an awake monitor" >&2; exit 1; }
+done
+# Awake but no frame arrives: stop at the time limit
+s_hang_rc=0
+s_hang=$(SHOT_LOG="$SHOT_LOG" MOCK_GRIM_HANG=1 OMA_USE_SHOT_TIMEOUT=1 PATH="$SHOT_MOCK:$REPO_DIR/bin:$PATH" timeout 8 oma-use shot --out "$TMP/s-hang.png" 2>&1) || s_hang_rc=$?
+[[ $s_hang_rc != 0 ]] || { echo "FAIL: hung shot reported success" >&2; exit 1; }
+assert_contains "shot.hang.msg" "$s_hang" "no picture within 1s"
 
 # 9e. Hidden window with grim -T -> captures offscreen via grim -T with ZERO workspace switch
 : >"$SHOT_LOG"
