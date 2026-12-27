@@ -685,9 +685,11 @@ class LiveCuaVlmClient:
             if self._abandoned:
                 raise RuntimeError("let go of")
             conn = self._get_conn(scheme, host, port)
+            got_response = False
             try:
                 conn.request("POST", path, body=payload, headers=headers)
                 resp = conn.getresponse()
+                got_response = True
                 if resp.status >= 400:
                     err_body = resp.read()
                     raise RuntimeError(f"HTTP {resp.status}: {err_body[:220]!r}")
@@ -709,6 +711,8 @@ class LiveCuaVlmClient:
                         raise RuntimeError("let go of")
                     raw_line = resp.readline()
                     if not raw_line:
+                        if not finish:  # a lost connection can look like an ordinary end
+                            raise RuntimeError("the model's reply broke off")
                         break
                     line = raw_line.decode("utf-8", errors="replace").strip()
                     if not line or not line.startswith("data:"):
@@ -737,7 +741,9 @@ class LiveCuaVlmClient:
             except Exception as exc:
                 last_exc = exc
                 self.close()
-                if attempt == 0 and not str(exc).startswith("HTTP 4"):
+                # Once a reply has begun, part of it may have been acted on already (a click, typed text): never ask again.
+                # A stop raised by on_delta lands here too, possibly before abandon() is called.
+                if attempt == 0 and not got_response and not self._abandoned:
                     continue
                 raise
         assert last_exc is not None
@@ -811,7 +817,7 @@ class LiveCuaVlmClient:
             for ev_kind, payload in reader.feed(tok):
                 if ev_kind == "type_start" and on_type_start is not None:
                     scaled = _rescale_norm_action(dict(payload), scr_w, scr_h)
-                    ok_start = bool(on_type_start(scaled))
+                    ok_start = not scaled.get("_bad_xy") and bool(on_type_start(scaled))
                     stream_state["active"] = ok_start
                     if ok_start and scaled.get("x") is not None:
                         stream_state["clicked"] = True
@@ -3046,7 +3052,7 @@ def run_live_cdp_goal(
         """Do it. (what was done, whether an input went out)"""
         nonlocal tabs_before, win_rect, zoomed, zooms, fresh
         text, x, y = str(a.get("text") or ""), t["x"], t["y"]
-        if own_cdp and kind in ("click", "click_type", "scroll_click", "select", "key", "type"):
+        if own_cdp and kind in ("click", "click_type", "scroll_click", "select", "key", "type") and not a.get("_click_sent"):
             tabs_before = cdp.opened_tabs()
         if kind == "click":
             want, got = _normalize_words(scrub_secrets((t["near"] or {}).get("name"))), _normalize_words(t["name"])
@@ -3075,12 +3081,14 @@ def run_live_cdp_goal(
         streamed_clicked = bool(a.get("_streamed_clicked"))
         streamed_chars = int(a.get("_streamed_chars") or 0)
         if kind in ("click", "click_type", "scroll_click") and not streamed_clicked:
-            glide(x, y)
-            act_now()
-            t["away"] = kind != "click_type" and cdp.link_at(x, y)
-            t["pressed"] = True
-            cdp.dispatch_click(x, y)
-            did("scroll_click" if kind == "scroll_click" else "click", t["name"], x, y)
+            t["pressed"] = bool(a.get("_click_sent"))
+            if not t["pressed"]:  # else it was clicked while the model was still answering, and no text field took the focus
+                glide(x, y)
+                act_now()
+                t["away"] = kind != "click_type" and cdp.link_at(x, y)
+                t["pressed"] = True
+                cdp.dispatch_click(x, y)
+                did("scroll_click" if kind == "scroll_click" else "click", t["name"], x, y)
             if kind != "click_type":
                 return ("scroll_" if kind == "scroll_click" else "") + f"clicked {t['name'] or f'({int(x)},{int(y)})'}", True
             for _ in range(8):  # a search button may open its field first
@@ -3306,6 +3314,7 @@ def run_live_cdp_goal(
                 fresh = ""
                 prompt = _live_prompt(goal, step, max_steps, page, steps, notes, tabs, *hints)
                 stream_before: dict[str, Any] | None = None  # the page before typing that began while the model was still answering
+                stream_press: tuple[float, float] | None = None  # where it was clicked meanwhile, whether or not a text field took the focus
                 tell(on_phase, "thinking")
                 try:
                     a = ask_by_text(prompt) if text_only else {}
@@ -3321,7 +3330,7 @@ def run_live_cdp_goal(
                             _st_buf = ""
 
                             def _stream_type_start(prefix: dict[str, Any]) -> bool:
-                                nonlocal _st_els, stream_before
+                                nonlocal _st_els, stream_before, stream_press, tabs_before
                                 if stop.is_set() or cdp.is_hidden():
                                     return False
                                 pkind = "click_type" if prefix.get("x") is not None else "type"
@@ -3338,8 +3347,11 @@ def run_live_cdp_goal(
                                     stream_before = look()
                                 if pkind == "click_type" and px is not None and py is not None:
                                     glide(float(px), float(py))
+                                    if own_cdp:
+                                        tabs_before = cdp.opened_tabs()
                                     act_now()
-                                    cdp.dispatch_click(float(px), float(py))
+                                    stream_press = (float(px), float(py))
+                                    cdp.dispatch_click(*stream_press)
                                     did("click", t_pre["name"], float(px), float(py))
                                     for _ in range(14):  # a search button may open its field first
                                         if stop.is_set():
@@ -3383,6 +3395,8 @@ def run_live_cdp_goal(
                 go_on()
                 a = {**a, "action": str(a.get("action") or "").strip().lower()}
                 kind = a["action"] = "click_type" if a["action"] == "type" and a.get("x") is not None else a["action"]
+                if stream_press and kind == "click_type" and (a.get("x"), a.get("y")) == stream_press:
+                    a["_click_sent"] = True
                 why = str(a.get("why") or by_text and a.get("control") or "")[:90]
                 if kind == "scroll":
                     a["direction"] = "up" if str(a.get("direction") or "down").lower() == "up" else "down"
@@ -3485,7 +3499,7 @@ def run_live_cdp_goal(
                     outcome = f"NO_CHANGE (not done: {kind}. Your press before it had just opened a new tab, and you are in it now)"
                 else:
                     # What was typed while the model was still answering is on the page already: compare with how it was before that
-                    before = stream_before if stream_before and (a.get("_streamed_clicked") or a.get("_streamed_chars")) else look()
+                    before = stream_before if stream_before and (stream_press or a.get("_streamed_chars")) else look()
                     # Nothing was done between these two looks, so whatever differs moves on its own
                     ticking |= {_line_kind(x) for pair in _changed_lines(seen_text, before["text"], ticking) for x in pair if x}
                     world.acted(kind, str(((t["els"] or [None])[-1 if kind == "scroll_click" or t["picks"] else 0] or {}).get("name") or ""))

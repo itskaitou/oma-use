@@ -51,8 +51,10 @@ You forget a page once you scroll or leave it; only your notes stay. When there 
 «note!"Oak Cabin: 4.7 stars, $120, 2 beds">scroll!down,5»
 Rules:
 - Output ONLY the «...» command. No prose, no markdown fences.
-- x and y run from 0 to 1000 across the picture. Take them from UI when listed there.
+- Inside quoted text, write a double quote as \\" and a new line as \\n: "the \\"10x\\" plan".
+- x and y run from 0 to 1000 across the picture. Take them from UI when listed there, as plain numbers without parentheses: «click!500,300».
 - Do exactly what was asked and no more. A single-step request is done after one step that worked.
+- Before a final submit or action button, and before done, verify every field and condition the goal asks for. If one was skipped, go to it first: «scroll_click!ID» for a control under Offscreen, or scroll back.
 - Before done, check every part of the goal against your notes and what you see. Copy names and numbers exactly as shown; never add a detail you did not read.
 - If the goal asks for information, done must contain all of it, under 120 words. Otherwise say what is now on screen.
 - If something tried did not help or hit another control, try something different. If it cannot be done here, use cannot.
@@ -89,6 +91,7 @@ What you scrolled past or closed is forgotten; only your notes stay. Prefix with
 «note!"Invoice #42: $180">click!120,340,"Downloads"»
 Rules:
 - Output ONLY the «...» command. No prose, no markdown fences.
+- Inside quoted text, write a double quote as \\" and a new line as \\n: "the \\"10x\\" plan".
 - x and y run from 0 to 1000 across the picture, at the middle of what you mean. Take them from UI when listed there.
 - Do exactly what was asked and no more.
 - In a terminal, type the command with ,enter and read its output before done.
@@ -97,7 +100,7 @@ Rules:
 
 
 def _num(raw: str) -> int | float | None:
-    s = raw.strip()
+    s = raw.strip().removeprefix("(").removesuffix(")").strip()  # half of an "(x,y)" copied from the UI list
     if not s:
         return None
     try:
@@ -133,6 +136,49 @@ def _unescape_char(buf: str, c: str) -> tuple[str | None, str, bool]:
         except ValueError:
             return "", "", False
     return None, nxt, False
+
+
+_FLAGS = ("submit", "enter", "return", "clear", "noclear", "keep")
+_SCROLL_WORDS = ("up", "down", "end", "to_end", "bottom", "top", "little", "lot")
+_TAKES_NUMBERS = frozenset({"click", "double_click", "right_click", "scroll_click", "select", "scroll"})
+_TAKES_NAME = frozenset({"click_type", "type", "select"})  # a control's quoted name may follow the quoted text
+_NAME_MAX = 120  # a longer quoted run after `",` is prose, and typing must not wait for it
+_QUOTED_NAME = re.compile(r'"(?:\\.|[^"\\\n])*"')
+_NUMBER_SO_FAR = re.compile(r"\(?\s*-?\d*\.?\d*\s*\)?")
+
+
+def _quote_closes(kind: str, buf: str) -> bool | None:
+    """Whether the unescaped `"` that starts `buf` ends its string, judged by what follows it. None: more is needed to tell."""
+    i = 1
+    while True:
+        while i < len(buf) and buf[i].isspace():
+            i += 1
+        if i == len(buf):
+            return None
+        if buf[i] in "»>":
+            return True
+        if buf[i] != ",":
+            return False
+        i += 1
+        while i < len(buf) and buf[i].isspace():
+            i += 1
+        if buf[i:i + 1] == '"':
+            if kind not in _TAKES_NAME:
+                return False
+            m = _QUOTED_NAME.match(buf, i)
+            if not m:
+                return None if len(buf) - i <= _NAME_MAX and "\n" not in buf[i:] else False
+            i = m.end()
+            continue
+        end = next((j for j in range(i, len(buf)) if buf[j] in ",»>"), len(buf))
+        word = buf[i:end].strip().lower()
+        words = _FLAGS + (_SCROLL_WORDS if kind == "scroll" else ())
+        number = kind in _TAKES_NUMBERS and _NUMBER_SO_FAR.fullmatch(word)
+        if end == len(buf):
+            return None if number or any(w.startswith(word) for w in words) else False
+        if word and word not in words and not number:
+            return False
+        i = end
 
 
 def _event_to_action(name: str, args: list[tuple[str, bool]]) -> dict[str, Any] | None:
@@ -202,7 +248,7 @@ def _event_to_action(name: str, args: list[tuple[str, bool]]) -> dict[str, Any] 
                     out.setdefault("control", val.strip())
         if len(nums) >= 2:
             out["x"], out["y"] = nums[0], nums[1]
-        elif len(nums) == 1:
+        elif nums or kind == "click_type":
             out["_bad_xy"] = True
         return out
 
@@ -338,16 +384,20 @@ class CompactStreamReader:
       - ("type_end", "") when the closing quote of the typed string arrives
       - ("event", action_dict) when each command ends at `>` or `»`
 
+    Models forget to escape quotes inside a string, so an unescaped `"` ends it only when the rest of the
+    command follows (see _quote_closes). Until that is clear, it and what comes after it are held back.
+
     Ignores `<think>...</think>` blocks even when split across token boundaries.
     """
 
     def __init__(self) -> None:
-        self._state = "outside"  # outside | think | name | args | quoted | typed | after
+        self._state = "outside"  # outside | think | name | args | quoted | typed
         self._think_buf = ""
         self._name = ""
         self._args: list[tuple[str, bool]] = []
         self._word = ""
         self._escape = ""
+        self._held = ""  # a `"` or `»` inside a string that may or may not end it, and what came after it
         self._typed_full: list[str] = []
         self._typed_run: list[str] = []
         self._type_started = False
@@ -399,9 +449,67 @@ class CompactStreamReader:
                 out["clear"] = False
         if len(nums) >= 2:
             out["x"], out["y"] = nums[0], nums[1]
-        elif len(nums) == 1:
+        elif nums or kind == "click_type":
             out["_bad_xy"] = True
         return out
+
+    def _add(self, text: str) -> None:
+        """Add literal text to the string that is open."""
+        if self._state == "typed":
+            self._typed_full.append(text)
+            self._typed_run.append(text)
+        else:
+            self._word += text
+
+    def _close_string(self) -> None:
+        if self._state == "typed":
+            if self._typed_run:
+                self._out.append(("text", "".join(self._typed_run)))
+                self._typed_run.clear()
+            self._args.append(("".join(self._typed_full), True))
+            self._out.append(("type_end", ""))
+        else:
+            self._args.append((self._word, True))
+            self._word = ""
+        self._state = "args"
+
+    def _release(self, closes: bool) -> None:
+        """Settle the held `"` or `»`, then read what came after it as usual (it may hold the next candidate)."""
+        held, self._held = self._held, ""
+        if closes:
+            self._close_string()
+        else:
+            self._add(held[0])
+        for c in held[1:]:
+            self._take(c)
+
+    def _take_in_string(self, c: str) -> None:
+        if self._held:
+            self._held += c
+            if self._held[0] == '"':
+                kind = _ACTION_ALIASES.get(self._name.lower(), self._name.lower())
+                closes = _quote_closes(kind, self._held)
+                if closes is not None:
+                    self._release(closes)
+            elif not c.isspace():
+                self._release(False)  # text went on after a `»`, so it was part of it
+        elif not self._escape and c in '"»':
+            self._held = c
+        else:
+            ch, self._escape, _ = _unescape_char(self._escape, c)
+            if ch:
+                self._add(ch)
+
+    def _end_of_reply(self) -> None:
+        """Nothing more comes: a string still open ends at the reply's last `»`. Without one the reply was cut off."""
+        self._out = []
+        while self._held:
+            if self._held[0] == "»":
+                self._held = ""
+                self._close_string()
+                self._take("»")
+            else:
+                self._release(False)
 
     def _take(self, c: str) -> None:
         st = self._state
@@ -465,32 +573,11 @@ class CompactStreamReader:
                 self._word += c
             return
 
-        if st == "quoted":
-            ch, self._escape, done = _unescape_char(self._escape, c)
-            if ch:
-                self._word += ch
-            if done:
-                self._args.append((self._word, True))
-                self._word = ""
-                self._state = "args"
-            return
-
-        if st == "typed":
-            ch, self._escape, done = _unescape_char(self._escape, c)
-            if ch:
-                self._typed_full.append(ch)
-                self._typed_run.append(ch)
-            if done:
-                if self._typed_run:
-                    self._out.append(("text", "".join(self._typed_run)))
-                    self._typed_run.clear()
-                self._args.append(("".join(self._typed_full), True))
-                self._out.append(("type_end", ""))
-                self._state = "args"
-            return
+        self._take_in_string(c)  # quoted | typed
 
     def result(self) -> dict[str, Any] | None:
-        """Combine parsed events (attaching any `note` prefix to the primary action)."""
+        """Combine parsed events (attaching any `note` prefix to the primary action). Call it when the reply is over."""
+        self._end_of_reply()
         if not self._events:
             return None
         note = ""

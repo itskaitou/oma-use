@@ -173,6 +173,89 @@ class KeepAliveTests(unittest.TestCase):
             self.assertIsNone(vlm._conn)
 
 
+class _BrokenSseServer:
+    """Sends one token of a reply, then drops the connection, or holds it open until the test is over. Counts the requests."""
+
+    def __init__(self, token: str, hold: bool = False, chunked: bool = False) -> None:
+        self.requests = 0
+        self.over = threading.Event()
+        parent = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                parent.requests += 1
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header(*(("Transfer-Encoding", "chunked") if chunked else ("Connection", "close")))
+                self.end_headers()
+                data = f"data: {json.dumps({'choices': [{'delta': {'content': token}, 'finish_reason': None}]})}\n\n".encode()
+                self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data) if chunked else data)
+                self.wfile.flush()
+                if hold:
+                    parent.over.wait(10)
+                self.close_connection = True
+
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.srv.daemon_threads = True
+        self.url = f"http://127.0.0.1:{self.srv.server_port}/v1"
+
+    def __enter__(self):
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        return self
+
+    def __exit__(self, *exc):
+        self.over.set()
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+class BrokenStreamTests(unittest.TestCase):
+    """A reply that has begun may have been acted on, so it is never asked for a second time."""
+    TOKEN = '«click_type!500,400,"Hel'
+
+    def ask(self, srv, on_text):
+        vlm = cdp_live.LiveCuaVlmClient(srv.url, "m", compact=True, stream=True, timeout_s=5)
+        self.addCleanup(vlm.close)
+        with self.assertRaises(Exception) as caught:
+            vlm.next_action("go", b"", 1000, 1000, on_type_start=lambda a: True, on_text_chunk=lambda t: on_text(vlm, t))
+        time.sleep(0.05)  # a second request would have come in by now
+        return caught.exception
+
+    def test_abandoning_mid_stream_makes_one_request(self):
+        for chunked in (False, True):
+            with self.subTest(chunked=chunked), _BrokenSseServer(self.TOKEN, hold=True, chunked=chunked) as srv:
+                typed = []
+
+                def on_text(vlm, text):
+                    typed.append(text)
+                    threading.Timer(0.05, vlm.abandon).start()  # while the client waits for the next token
+                    return True
+
+                self.ask(srv, on_text)
+                self.assertEqual((srv.requests, typed), (1, ["Hel"]))
+
+    def test_a_stop_raised_while_typing_makes_one_request(self):
+        with _BrokenSseServer(self.TOKEN, hold=True) as srv:
+            def on_text(vlm, text):
+                raise cdp_live._Stopped()  # before anyone called abandon()
+
+            self.assertIsInstance(self.ask(srv, on_text), cdp_live._Stopped)
+            self.assertEqual(srv.requests, 1)
+
+    def test_a_server_that_disconnects_mid_stream_is_not_asked_again(self):
+        for chunked in (False, True):
+            with self.subTest(chunked=chunked), _BrokenSseServer(self.TOKEN, chunked=chunked) as srv:
+                typed = []
+                self.ask(srv, lambda vlm, text: typed.append(text) or True)
+                self.assertEqual((srv.requests, typed), (1, ["Hel"]))
+
+
 class CompactParserTests(unittest.TestCase):
     def test_parses_all_cdp_and_native_actions(self):
         cases = [
@@ -207,6 +290,45 @@ class CompactParserTests(unittest.TestCase):
                 self.assertEqual(compact.parse_compact_action(raw), want)
                 self.assertEqual(cdp_live._read_action(raw), want)
 
+    PARENS = [
+        ('«click!(721,841)»', {"action": "click", "x": 721, "y": 841}),
+        ('«click!( 721, 841 ),"Save"»', {"action": "click", "x": 721, "y": 841, "control": "Save"}),
+        ('«click_type!(500,600),"hello (you)",submit»', {"action": "click_type", "x": 500, "y": 600, "text": "hello (you)", "submit": True}),
+        ('«select!(500,611),"k8v4"»', {"action": "select", "x": 500, "y": 611, "option": "k8v4", "text": "k8v4"}),
+        ('«zoom!(620,410)»', {"action": "zoom", "x": 620, "y": 410}),
+        ('«scroll!down,5,(300,400)»', {"action": "scroll", "direction": "down", "notches": 5, "amount": 5, "x": 300, "y": 400}),
+        ('«drag!(10,20),(300,400)»', {"action": "drag", "x1": 10, "y1": 20, "x2": 300, "y2": 400}),
+    ]
+
+    def test_takes_coordinates_in_parentheses(self):
+        for raw, want in self.PARENS:
+            with self.subTest(raw=raw):
+                self.assertEqual(compact.parse_compact_action(raw), want)
+                r = compact.CompactStreamReader()
+                events = [e for c in raw for e in r.feed(c)]
+                self.assertEqual(events[-1], ("event", want))
+                if want["action"] == "click_type":
+                    self.assertEqual(events[0], ("type_start", {"action": "click_type", "x": 500, "y": 600}))
+                    self.assertEqual("".join(e[1] for e in events if e[0] == "text"), "hello (you)")
+
+    def test_refuses_coordinates_that_are_no_numbers(self):
+        for raw in ('«click!(abc,def)»', '«click!(721)»', '«click!((1,2))»', '«zoom!(abc,def)»', '«drag!(10,20),(a,b)»', '«click_type!(abc,def),"hello"»'):
+            with self.subTest(raw=raw):
+                got = compact.parse_compact_action(raw)
+                self.assertIs(got.get("_bad_xy"), True)
+                self.assertNotIn("x", got)
+        starts = [e for e in compact.CompactStreamReader().feed('«click_type!(abc,def),"hello"»') if e[0] == "type_start"]
+        self.assertEqual(starts, [("type_start", {"action": "click_type", "_bad_xy": True})])
+
+    def test_nothing_is_typed_live_without_a_place_to_click(self):
+        started = []
+        with _SseServer([['«click_type!(abc,def),"', 'hello"»']], chunk_delay=0) as srv:
+            vlm = cdp_live.LiveCuaVlmClient(srv.url, "m", compact=True, stream=True)
+            self.addCleanup(vlm.close)
+            a = vlm.next_action("go", b"", 1000, 1000, on_type_start=lambda p: started.append(p) or True, on_text_chunk=lambda t: started.append(t) or True)
+        self.assertEqual(started, [])
+        self.assertIs(a["_bad_xy"], True)
+
     def test_stream_reader_ignores_split_think_and_streams_type_incrementally(self):
         r = compact.CompactStreamReader()
         tokens = ["<thi", "nk>ignore «click!1,2»</thi", 'nk>«note!"k">click_type!500,300,"Hel', 'lo ', 'wo\\u0072ld"', ",submit»"]
@@ -218,6 +340,69 @@ class CompactParserTests(unittest.TestCase):
         typed_chunks = [e[1] for e in events if e[0] == "text"]
         self.assertEqual(typed_chunks, ["Hel", "lo ", "world"])
         self.assertEqual(r.result(), {"action": "click_type", "x": 500, "y": 300, "text": "Hello world", "submit": True, "note": "k"})
+
+    PROSE = 'The new architecture delivers "10x faster" inference, achieving ttft < 50ms > baseline. See https://example.com/1.'
+    INNER_QUOTES = [
+        ('«click_type!500,560,"' + PROSE + '"»', {"action": "click_type", "x": 500, "y": 560, "text": PROSE}),
+        ('«click_type!500,400,"Rated "10x faster", and reliable",submit»', {"action": "click_type", "x": 500, "y": 400, "text": 'Rated "10x faster", and reliable', "submit": True}),
+        ('«click_type!500,400,"Say "go", submit it, then "stop"" , submit , "Search" »', {"action": "click_type", "x": 500, "y": 400, "text": 'Say "go", submit it, then "stop"', "submit": True, "control": "Search"}),
+        ('«click_type!500,400,"Tags: "fast", "cheap", and "good""»', {"action": "click_type", "x": 500, "y": 400, "text": 'Tags: "fast", "cheap", and "good"'}),
+        ('«click_type!500,400,"mixed \\"a\\" and "b" \\\\",submit»', {"action": "click_type", "x": 500, "y": 400, "text": 'mixed "a" and "b" \\', "submit": True}),
+        ('«type!"echo "hi there" | wc",enter»', {"action": "type", "text": 'echo "hi there" | wc', "enter": True}),
+        ('«done!"Summary with "10x faster" inside"»', {"action": "done", "summary": 'Summary with "10x faster" inside', "answer": 'Summary with "10x faster" inside'}),
+        ('«done!"It lists "A", "B"»', {"action": "done", "summary": 'It lists "A", "B', "answer": 'It lists "A", "B'}),
+        ('«cannot!"No "Export" button, only "Print""»', {"action": "cannot", "why": 'No "Export" button, only "Print"', "reason": 'No "Export" button, only "Print"'}),
+        ('«note!"Oak "Deluxe" Cabin: $120">scroll!down,5»', {"action": "scroll", "direction": "down", "notches": 5, "amount": 5, "note": 'Oak "Deluxe" Cabin: $120'}),
+        ('«select!7,"The "Large" one","Size"»', {"action": "select", "id": 7, "option": 'The "Large" one', "text": 'The "Large" one', "control": "Size"}),
+        # and what was right all along
+        ('«select!7,"Large","Size"»', {"action": "select", "id": 7, "option": "Large", "text": "Large", "control": "Size"}),
+        ('«click_type!500,400,"hello",submit»', {"action": "click_type", "x": 500, "y": 400, "text": "hello", "submit": True}),
+        ('«click_type!500,400,"hi",submit,"Search"»', {"action": "click_type", "x": 500, "y": 400, "text": "hi", "submit": True, "control": "Search"}),
+        ('«click_type!500,400,"hi","Next »",clear»', {"action": "click_type", "x": 500, "y": 400, "text": "hi", "control": "Next »", "clear": True}),
+        ('«click_type!500,400,""»', {"action": "click_type", "x": 500, "y": 400, "text": ""}),
+        ('«click_type!500,400,"« oui » dit-il"»', {"action": "click_type", "x": 500, "y": 400, "text": "« oui » dit-il"}),
+        ('«click!"Save",500,300»', {"action": "click", "x": 500, "y": 300, "control": "Save"}),
+        ('«note!"k">scroll!down,5»', {"action": "scroll", "direction": "down", "notches": 5, "amount": 5, "note": "k"}),
+    ]
+
+    def test_unescaped_inner_quotes_stay_in_the_text(self):
+        for raw, want in self.INNER_QUOTES:
+            with self.subTest(raw=raw):
+                self.assertEqual(compact.parse_compact_action(raw), want)
+                for size in (1, 2, 3, 7):
+                    r = compact.CompactStreamReader()
+                    events = [e for i in range(0, len(raw), size) for e in r.feed(raw[i:i + size])]
+                    self.assertEqual(r.result(), want)
+                    if want["action"] in ("click_type", "type"):
+                        self.assertEqual("".join(e[1] for e in events if e[0] == "text"), want["text"])
+                        self.assertEqual([e[0] for e in events if e[0] != "text"], ["type_start", "type_end", "event"])
+
+    def test_text_with_inner_quotes_still_streams_as_it_comes(self):
+        r = compact.CompactStreamReader()
+        got = [[e[1] for e in r.feed(tok) if e[0] == "text"] for tok in ('«click_type!500,560,"delivers ', '"', "10x faster", '"', " inference", ', ok"', ",sub", "mit»")]
+        self.assertEqual(got, [["delivers "], [], ['"10x faster'], [], ['" inference'], [", ok"], [], []])
+        r = compact.CompactStreamReader()
+        behind = 0
+        sent = ""
+        for i, c in enumerate(self.PROSE):
+            sent += "".join(e[1] for e in r.feed(('«click_type!500,560,"' if i == 0 else "") + c) if e[0] == "text")
+            behind = max(behind, i + 1 - len(sent))
+        self.assertEqual(sent, self.PROSE)  # all of it, before the closing quote has come
+        self.assertLessEqual(behind, 2)
+        r = compact.CompactStreamReader()
+        prose = 'He said "yes", "' + "and then went on at length " * 20
+        sent = "".join(e[1] for c in '«type!"' + prose for e in r.feed(c) if e[0] == "text")
+        self.assertEqual(sent, prose)  # a quote that never closes does not hold typing up for good
+
+    def test_a_reply_cut_off_inside_a_string_is_no_action(self):
+        for raw in ('«click_type!500,400,"The new "', '«click_type!500,400,"The new "10x', '«done!"Rated "good", ', '«done!"All'):
+            with self.subTest(raw=raw):
+                self.assertIsNone(compact.parse_compact_action(raw))
+        self.assertEqual(compact.parse_compact_action('«done!"All set»\n')["answer"], "All set")
+
+    def test_prompts_ask_for_escaped_quotes(self):
+        for prompt in (compact.COMPACT_CDP_SYSTEM_PROMPT, compact.COMPACT_NATIVE_SYSTEM_PROMPT):
+            self.assertIn('write a double quote as \\" and a new line as \\n', prompt)
 
 
 class StreamingCdpTests(unittest.TestCase):
@@ -295,6 +480,48 @@ class StreamingCdpTests(unittest.TestCase):
         first_text_ts = next(t for k, _, t in events_log if k == "text")
         self.assertLess(first_text_ts, last_sse_ts)
         self.assertEqual([v for k, v, _ in events_log if k == "text"], ["Hello ", "streaming ", "world"])
+
+    def _click_type_on(self, cdp):
+        with _SseServer([['«click_type!500,400,"', "Hel", 'lo"»'], ['«cannot!"no field"»']]) as srv, mock.patch.multiple(cdp_live, EFFECT_S=0.2, LINK_WAIT_S=0.2, SLOW_EFFECT_S=0.2):
+            cfg = runner.VLMConfig(base_url=srv.url, model="m", live_compact_actions=True, live_stream_actions=True, live_thinking="none", live_step_thinking="none")
+            return cdp_live.run_live_cdp_goal(
+                "type hello", {"ws_url": "fake", "url": "https://example.com/", "title": "Compose"},
+                cdp_client=cdp, vlm_config=cfg, max_steps=3, isolated=True,
+            ), srv.bodies
+
+    def test_a_streamed_click_that_finds_no_text_field_is_not_repeated(self):
+        class NoField(BlankPage):
+            clicks, typed, focus_after = 0, "", None
+
+            def page_map(self):
+                return {"url": self.url, "title": "Compose", "vw": 1000, "vh": 800, "visible": [{"name": "Compose", "role": "button", "x": 500, "y": 320, "w": 200, "h": 40}], "offscreen": []}
+
+            def screenshot_jpeg(self, max_width=1024, quality=70):
+                return _jpeg(1), 1000, 800
+
+            def takes_text(self):
+                self.asked = getattr(self, "asked", 0) + 1
+                return self.focus_after is not None and self.asked > self.focus_after
+
+            def clear_focused_input(self):
+                pass
+
+            def dispatch_click(self, x, y, **k):
+                self.clicks += 1
+
+            def dispatch_text(self, text, **k):
+                self.typed += text
+
+        cdp = NoField()
+        res, bodies = self._click_type_on(cdp)
+        self.assertEqual((cdp.clicks, cdp.typed), (1, ""))
+        self.assertIs(res["steps"][0]["result"]["changed"], True)  # what the click itself did still counts
+        self.assertIn("but there is no text field there, so nothing was typed", json.dumps(bodies[1]))
+
+        late = NoField()
+        late.focus_after = 14  # the field opens only after typing live was given up: the text goes in then, whole
+        self._click_type_on(late)
+        self.assertEqual((late.clicks, late.typed), (1, "Hello"))
 
     def test_streaming_refuses_password_field_and_preserves_safety_gate(self):
         script = [['«click_type!500,400,"s3cr3t",submit»']]
