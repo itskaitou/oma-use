@@ -52,6 +52,7 @@ from oma_use_cdp_live import (  # noqa: E402
     _window_under_mouse,
     _window_workspace,
 )
+from oma_use_compact import COMPACT_NATIVE_SYSTEM_PROMPT  # noqa: E402
 from oma_use_recorder import get_active_recorder  # noqa: E402
 from oma_use_world import LiveWorld  # noqa: E402
 from oma_use_runner import SafetyGuard, SafetyVerdict, load_safety_policy, load_vlm_config  # noqa: E402
@@ -306,6 +307,7 @@ def _has_pil() -> bool:
 class NativeVlmClient(LiveCuaVlmClient):
     text_only = False
     system_prompt = SYSTEM_PROMPT
+    compact_system_prompt = COMPACT_NATIVE_SYSTEM_PROMPT
 
 
 def _prompt(goal: str, step: int, max_steps: int, win: dict[str, Any], items: list[dict[str, Any]], rect: tuple[int, int, int, int],
@@ -367,8 +369,11 @@ def run_live_native_goal(
         max_steps = min(max_steps, step_count + 3)
     if not url and vlm_client is None and command is None:
         return {"ok": False, "status": "no_vlm_configured", "error": "No VLM endpoint configured"}
-    vlm = vlm_client or NativeVlmClient(base_url=url, model=model, api_key=key, max_tokens=cfg.live_max_tokens,
-                                        timeout_s=min(float(cfg.timeout_s or 45.0), 30.0) if effort == "none" else 60.0, reasoning_effort=effort)
+    vlm = vlm_client or NativeVlmClient(
+        base_url=url, model=model, api_key=key, max_tokens=cfg.live_max_tokens,
+        timeout_s=min(float(cfg.timeout_s or 45.0), 30.0) if effort == "none" else 60.0,
+        reasoning_effort=effort, compact=cfg.live_compact_actions, stream=cfg.live_stream_actions,
+    )
     real_vlm, live = isinstance(vlm, LiveCuaVlmClient), not target.startswith("bg:")
     stop, hand = cancel_event or threading.Event(), threading.Event()
     rec = recorder if recorder is not None else get_active_recorder()
@@ -383,6 +388,8 @@ def run_live_native_goal(
     sent = 0
     image, items, lines_seen = b"", [], None
     ax_on = True
+    settled_snap: dict[str, Any] | None = None  # freshly settled observation from settle() reused by the next look()
+    pipelined_reuses = 0
     history: list[dict[str, Any]] = []
     steps: list[list[str]] = []
     notes: list[str] = []
@@ -541,7 +548,7 @@ def run_live_native_goal(
         return _End("done", said) if fits else _End("window_gone", f"{said}, before I was finished" if sent else "That window is gone")
 
     # ---- look ----
-    def shoot() -> bytes:
+    def _capture_raw() -> bytes:
         fd, path = tempfile.mkstemp(suffix=".jpg", prefix="oma-use-native.", dir=os.environ.get("XDG_RUNTIME_DIR") or None)
         os.close(fd)
         try:
@@ -549,18 +556,32 @@ def run_live_native_goal(
             if not got.get("ok") or not got.get("region"):
                 raise RuntimeError(f"No picture of the window: {got.get('detail') or got.get('error') or 'restart oma-used, it is an older version'}"[:160])
             with open(path, "rb") as fh:
-                raw = fh.read()
+                return fh.read()
         finally:
             os.unlink(path)
+
+    def _mask_raw(raw: bytes) -> bytes:
         secret = [[it["box"][0] - rect[0], it["box"][1] - rect[1], it["box"][2], it["box"][3]] for it in items if "password" in str(it.get("raw_role") or it.get("role"))]
         if secret and rec is not None:
             _try(lambda: rec.pause_video_sensitive(reason="secret_field_visible"))
         over_it = [[r[0] - rect[0], r[1] - rect[1], r[2], r[3]] for w in lying_over() if (r := _window_rect_from_state(w))]
         return _mask_secret_pixels(raw, secret + (over_it if _has_pil() else []), rect[2], rect[3], quality=80)  # nothing of another app is looked at
 
+    def shoot() -> bytes:
+        return _mask_raw(_capture_raw())
+
+    def _apply_ax(got: dict[str, Any]) -> None:
+        nonlocal items, lines_seen
+        x, y, w, h = rect
+        items = [it for it in got.get("items") or [] if x <= it.get("cx", -1) < x + w and y <= it.get("cy", -1) < y + h and str(it.get("window_id")) in ("None", str(win.get("address")))]
+        corner = [it for it in items if abs(it["box"][0] - x) <= 1 and abs(it["box"][1] - y) <= 1]
+        for it in corner if len(corner) > 1 else []:  # the app does not say where its controls are
+            it["placed"] = False
+        lines_seen = [f"{it.get('role')} {it.get('name')}" for it in items] if items else None
+
     def read_ui() -> None:
         """What AT-SPI2 knows about the window. Many apps say nothing; one that takes too long is not asked again."""
-        nonlocal items, lines_seen, ax_on
+        nonlocal ax_on
         got: dict[str, Any] = {}
         if ax_on:
             def ask() -> None:
@@ -569,15 +590,10 @@ def run_live_native_goal(
             t.start()
             t.join(AX_WAIT_S)
             ax_on = bool(got.get("ok"))
-        x, y, w, h = rect
-        items = [it for it in got.get("items") or [] if x <= it.get("cx", -1) < x + w and y <= it.get("cy", -1) < y + h and str(it.get("window_id")) in ("None", str(win.get("address")))]
-        corner = [it for it in items if abs(it["box"][0] - x) <= 1 and abs(it["box"][1] - y) <= 1]
-        for it in corner if len(corner) > 1 else []:  # the app does not say where its controls are
-            it["placed"] = False
-        lines_seen = [f"{it.get('role')} {it.get('name')}" for it in items] if items else None
+        _apply_ax(got)
 
     def look() -> None:
-        nonlocal image, win, rect, title, app, mouse, over, known
+        nonlocal image, win, rect, title, app, mouse, over, known, settled_snap, pipelined_reuses
         front = refresh()
         no_prompt_open(front)
         mine = next((w for w in state["windows"] if w.get("address") == win.get("address")), None)
@@ -602,15 +618,58 @@ def run_live_native_goal(
         if moved() and sent:
             raise _HandOn()
         mouse = cursor() or mouse
-        read_ui()
-        if live and (_try(lambda: rpc("annotate.clear", id="oma-voice")) or {}).get("cleared"):  # our own note may lie on the window
+        cleared_note = bool(live and (_try(lambda: rpc("annotate.clear", id="oma-voice")) or {}).get("cleared"))
+        over_rects = [r for w in lying_over() if (r := _window_rect_from_state(w))]
+        snap = settled_snap
+        settled_snap = None
+        if (
+            snap is not None
+            and not cleared_note
+            and time.monotonic() - snap["at"] < 0.5
+            and snap["addr"] == win.get("address")
+            and snap["rect"] == rect
+            and snap["title"] == title
+            and snap["over_rects"] == over_rects
+            and image
+        ):
+            pipelined_reuses += 1
+            _append_live_log(f"NATIVE_LOOK_REUSE count={pipelined_reuses} app={app}")
+            return
+        if cleared_note:  # our own note may lie on the window
             stop.wait(0.05)
-        image = shoot()
+            read_ui()
+            image = shoot()
+            return
+        if ax_on:
+            # Pipeline screen capture concurrently with AT-SPI2 tree fetch, then mask once both finish
+            raw_box: list[bytes] = []
+            cap_err: list[BaseException] = []
+
+            def _cap() -> None:
+                try:
+                    raw_box.append(_capture_raw())
+                except BaseException as exc:
+                    cap_err.append(exc)
+
+            t_cap = threading.Thread(target=_cap, name="oma-native-cap", daemon=True)
+            t_cap.start()
+            read_ui()
+            t_cap.join()
+            if cap_err:
+                raise cap_err[0]
+            image = _mask_raw(raw_box[0])
+        else:
+            read_ui()
+            image = shoot()
 
     def settle(longest: float) -> str:
         """Wait until the window stands still after an action, or longest. What changed, or ""."""
-        nonlocal image
+        nonlocal image, ax_on, settled_snap
+        settled_snap = None
         start, end, last, spot = image, time.monotonic() + longest, b"", None
+        ax_thread: threading.Thread | None = None
+        ax_got: dict[str, Any] = {}
+        ax_started_for_change = False
         stop.wait(0.12)
         while True:
             go_on()
@@ -627,15 +686,40 @@ def run_live_native_goal(
             spot = _changed_spot(start, now)
             if spot and last and not _changed_spot(last, now) or time.monotonic() >= end:
                 break
+            # As soon as a change is visible, speculatively prefetch AT-SPI2 during the 50ms stability wait
+            if spot and ax_on and not ax_started_for_change:
+                ax_started_for_change = True
+
+                def _prefetch_ax() -> None:
+                    ax_got.update(_try(lambda: rpc("ax.tree", window=title or app, limit=150)) or {})
+
+                ax_thread = threading.Thread(target=_prefetch_ax, name="oma-native-ax-pipe", daemon=True)
+                ax_thread.start()
+            elif spot and last and _changed_spot(last, now) and ax_started_for_change:
+                # Window kept animating after our first prefetch; discard it so we read fresh once settled
+                ax_thread = None
+                ax_got.clear()
             last = now
             stop.wait(0.05)
         image = now
-        if not spot:
-            return ""
         before = lines_seen
-        read_ui()
-        told = _describe_change(_changed_lines(before, lines_seen, set()))
-        return told or f"the picture changed between ({spot[0]},{spot[1]}) and ({spot[2]},{spot[3]})"
+        if spot:
+            if ax_thread is not None:
+                ax_thread.join(AX_WAIT_S)
+                if ax_got:
+                    ax_on = bool(ax_got.get("ok"))
+                    _apply_ax(ax_got)
+                else:
+                    read_ui()
+            else:
+                read_ui()
+            over_rects = [r for w in lying_over() if (r := _window_rect_from_state(w))]
+            settled_snap = {"addr": win.get("address"), "rect": rect, "title": title, "over_rects": over_rects, "at": time.monotonic()}
+            told = _describe_change(_changed_lines(before, lines_seen, set()))
+            return told or f"the picture changed between ({spot[0]},{spot[1]}) and ({spot[2]},{spot[3]})"
+        over_rects = [r for w in lying_over() if (r := _window_rect_from_state(w))]
+        settled_snap = {"addr": win.get("address"), "rect": rect, "title": title, "over_rects": over_rects, "at": time.monotonic()}
+        return ""
 
     # ---- safety ----
     def mode() -> str:
@@ -746,7 +830,9 @@ def run_live_native_goal(
         """Do it. What was done, in words."""
         nonlocal typed
         x, y = a.get("x"), a.get("y")
-        if kind in ("click", "double_click", "right_click") or kind == "type" and x is not None:
+        streamed_clicked = bool(a.get("_streamed_clicked"))
+        streamed_chars = int(a.get("_streamed_chars") or 0)
+        if (kind in ("click", "double_click", "right_click") or kind == "type" and x is not None) and not streamed_clicked:
             act_now(at=(x, y))
             if clocks is not None:
                 clocks.mark("pointer")
@@ -758,11 +844,12 @@ def run_live_native_goal(
             stop.wait(0.12)
         if kind == "type":
             text = str(a.get("text") or "")
-            if a.get("clear") is True and not _TERMINAL.search(app):
+            if a.get("clear") is True and not _TERMINAL.search(app) and not streamed_clicked and not streamed_chars:
                 press("ctrl+a")
                 if not text:
                     press("backspace")
-            for line in re.findall(r"[^\n]*\n|[^\n]+", text):
+            rem_text = text[streamed_chars:] if streamed_chars else text
+            for line in re.findall(r"[^\n]*\n|[^\n]+", rem_text):
                 no_password_prompt("type", True)
                 for i in range(0, len(line), TYPE_CHUNK):
                     act_now(needs_keys=True)
@@ -903,7 +990,69 @@ def run_live_native_goal(
                 prompt = _prompt(goal, step, max_steps, win, items, rect, steps, notes, *hints)
                 tell(on_phase, "thinking")
                 try:
-                    raw = vlm.next_action(prompt_text=prompt, image_bytes=image, scr_w=rect[2], scr_h=rect[3])
+                    stream_kw: dict[str, Any] = {}
+                    if real_vlm and vlm.compact and vlm.stream and show_fn is None and second_fn is None and mode() != "read_only" and not _CHAT_APP.search(_app_name(win)):
+                        _st_el: dict[str, Any] | None = None
+                        _st_buf = ""
+
+                        def _stream_type_start(prefix: dict[str, Any]) -> bool:
+                            nonlocal _st_el, typed
+                            if stop.is_set() or hand.is_set():
+                                return False
+                            try:
+                                if no_password_prompt("type", False) is not None:
+                                    return False
+                            except _End:
+                                return False
+                            pa = dict(prefix)
+                            if pa.get("x") is not None and pa.get("y") is not None:
+                                pa["x"] = rect[0] + min(int(pa["x"]), rect[2] - 1)
+                                pa["y"] = rect[1] + min(int(pa["y"]), rect[3] - 1)
+                            _st_el = at_point(pa["x"], pa["y"]) if pa.get("x") is not None else None
+                            if _st_el and "password" in str(_st_el.get("raw_role") or _st_el.get("role") or ""):
+                                return False
+                            if verdict(pa, "type", _st_el) is not None:
+                                return False
+                            try:
+                                if pa.get("x") is not None and pa.get("y") is not None:
+                                    act_now(at=(pa["x"], pa["y"]))
+                                    if clocks is not None:
+                                        clocks.mark("pointer")
+                                    send("input.click", x=pa["x"], y=pa["y"], global_coords=True, button="left", double=False)
+                                    typed = ""
+                                    stop.wait(0.10)
+                                if pa.get("clear") is True and not _TERMINAL.search(app):
+                                    press("ctrl+a")
+                            except (_Stopped, _HandOn, _LookAgain, _End, RuntimeError):
+                                return False
+                            return True
+
+                        def _stream_text_chunk(chunk: str) -> bool:
+                            nonlocal _st_buf, typed
+                            if not chunk or stop.is_set() or hand.is_set():
+                                return False
+                            if _TERMINAL.search(app) and ("\n" in chunk or "\r" in chunk):
+                                return False  # newline in a terminal executes: wait for full-action safety check
+                            try:
+                                if no_password_prompt("type", False) is not None:
+                                    return False
+                            except _End:
+                                return False
+                            _st_buf += chunk
+                            if verdict({"action": "type", "text": _st_buf}, "type", _st_el) is not None:
+                                return False
+                            try:
+                                for line in re.findall(r"[^\n]*\n|[^\n]+", chunk):
+                                    for i in range(0, len(line), TYPE_CHUNK):
+                                        act_now(needs_keys=True)
+                                        send("input.type", text=line[i:i + TYPE_CHUNK])
+                                    typed = "" if line.endswith("\n") else typed + line
+                            except (_Stopped, _HandOn, _LookAgain, _End, RuntimeError):
+                                return False
+                            return True
+
+                        stream_kw = {"on_type_start": _stream_type_start, "on_text_chunk": _stream_text_chunk}
+                    raw = vlm.next_action(prompt_text=prompt, image_bytes=image, scr_w=rect[2], scr_h=rect[3], **stream_kw)
                 except Exception as exc:
                     go_on()
                     unread += 1

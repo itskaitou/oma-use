@@ -87,6 +87,8 @@ class VLMConfig:
     live_thinking: str = "low"      # how much the live browser model thinks before each step of a task: none, low, medium or high
     live_step_thinking: str = "none"  # the same for one spoken step or a counted number of them, where speed counts
     live_text_fast_lane: bool = True  # such a step is asked for without a picture first, and with one when the text does not settle it
+    live_compact_actions: bool = True  # compact «action!args» wire format (3-5x fewer decode tokens than JSON)
+    live_stream_actions: bool = True   # stream SSE action tokens live (types text while decoding)
     live_max_tokens: int = 224      # room for one live CUA action, long navigate URLs included
     verify_done: bool = False       # enabled by default via load_vlm_config() for real runs
     macro_reflex: bool = True       # 2-tier streaming: planner macro-plan once -> batched Reflex grounder
@@ -212,6 +214,8 @@ def load_vlm_config(config_path: str | None = None, env: dict[str, str] | None =
         return raw if raw in ("low", "medium", "high") else "none" if raw in ("none", "off", "no", "false", "0") else default
 
     raw_lane = str(environ.get("OMA_USE_LIVE_TEXT_FAST_LANE") or live_tbl.get("text_fast_lane", VLMConfig.live_text_fast_lane)).strip().lower()
+    raw_compact = str(environ.get("OMA_USE_LIVE_COMPACT") if environ.get("OMA_USE_LIVE_COMPACT") is not None else live_tbl.get("compact_actions", VLMConfig.live_compact_actions)).strip().lower()
+    raw_stream = str(environ.get("OMA_USE_LIVE_STREAM") if environ.get("OMA_USE_LIVE_STREAM") is not None else live_tbl.get("stream_actions", VLMConfig.live_stream_actions)).strip().lower()
 
     raw_vd = environ.get("OMA_USE_VERIFY_DONE")
     if raw_vd is not None and raw_vd != "":
@@ -253,6 +257,8 @@ def load_vlm_config(config_path: str | None = None, env: dict[str, str] | None =
         live_thinking=_live_effort("thinking", VLMConfig.live_thinking),
         live_step_thinking=_live_effort("step_thinking", VLMConfig.live_step_thinking),
         live_text_fast_lane=raw_lane not in ("0", "false", "no", "off", "none"),
+        live_compact_actions=raw_compact not in ("0", "false", "no", "off", "none"),
+        live_stream_actions=raw_stream not in ("0", "false", "no", "off", "none"),
         live_max_tokens=live_max_tokens,
         verify_done=verify_done,
         macro_reflex=macro_reflex,

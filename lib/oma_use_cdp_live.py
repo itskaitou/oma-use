@@ -39,6 +39,12 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
+from oma_use_compact import (  # noqa: E402
+    COMPACT_CDP_SYSTEM_PROMPT,
+    COMPACT_TEXT_ONLY_PROMPT,
+    CompactStreamReader,
+    parse_compact_action,
+)
 from oma_use_recorder import get_active_recorder  # noqa: E402
 from oma_use_runner import (  # noqa: E402
     PERMANENTLY_GATED_CATEGORIES,
@@ -566,11 +572,14 @@ class LiveCuaVlmClient:
     text_only = True  # it can be asked without a picture
     system_prompt = _LIVE_CUA_SYSTEM_PROMPT
     text_prompt = _TEXT_ONLY_PROMPT
+    compact_system_prompt = COMPACT_CDP_SYSTEM_PROMPT
+    compact_text_prompt = COMPACT_TEXT_ONLY_PROMPT
 
     _no_effort: set[tuple[str, str]] = set()  # servers and models that refused reasoning_effort
 
     def __init__(
-        self, base_url: str, model: str, api_key: str = "", max_tokens: int = 224, timeout_s: float = 30.0, reasoning_effort: str = "none",
+        self, base_url: str, model: str, api_key: str = "", max_tokens: int = 224, timeout_s: float = 30.0,
+        reasoning_effort: str = "none", compact: bool = False, stream: bool = False,
     ) -> None:
         self._abandoned = False
         self.base_url = base_url.strip().rstrip("/")
@@ -579,6 +588,8 @@ class LiveCuaVlmClient:
         self.max_tokens = max(96, int(max_tokens))
         self.timeout_s = float(timeout_s)
         self.reasoning_effort = reasoning_effort
+        self.compact = bool(compact)
+        self.stream = bool(stream)
         self._conn: http.client.HTTPConnection | None = None
 
     @staticmethod
@@ -647,6 +658,76 @@ class LiveCuaVlmClient:
         assert last_exc is not None
         raise last_exc
 
+    def _post_chat_stream(self, body: dict[str, Any], on_delta: Callable[[str], None] | None = None) -> tuple[str, str, float, float]:
+        """POST /v1/chat/completions with SSE streaming. Returns (content, finish_reason, total_ms, ttft_ms)."""
+        scheme, host, port, path = self._parse_url(self.base_url)
+        payload = json.dumps({**body, "stream": True}, separators=(",", ":")).encode("utf-8")
+        headers = {"Content-Type": "application/json", "Accept": "text/event-stream", "Connection": "keep-alive"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        t0 = time.monotonic()
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            if self._abandoned:
+                raise RuntimeError("let go of")
+            conn = self._get_conn(scheme, host, port)
+            try:
+                conn.request("POST", path, body=payload, headers=headers)
+                resp = conn.getresponse()
+                if resp.status >= 400:
+                    err_body = resp.read()
+                    raise RuntimeError(f"HTTP {resp.status}: {err_body[:220]!r}")
+                ctype = str(resp.getheader("Content-Type") or "").lower()
+                if "event-stream" not in ctype:
+                    data = resp.read()
+                    raw = json.loads(data.decode("utf-8", errors="replace"))
+                    choice = (raw.get("choices") or [{}])[0]
+                    content = str((choice.get("message") or {}).get("content") or "")
+                    ms = round((time.monotonic() - t0) * 1000.0, 2)
+                    if content and on_delta is not None:
+                        on_delta(content)
+                    return content, str(choice.get("finish_reason") or ""), ms, ms
+                parts: list[str] = []
+                finish = ""
+                ttft_ms = 0.0
+                while True:
+                    if self._abandoned:
+                        raise RuntimeError("let go of")
+                    raw_line = resp.readline()
+                    if not raw_line:
+                        break
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    choice = (chunk.get("choices") or [{}])[0]
+                    if choice.get("finish_reason"):
+                        finish = str(choice["finish_reason"])
+                    delta = choice.get("delta") or {}
+                    tok = delta.get("content")
+                    if tok:
+                        if not ttft_ms:
+                            ttft_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                        parts.append(tok)
+                        if on_delta is not None:
+                            on_delta(tok)
+                total_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                return "".join(parts), finish, total_ms, ttft_ms or total_ms
+            except Exception as exc:
+                last_exc = exc
+                self.close()
+                if attempt == 0 and not str(exc).startswith("HTTP 4"):
+                    continue
+                raise
+        assert last_exc is not None
+        raise last_exc
+
     def _ask(self, messages: list[dict[str, Any]], max_tokens: int, effort: str = "none", **more: Any) -> tuple[str, str, float]:
         """(reply, why it ended, ms). A model that refuses reasoning_effort is asked without it from then on."""
         body: dict[str, Any] = {"model": self.model, "temperature": 0.0, "max_tokens": max_tokens, "messages": messages,
@@ -666,35 +747,105 @@ class LiveCuaVlmClient:
         content = str((choice.get("message") or {}).get("content") or "").strip()
         return re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip(), str(choice.get("finish_reason") or ""), ms
 
-    def next_action(self, prompt_text: str, image_bytes: bytes, scr_w: int, scr_h: int, zoom_bytes: bytes = b"") -> dict[str, Any]:
+    def _ask_stream(
+        self, messages: list[dict[str, Any]], max_tokens: int, effort: str = "none",
+        on_delta: Callable[[str], None] | None = None, **more: Any,
+    ) -> tuple[str, str, float, float]:
+        """Streaming version of _ask(). Falls back to _ask() when streaming is off or _post_chat is overridden."""
+        custom_post = getattr(self._post_chat, "__func__", None) is not _ORIG_POST_CHAT
+        if not self.stream or custom_post:
+            content, ended, ms = self._ask(messages, max_tokens, effort, **more)
+            if content and on_delta is not None:
+                on_delta(content)
+            return content, ended, ms, ms
+        body: dict[str, Any] = {"model": self.model, "temperature": 0.0, "max_tokens": max_tokens, "messages": messages,
+                                "chat_template_kwargs": {"enable_thinking": effort != "none"}, **more}
+        known = (self.base_url, self.model)
+        if effort != "none" and known not in self._no_effort:
+            try:
+                content, ended, ms, ttft = self._post_chat_stream(
+                    {**body, "reasoning_effort": effort, "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": effort}},
+                    on_delta=on_delta,
+                )
+            except RuntimeError as exc:
+                if not str(exc).startswith("HTTP 4"):
+                    raise
+                content, ended, ms, ttft = self._post_chat_stream(body, on_delta=on_delta)
+                self._no_effort.add(known)
+        else:
+            content, ended, ms, ttft = self._post_chat_stream(body, on_delta=on_delta)
+        return re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip(), ended, ms, ttft
+
+    def next_action(
+        self, prompt_text: str, image_bytes: bytes, scr_w: int, scr_h: int, zoom_bytes: bytes = b"",
+        on_type_start: Callable[[dict[str, Any]], bool] | None = None,
+        on_text_chunk: Callable[[str], bool] | None = None,
+    ) -> dict[str, Any]:
+        sys_prompt = (self.compact_system_prompt if image_bytes else self.compact_text_prompt) if self.compact else (self.system_prompt if image_bytes else self.text_prompt)
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": self.system_prompt if image_bytes else self.text_prompt},
+            {"role": "system", "content": sys_prompt},
             {"role": "user", "content": [{"type": "text", "text": prompt_text}, *([_picture(image_bytes)] if image_bytes else []), *([_picture(zoom_bytes)] if zoom_bytes else [])]},
         ]
         room = self.max_tokens if self.reasoning_effort == "none" else max(2400, self.max_tokens)
-        content, ended, ms = self._ask(messages, room, self.reasoning_effort)
-        parsed = _read_action(content)
+        stream_state = {"active": False, "clicked": False, "chars": 0}
+        reader = CompactStreamReader() if (self.compact and (self.stream or on_text_chunk is not None)) else None
+
+        def _on_delta(tok: str) -> None:
+            if reader is None or (on_type_start is None and on_text_chunk is None):
+                return
+            for ev_kind, payload in reader.feed(tok):
+                if ev_kind == "type_start" and on_type_start is not None:
+                    scaled = _rescale_norm_action(dict(payload), scr_w, scr_h)
+                    ok_start = bool(on_type_start(scaled))
+                    stream_state["active"] = ok_start
+                    if ok_start and scaled.get("x") is not None:
+                        stream_state["clicked"] = True
+                elif ev_kind == "text" and stream_state["active"] and on_text_chunk is not None:
+                    if on_text_chunk(str(payload)):
+                        stream_state["chars"] += len(str(payload))
+                    else:
+                        stream_state["active"] = False
+                elif ev_kind == "type_end":
+                    stream_state["active"] = False
+
+        if self.stream:
+            content, ended, ms, ttft_ms = self._ask_stream(messages, room, self.reasoning_effort, on_delta=_on_delta)
+        else:
+            content, ended, ms = self._ask(messages, room, self.reasoning_effort)
+            ttft_ms = ms
+        parsed = (reader.result() if reader is not None else None) or _read_action(content)
         cut_answer = parsed if parsed and parsed["action"] == "done" and ended == "length" else None
         if not parsed or cut_answer:
-            fix, room = "Output ONLY the single valid JSON action object, with a note of at most 40 words. No prose.", self.max_tokens if self.reasoning_effort == "none" else max(512, self.max_tokens)
+            if self.compact:
+                fix = 'Output ONLY one valid compact command inside «...» (for example «click!500,400» or «done!"..."»). No prose.'
+            else:
+                fix = "Output ONLY the single valid JSON action object, with a note of at most 40 words. No prose."
+            room = self.max_tokens if self.reasoning_effort == "none" else max(512, self.max_tokens)
             if ended == "length":  # a map or filter URL can take 600 tokens
                 fix = "That was cut off because it was too long. " + fix + (
                     " Keep the summary complete, in under 150 words." if cut_answer else " Use the page's own controls or a short URL.")
                 room = max(768, room)
             messages += [{"role": "assistant", "content": content[:140]}, {"role": "user", "content": fix}]
-            try:  # held to JSON and without thinking: a model that thinks aloud tends to go on doing so when only told not to
-                content, _, ms2 = self._ask(messages, room, response_format={"type": "json_object"})
-            except RuntimeError as exc:
-                if not str(exc).startswith("HTTP 4"):
-                    raise
-                content, _, ms2 = self._ask(messages, room)  # a server without JSON mode
+            if self.compact:
+                content, _, ms2 = self._ask(messages, room)
+            else:
+                try:  # held to JSON and without thinking: a model that thinks aloud tends to go on doing so when only told not to
+                    content, _, ms2 = self._ask(messages, room, response_format={"type": "json_object"})
+                except RuntimeError as exc:
+                    if not str(exc).startswith("HTTP 4"):
+                        raise
+                    content, _, ms2 = self._ask(messages, room)  # a server without JSON mode
             ms = round(ms + ms2, 2)
             parsed = _read_action(content) or cut_answer
         if not parsed:
             raise NoAction(f"LiveCuaVLM returned non-JSON: {content[:180]!r}")
         if isinstance(parsed.get("id"), str):  # "[13]" is how Offscreen: shows it
             parsed["id"] = re.sub(r"\D", "", parsed["id"])
-        return {**_rescale_norm_action(parsed, scr_w, scr_h), "_vlm_ms": ms, "_model": self.model, "_raw_vlm": content[:400]}
+        out = {**_rescale_norm_action(parsed, scr_w, scr_h), "_vlm_ms": ms, "_ttft_ms": ttft_ms, "_model": self.model, "_raw_vlm": content[:400]}
+        if stream_state["chars"] or stream_state["clicked"]:
+            out["_streamed_chars"] = stream_state["chars"]
+            out["_streamed_clicked"] = stream_state["clicked"]
+        return out
 
     def carried_out(self, goal: str, did: str, times: int = 1) -> bool:
         """Whether an action that worked was the asked-for one itself, and not a step on the way or something else."""
@@ -740,6 +891,9 @@ class LiveCuaVlmClient:
         if not missing:  # said only in passing, or not at all: then it is not what was asked for
             missing = next((f"not met: {c.get('is')}" for c in got.get("conditions") or [] if isinstance(c, dict) and c.get("met") is False), "")
         return bool(asked), missing[:120] if asked else ""
+
+
+_ORIG_POST_CHAT = LiveCuaVlmClient._post_chat
 
 
 # Shared page-side helpers. A field counts as secret by type, by autocomplete token, or because it was
@@ -2120,8 +2274,8 @@ def _picture(image: bytes) -> dict[str, Any]:
 
 
 def _read_action(txt: str) -> dict[str, Any] | None:
-    """The action in a model's reply, also when its JSON has a common slip or it used another markup."""
-    obj = extract_json_object(txt)
+    """The action in a model's reply: compact «...», JSON (with common slip fixes), tool-call markup, or plain lines."""
+    obj = parse_compact_action(txt) or extract_json_object(txt)
     if not obj:  # {"action":"click","x":591,386,...} or y":386
         fixed = re.sub(r'("x"\s*:\s*-?\d+)\s*,\s*(-?\d+)\s*,', r'\1,"y":\2,', txt)
         obj = extract_json_object(re.sub(r',\s*y"\s*:', ',"y":', fixed)) or _parse_tool_call(txt) or _parse_plain_action(txt)
@@ -2376,8 +2530,11 @@ def run_live_cdp_goal(
         effort = str(live_reasoning_effort).strip().lower()
     if not url and vlm_client is None:
         return {"ok": False, "status": "no_vlm_configured", "error": "No VLM endpoint configured"}
-    vlm = vlm_client or LiveCuaVlmClient(base_url=url, model=model, api_key=key, max_tokens=cfg.live_max_tokens,
-                                         timeout_s=min(float(cfg.timeout_s or 45.0), 30.0) if effort == "none" else 60.0, reasoning_effort=effort)
+    vlm = vlm_client or LiveCuaVlmClient(
+        base_url=url, model=model, api_key=key, max_tokens=cfg.live_max_tokens,
+        timeout_s=min(float(cfg.timeout_s or 45.0), 30.0) if effort == "none" else 60.0,
+        reasoning_effort=effort, compact=cfg.live_compact_actions, stream=cfg.live_stream_actions,
+    )
     real_vlm, own_cdp = isinstance(vlm, LiveCuaVlmClient), cdp_client is None
     cdp: Any = cdp_client or CdpPageClient(tab_match["ws_url"])
     stop = cancel_event or threading.Event()
@@ -2900,7 +3057,9 @@ def run_live_cdp_goal(
             return use_list(listed, a, kind, t, x, y)
         if kind == "select":
             return "NO_CHANGE (there is no [list] that can be used, so nothing was picked)", False
-        if kind in ("click", "click_type", "scroll_click"):
+        streamed_clicked = bool(a.get("_streamed_clicked"))
+        streamed_chars = int(a.get("_streamed_chars") or 0)
+        if kind in ("click", "click_type", "scroll_click") and not streamed_clicked:
             glide(x, y)
             act_now()
             t["away"] = kind != "click_type" and cdp.link_at(x, y)
@@ -2919,7 +3078,10 @@ def run_live_cdp_goal(
         if kind in ("click_type", "type"):
             act_now()
             t["pressed"] = True
-            cdp.dispatch_text(text, submit=bool(a.get("submit")), clear=kind == "click_type" and a.get("clear") is not False)
+            rem_text = text[streamed_chars:] if streamed_chars else text
+            do_clear = kind == "click_type" and a.get("clear") is not False and not streamed_clicked and not streamed_chars
+            if rem_text or do_clear or a.get("submit"):
+                cdp.dispatch_text(rem_text, submit=bool(a.get("submit")), clear=do_clear)
             did(kind, t["name"])
             return f"typed {str(shown.get('text') or '')[:60]!r}" + (" and pressed Return" if a.get("submit") else ""), True
         if kind == "key":
@@ -3137,7 +3299,57 @@ def run_live_cdp_goal(
                             go_on()
                             _append_live_log(f"NEED_VISION action={a.get('action')} why={scrub_secrets(a.get('why'))[:80]!r} vlm_ms={a.get('_vlm_ms')}")
                         text_only, blind_ms = False, float(a.get("_vlm_ms") or 0)
-                        a = vlm.next_action(prompt_text=prompt, image_bytes=image, scr_w=vw, scr_h=vh, **more)
+                        stream_kw: dict[str, Any] = {}
+                        if real_vlm and vlm.compact and vlm.stream and show_fn is None and second_fn is None and mode() != "read_only" and not page.get("pwRects"):
+                            _st_els: list[Any] = []
+                            _st_buf = ""
+
+                            def _stream_type_start(prefix: dict[str, Any]) -> bool:
+                                nonlocal _st_els
+                                if stop.is_set() or cdp.is_hidden():
+                                    return False
+                                pkind = "click_type" if prefix.get("x") is not None else "type"
+                                px, py = prefix.get("x"), prefix.get("y")
+                                if px is not None and py is not None and list_at(float(px), float(py)):
+                                    return False  # native <select> uses use_list
+                                t_pre = aim(prefix, pkind)
+                                _st_els = t_pre["els"]
+                                if any(str(el.get("role") or "") == "password" or el.get("secret") for el in _st_els):
+                                    return False
+                                if blocked({"action": pkind, "text": ""}, _st_els):
+                                    return False
+                                if pkind == "click_type" and px is not None and py is not None:
+                                    glide(float(px), float(py))
+                                    act_now()
+                                    cdp.dispatch_click(float(px), float(py))
+                                    did("click", t_pre["name"], float(px), float(py))
+                                    for _ in range(8):
+                                        stop.wait(0.05)
+                                        if stop.is_set():
+                                            return False
+                                        if cdp.takes_text():
+                                            break
+                                    else:
+                                        return False
+                                    if prefix.get("clear") is not False:
+                                        cdp.clear_focused_input()
+                                elif not cdp.takes_text():
+                                    return False
+                                return True
+
+                            def _stream_text_chunk(chunk: str) -> bool:
+                                nonlocal _st_buf
+                                if not chunk or stop.is_set() or cdp.is_hidden():
+                                    return False
+                                _st_buf += chunk
+                                if blocked({"action": "type", "text": _st_buf}, _st_els):
+                                    return False
+                                act_now()
+                                cdp.dispatch_text(chunk, submit=False, clear=False)
+                                return True
+
+                            stream_kw = {"on_type_start": _stream_type_start, "on_text_chunk": _stream_text_chunk}
+                        a = vlm.next_action(prompt_text=prompt, image_bytes=image, scr_w=vw, scr_h=vh, **more, **stream_kw)
                         a["_vlm_ms"] = round(blind_ms + float(a.get("_vlm_ms") or 0), 2)
                 except Exception as exc:
                     go_on()  # a stop hangs up on the model

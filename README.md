@@ -255,9 +255,11 @@ live_max_tokens = 224   # room for one live browser action
 # reflex_model = "your-fast-gui-grounder"
 
 [live]
-thinking      = "low"    # how much the model thinks before each step of a task: none, low, medium or high
-step_thinking = "none"   # the same for one spoken step ("next", "go back twice"), which should be quick
-text_fast_lane = true    # ask for such a step without a screenshot first; one is sent when the page's text does not settle it
+thinking        = "low"  # how much the model thinks before each step of a task: none, low, medium or high
+step_thinking   = "none" # the same for one spoken step ("next", "go back twice"), which should be quick
+text_fast_lane  = true   # ask for such a step without a screenshot first; one is sent when the page's text does not settle it
+compact_actions = true   # compact «action!args» wire syntax (3-5x fewer output tokens than JSON)
+stream_actions  = true   # stream SSE action tokens live (types text while the model is still decoding)
 
 [mcp]
 allow_act     = false    # true = `oma-use mcp` also offers tools that act, as with --allow-act
