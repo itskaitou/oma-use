@@ -46,6 +46,7 @@ from oma_use_compact import (  # noqa: E402
     extract_compact_note,
     parse_compact_action,
 )
+import oma_use_endpoint as endpoint  # noqa: E402
 from oma_use_recorder import get_active_recorder  # noqa: E402
 from oma_use_runner import (  # noqa: E402
     PERMANENTLY_GATED_CATEGORIES,
@@ -608,8 +609,9 @@ class LiveCuaVlmClient:
 
     def __init__(
         self, base_url: str, model: str, api_key: str = "", max_tokens: int = 224, timeout_s: float = 30.0,
-        reasoning_effort: str = "none", compact: bool = False, stream: bool = False,
+        reasoning_effort: str = "none", compact: bool = False, stream: bool = False, fallback: endpoint.Server | None = None,
     ) -> None:
+        """fallback answers while the server itself is still waking up, and when it can't."""
         self._abandoned = False
         self.base_url = base_url.strip().rstrip("/")
         self.model = model.strip()
@@ -620,6 +622,35 @@ class LiveCuaVlmClient:
         self.compact = bool(compact)
         self.stream = bool(stream)
         self._conn: http.client.HTTPConnection | None = None
+        self._first, self._fallback = endpoint.Server(self.base_url, self.model, self.api_key), fallback
+        self._replying = False  # a reply has begun, and part of it may have been acted on
+        if fallback:
+            endpoint.wake(self._first)
+
+    def _use(self, server: endpoint.Server) -> None:
+        if server.url != self.base_url:
+            _append_live_log(f"VLM_SERVER {server.url}")
+            self.close()
+        self.base_url, self.model, self.api_key = server
+
+    def _call(self, post: Callable[..., Any], body: dict[str, Any], **more: Any) -> Any:
+        """post(body), and once more to the fallback when the server gave no reply at all."""
+        self._replying = False
+        try:
+            got = post({**body, "model": self.model}, **more)
+        except Exception as exc:
+            if not self._fallback or self.base_url != self._first.url or self._abandoned or self._replying or str(exc).startswith("HTTP 4"):
+                raise
+            endpoint.failed(self.base_url)
+            self._use(self._fallback)
+            return post({**body, "model": self.model}, **more)
+        if self._fallback and self.base_url == self._first.url:
+            endpoint.answered(self.base_url)
+        return got
+
+    def _choose(self) -> None:
+        if self._fallback:
+            self._use(self._first if endpoint.is_up(self._first) else self._fallback)
 
     @staticmethod
     def _parse_url(base_url: str) -> tuple[str, str, int, str]:
@@ -721,6 +752,7 @@ class LiveCuaVlmClient:
                 if resp.status >= 400:
                     err_body = resp.read()
                     raise RuntimeError(f"HTTP {resp.status}: {err_body[:220]!r}")
+                self._replying = True
                 ctype = str(resp.getheader("Content-Type") or "").lower()
                 if "event-stream" not in ctype:
                     data = resp.read()
@@ -779,19 +811,20 @@ class LiveCuaVlmClient:
 
     def _ask(self, messages: list[dict[str, Any]], max_tokens: int, effort: str = "none", **more: Any) -> tuple[str, str, float]:
         """(reply, why it ended, ms). A model that refuses reasoning_effort is asked without it from then on."""
+        self._choose()
         body: dict[str, Any] = {"model": self.model, "temperature": 0.0, "max_tokens": max_tokens, "messages": messages,
                                 "chat_template_kwargs": {"enable_thinking": effort != "none"}, **more}
         known = (self.base_url, self.model)
         if effort != "none" and known not in self._no_effort:
             try:
-                raw, ms = self._post_chat({**body, "reasoning_effort": effort, "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": effort}})
+                raw, ms = self._call(self._post_chat, {**body, "reasoning_effort": effort, "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": effort}})
             except RuntimeError as exc:
                 if not str(exc).startswith("HTTP 4"):
                     raise
-                raw, ms = self._post_chat(body)
+                raw, ms = self._call(self._post_chat, body)
                 self._no_effort.add(known)
         else:
-            raw, ms = self._post_chat(body)
+            raw, ms = self._call(self._post_chat, body)
         choice = (raw.get("choices") or [{}])[0]
         content = str((choice.get("message") or {}).get("content") or "").strip()
         return re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip(), str(choice.get("finish_reason") or ""), ms
@@ -807,22 +840,23 @@ class LiveCuaVlmClient:
             if content and on_delta is not None:
                 on_delta(content)
             return content, ended, ms, ms
+        self._choose()
         body: dict[str, Any] = {"model": self.model, "temperature": 0.0, "max_tokens": max_tokens, "messages": messages,
                                 "chat_template_kwargs": {"enable_thinking": effort != "none"}, **more}
         known = (self.base_url, self.model)
         if effort != "none" and known not in self._no_effort:
             try:
-                content, ended, ms, ttft = self._post_chat_stream(
-                    {**body, "reasoning_effort": effort, "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": effort}},
+                content, ended, ms, ttft = self._call(
+                    self._post_chat_stream, {**body, "reasoning_effort": effort, "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": effort}},
                     on_delta=on_delta,
                 )
             except RuntimeError as exc:
                 if not str(exc).startswith("HTTP 4"):
                     raise
-                content, ended, ms, ttft = self._post_chat_stream(body, on_delta=on_delta)
+                content, ended, ms, ttft = self._call(self._post_chat_stream, body, on_delta=on_delta)
                 self._no_effort.add(known)
         else:
-            content, ended, ms, ttft = self._post_chat_stream(body, on_delta=on_delta)
+            content, ended, ms, ttft = self._call(self._post_chat_stream, body, on_delta=on_delta)
         return re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip(), ended, ms, ttft
 
     def next_action(
@@ -2594,7 +2628,7 @@ def run_live_cdp_goal(
     vlm = vlm_client or LiveCuaVlmClient(
         base_url=url, model=model, api_key=key, max_tokens=cfg.live_max_tokens,
         timeout_s=min(float(cfg.timeout_s or 45.0), 30.0) if effort == "none" else 60.0,
-        reasoning_effort=effort, compact=cfg.live_compact_actions, stream=cfg.live_stream_actions,
+        reasoning_effort=effort, compact=cfg.live_compact_actions, stream=cfg.live_stream_actions, fallback=endpoint.live_fallback(cfg, url),
     )
     real_vlm, own_cdp = isinstance(vlm, LiveCuaVlmClient), cdp_client is None
     cdp: Any = cdp_client or CdpPageClient(tab_match["ws_url"])

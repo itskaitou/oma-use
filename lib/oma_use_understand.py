@@ -31,6 +31,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
+import oma_use_endpoint as endpoint  # noqa: E402
 from oma_use_runner import extract_json_object, load_vlm_config  # noqa: E402
 
 KINDS = ("stop", "ignore", "wait", "pace", "replace", "queue", "step", "task")
@@ -274,7 +275,7 @@ class Understander:
     """Keeps one connection to the model. Calling it returns None when the model gave no usable answer."""
 
     def __init__(self, base_url: str, model: str, api_key: str = "", timeout_s: float = TIMEOUT_S,
-                 post: Callable[[dict[str, Any]], str] | None = None) -> None:
+                 post: Callable[[dict[str, Any]], str] | None = None, fallback: endpoint.Server | None = None) -> None:
         self.base_url, self.model, self.api_key = base_url.strip().rstrip("/"), model.strip(), api_key.strip()
         self.timeout_s = float(timeout_s)
         self._post = post or self._http_post
@@ -283,17 +284,50 @@ class Understander:
         self._down_until = 0.0
         self._deadline = 0.0
         self.last_error = ""
+        self._first, self._fallback = endpoint.Server(self.base_url, self.model, self.api_key), fallback
+
+    def warm(self) -> None:
+        """Someone is about to talk: a server that sleeps when unused starts loading now."""
+        if self._fallback:
+            endpoint.wake(self._first)
+
+    def _use(self, server: endpoint.Server) -> None:
+        if server.url != self.base_url and self._conn is not None:
+            self._conn.close()
+            self._conn = None
+        self.base_url, self.model, self.api_key = server
+
+    def _ask(self, body: dict[str, Any]) -> str:
+        """The reply of the server, or of the fallback while the server is asleep or fails at once."""
+        if not self._fallback:
+            return self._post(body)
+        self._use(self._first if endpoint.is_up(self._first) else self._fallback)
+        try:
+            got = self._post({**body, "model": self.model})
+        except Exception as exc:
+            if self.base_url != self._first.url or str(exc).startswith("HTTP 4"):
+                raise
+            endpoint.failed(self.base_url)
+            if self._deadline - time.monotonic() < self.timeout_s / 3:
+                raise
+            self._use(self._fallback)
+            return self._post({**body, "model": self.model})
+        if self.base_url == self._first.url:
+            endpoint.answered(self.base_url)
+        return got
 
     @classmethod
     def from_config(cls) -> "Understander | None":
         cfg = load_vlm_config()
         url = cfg.live_vision_url or cfg.fast_vision_url or cfg.base_url
         model = cfg.live_vision_model or cfg.fast_vision_model or cfg.model
-        return cls(url, model, cfg.fast_vision_api_key or cfg.api_key) if url and model else None
+        if not url or not model:
+            return None
+        return cls(url, model, cfg.fast_vision_api_key or cfg.api_key, fallback=endpoint.live_fallback(cfg, url))
 
     def twin(self) -> "Understander":
         """The same model over a connection of its own, for a question that must not hold up the next one here."""
-        return Understander(self.base_url, self.model, self.api_key, self.timeout_s, None if self._post == self._http_post else self._post)
+        return Understander(*self._first, self.timeout_s, None if self._post == self._http_post else self._post, self._fallback)
 
     def _http_post(self, body: dict[str, Any]) -> str:
         u = urllib.parse.urlparse(self.base_url)
@@ -345,15 +379,15 @@ class Understander:
             }
             self._deadline = t0 + self.timeout_s
             try:
-                reply = self._post(body)
+                reply = self._ask(body)
                 got = parse(reply, text, phone)
                 if got is None and time.monotonic() - t0 < self.timeout_s / 2:
                     # Now and then a model opens with a heading and writes an essay (about 1 in 150 with several clients
                     # at once). Ask once more and hold it to JSON; not the first time, where that made decisions worse.
                     try:
-                        reply = self._post({**body, "response_format": {"type": "json_object"}})
+                        reply = self._ask({**body, "response_format": {"type": "json_object"}})
                     except RuntimeError:  # refused by a server without JSON mode
-                        reply = self._post(body)
+                        reply = self._ask(body)
                     got = parse(reply, text, phone)
                 self.last_error = "" if got else f"unusable reply: {reply!r}"[:300]
             except Exception as exc:

@@ -31,6 +31,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 import oma_use_understand as understand  # noqa: E402
+import oma_use_endpoint as endpoint  # noqa: E402
 from oma_use_cdp_live import (  # noqa: E402
     ANSWER_MAX,
     NOT_DONE_MAX,
@@ -588,7 +589,7 @@ def _client(steps: bool = False) -> tuple[AndroidVlmClient | None, str]:
     cfg = load_vlm_config()
     url, model, key, effort = _resolve_live_vlm_endpoint(cfg)
     effort = cfg.live_step_thinking if steps else effort
-    return (AndroidVlmClient(base_url=url, model=model, api_key=key, max_tokens=cfg.live_max_tokens, timeout_s=30.0 if effort == "none" else 60.0, reasoning_effort=effort) if url else None), model
+    return (AndroidVlmClient(base_url=url, model=model, api_key=key, max_tokens=cfg.live_max_tokens, timeout_s=30.0 if effort == "none" else 60.0, reasoning_effort=effort, fallback=endpoint.live_fallback(cfg, url)) if url else None), model
 
 
 def _prompt(goal: str, step: int, max_steps: int, s: Screen, steps: list[list[str]], notes: list[str], *hints: str) -> str:

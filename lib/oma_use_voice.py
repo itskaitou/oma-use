@@ -1955,10 +1955,15 @@ class VoiceController:
             self._probe_heard_ms = None
             self._utt_onset = time.monotonic()
         self._sync_phase("listening")
+        self._warm_model()
         self._drop_guess()
         if self.pointer_aware:
             self.lock_pointer_target()
         self._read_page_ahead()
+
+    def _warm_model(self) -> None:
+        if isinstance(self._understand, understand.Understander):
+            self._understand.warm()
 
     def _read_page_ahead(self) -> None:
         """Start reading the page in front, in the background; not while a run is using it."""
@@ -2666,6 +2671,7 @@ class VoiceController:
         if not mic_cmd:
             raise RuntimeError("No audio capture binary found (install pipewire pw-record or alsa-utils arecord).")
 
+        self._warm_model()
         vad = self.make_vad()
         proc = subprocess.Popen(
             mic_cmd,

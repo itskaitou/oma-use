@@ -39,6 +39,10 @@ except ImportError:  # pragma: no cover
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _BIN_DIR = os.path.abspath(os.path.join(_HERE, "..", "bin"))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+import oma_use_endpoint as endpoint  # noqa: E402
 
 
 def _load_oma_used():
@@ -3507,6 +3511,8 @@ def run_goal(
 
         vlm = OpenAIVLMClient(cfg) if cfg.configured else None
         reflex = ReflexGrounderClient(cfg) if cfg.reflex_configured else None
+        if reflex is not None and cfg.configured and not endpoint.is_up(endpoint.Server(cfg.reflex_url, cfg.reflex_model, cfg.reflex_api_key)):
+            reflex = None  # asleep or gone: the planner does this run alone while it loads for the next one
         force_vision_next = False
         reflex_escalated = False
         vision_calls = 0

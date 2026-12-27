@@ -28,6 +28,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
+import oma_use_endpoint as endpoint  # noqa: E402
 from oma_use_cdp_live import (  # noqa: E402
     ANSWER_MAX,
     NOT_DONE_MAX,
@@ -372,7 +373,7 @@ def run_live_native_goal(
     vlm = vlm_client or NativeVlmClient(
         base_url=url, model=model, api_key=key, max_tokens=cfg.live_max_tokens,
         timeout_s=min(float(cfg.timeout_s or 45.0), 30.0) if effort == "none" else 60.0,
-        reasoning_effort=effort, compact=cfg.live_compact_actions, stream=cfg.live_stream_actions,
+        reasoning_effort=effort, compact=cfg.live_compact_actions, stream=cfg.live_stream_actions, fallback=endpoint.live_fallback(cfg, url),
     )
     real_vlm, live = isinstance(vlm, LiveCuaVlmClient), not target.startswith("bg:")
     stop, hand = cancel_event or threading.Event(), threading.Event()

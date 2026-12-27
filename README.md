@@ -250,6 +250,10 @@ timeout_s = 15
 vision_max_width = 480
 reasoning_effort = "none"
 live_max_tokens = 224   # room for one live browser action
+# Optional server of its own for live browser and app runs. It may sleep when unused (socket activation): a run wakes it and
+# uses fast_vision_url, else base_url, until it is up, or for as long as it answers 503:
+# live_vision_url = "http://127.0.0.1:8203/v1"
+# live_vision_model = "your-vision-model"
 # Optional 2-tier fast GUI Reflex grounder (sub-200ms visual click grounding; auto-escalates to base_url for planning):
 # reflex_url = "http://127.0.0.1:8195/v1"
 # reflex_model = "your-fast-gui-grounder"
