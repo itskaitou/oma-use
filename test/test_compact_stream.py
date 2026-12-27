@@ -313,6 +313,22 @@ class CompactParserTests(unittest.TestCase):
                     self.assertEqual(events[0], ("type_start", {"action": "click_type", "x": 500, "y": 600}))
                     self.assertEqual("".join(e[1] for e in events if e[0] == "text"), "hello (you)")
 
+    def test_select_takes_an_id_in_brackets(self):
+        tokyo = {"action": "select", "option": "Tokyo", "text": "Tokyo", "control": "Region"}
+        for raw, want in (
+            ('«select![1],"Tokyo","Region"»', {**tokyo, "id": 1}),
+            ('«select![ 12 ],"Tokyo","Region"»', {**tokyo, "id": 12}),
+            ('«select!1,"Tokyo","Region"»', {**tokyo, "id": 1}),
+            ('«select!500,300,"Tokyo","Region"»', {**tokyo, "x": 500, "y": 300}),
+            # brackets anywhere else belong to the option or the name
+            ('«select!1,"[2]","Region"»', {**tokyo, "id": 1, "option": "[2]", "text": "[2]"}),
+            ('«select!1,[2],"Region"»', {**tokyo, "id": 1, "option": "[2]", "text": "[2]"}),
+            ('«select!"[1]","Region"»', {**tokyo, "option": "[1]", "text": "[1]"}),
+            ('«select![1],2024,"Region"»', {**tokyo, "id": 1, "option": "2024", "text": "2024"}),
+        ):
+            with self.subTest(raw=raw):
+                self.check(raw, want)
+
     def test_refuses_coordinates_that_are_no_numbers(self):
         for raw in ('«click!(abc,def)»', '«click!(721)»', '«click!((1,2))»', '«zoom!(abc,def)»', '«drag!(10,20),(a,b)»', '«click_type!(abc,def),"hello"»'):
             with self.subTest(raw=raw):
@@ -585,6 +601,17 @@ class CompactParserTests(unittest.TestCase):
             for line in prompt.splitlines():
                 for example in line.split("«")[1:]:
                     self.assertIn("»", example)
+
+    def test_the_text_only_prompt_shows_the_name_and_the_heading_jump(self):
+        lines = compact.COMPACT_TEXT_ONLY_PROMPT.splitlines()
+        self.assertIn('«scroll!"Reviews"»   straight to a heading listed under Headings off the picture', lines)
+        self.assertEqual(compact.COMPACT_TEXT_ONLY_PROMPT.count('«scroll!"Reviews"»'), 1)
+        self.assertIn("always end with that control's name in quotes", compact.COMPACT_TEXT_ONLY_PROMPT)
+        for start, name in (("«click!", "Archive"), ("«click_type!", "City"), ("«select!", "Colour"), ("«scroll_click!", "Imprint")):
+            with self.subTest(start=start):
+                line = next(ln for ln in lines if ln.startswith(start))
+                self.assertTrue(line.split("»")[0].endswith(f',"{name}"'), line)
+        self.assertIn("[list]", next(ln for ln in lines if ln.startswith("«select!")))
 
     def test_prompts_keep_the_state_of_the_screen_out_of_the_notes(self):
         rule = "Facts for the answer only, never where things are on the screen or what you will do next"

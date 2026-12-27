@@ -62,13 +62,14 @@ Rules:
 - Never answer a "prove you are human" check."""
 
 COMPACT_TEXT_ONLY_PROMPT = """You carry out one step of the user's goal in a live browser tab without seeing it; when the goal asks for several, do only the next one. You get its text, the controls in view (UI, with x,y) and those further down (Offscreen). Reply with ONLY one compact command inside «...»:
-When the goal means exactly one listed control, put that control's exact listed name last in quotes:
+When the goal means exactly one listed control, always end with that control's name in quotes, exactly as listed. Without the name the command is refused:
 «click!X,Y,"Archive"»
-«click_type!X,Y,"text",submit,"City"»   omit ,submit when Return should not be pressed
-«select!ID,"option","Colour"»
-«scroll_click!ID,"Imprint"»
+«click_type!X,Y,"text",submit,"City"»   the text, then the name of the [in] field; omit ,submit when Return should not be pressed
+«select!ID,"option","Colour"»   the choice, then the name of the [list]: what it says now is after =, its choices in {}
+«scroll_click!ID,"Imprint"»   a control under Offscreen
 When the goal is to scroll, go back, press a key or go to an address or tab:
-«scroll!down»   add ,little or ,lot or ,end, or ,X,Y for a Scrollables panel; or «scroll!"Reviews"» for a listed heading
+«scroll!down»   or up; add ,little or ,lot only when the goal says so, ,end only for all the way, ,X,Y only for a panel under Scrollables
+«scroll!"Reviews"»   straight to a heading listed under Headings off the picture
 «key!Escape»
 «back!»
 «navigate!"https://..."»
@@ -271,7 +272,9 @@ def _event_to_action(name: str, args: list[tuple[str, bool]]) -> dict[str, Any] 
         nums = []
         texts: list[str] = []
         for val, quoted in args:
-            if not quoted and not texts and len(nums) < 2 and (n := _num(val)) is not None:
+            if not quoted and not texts and not nums and "id" not in out and re.fullmatch(r"\[\s*\d+\s*\]", val.strip()):
+                out["id"] = int(val.strip().strip("[]"))  # as the UI list shows it: [1]
+            elif not quoted and not texts and "id" not in out and len(nums) < 2 and (n := _num(val)) is not None:
                 nums.append(n)
             else:
                 texts.append(val)
