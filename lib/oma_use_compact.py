@@ -47,7 +47,7 @@ COMPACT_CDP_SYSTEM_PROMPT = """You control one live browser tab to carry out the
 «wait!2»
 «done!"the full answer"»
 «cannot!"what is missing"»
-You forget a page once you scroll or leave it; only your notes stay. So whenever the screen shows a new fact the goal asks about or sets a condition on (item, rating, price, year, date...), ALWAYS put note!"..."> before the command, whatever it is (scroll, click, click_type, navigate...), and above all before you scroll, search or leave the page:
+You forget a page once you scroll or leave it; only your notes stay. So whenever the screen shows a new fact the goal asks about or sets a condition on (item, rating, price, year, date...), ALWAYS put note!"..."> before the command, whatever it is (scroll, click, click_type, navigate...), and above all before you scroll, search or leave the page. Facts for the answer only, never where things are on the screen or what you will do next:
 «note!"Oak Cabin: 4.7 stars, $120, 2 beds">scroll!down,5»
 «note!"Oak Cabin: built 1967">click_type!400,50,"Pine Lodge",submit»
 Rules:
@@ -88,7 +88,7 @@ COMPACT_NATIVE_SYSTEM_PROMPT = """You control one Linux app window to carry out 
 «wait!1»
 «done!"the full answer, or what is now on screen"»
 «cannot!"what is missing"»
-What you scrolled past or closed is forgotten; only your notes stay. When there is a new fact to keep, ALWAYS put note!"..."> before the command, whatever it is:
+What you scrolled past or closed is forgotten; only your notes stay. When there is a new fact to keep, ALWAYS put note!"..."> before the command, whatever it is. Facts for the answer only, never where things are on the screen or what you will do next:
 «note!"Invoice #42: $180">click!120,340,"Downloads"»
 Rules:
 - Output ONLY the «...» command. No prose, no markdown fences. Always end it with », never with >: a > only follows a note.
@@ -401,6 +401,8 @@ class CompactStreamReader:
     Models forget to escape quotes inside a string, so an unescaped `"` ends it only when the rest of the
     command follows (see _quote_closes). Until that is clear, it and what comes after it are held back.
     They also forget the `"` before a `»`: that ends the string when the next command opens right after it.
+    And they forget the `«` after a note's `»`: the name of a command and its `!` right there open it too, as long as there is
+    no action yet. Such a bare command may turn out to be prose ("Done! I clicked it"), and is then dropped (see _is_prose).
 
     Ignores `<think>...</think>` blocks even when split across token boundaries.
     """
@@ -408,6 +410,8 @@ class CompactStreamReader:
     def __init__(self) -> None:
         self._state = "outside"  # outside | think | name | args | quoted | typed
         self._think_buf = ""
+        self._after_note: str | None = None  # what came after a note's `»` while it may still be the name of a command
+        self._bare = False  # the command being read had no `«`
         self._name = ""
         self._args: list[tuple[str, bool]] = []
         self._word = ""
@@ -437,10 +441,11 @@ class CompactStreamReader:
     def _finish_event(self) -> None:
         if self._state == "args":
             self._flush_word()
-        act = _event_to_action(self._name, self._args) if self._name.strip() else None
+        act = _event_to_action(self._name, self._args) if self._name.strip() and not self._is_prose() else None
         if act is not None:
             self._events.append(act)
             self._out.append(("event", act))
+        self._bare = False
         self._name = ""
         self._args = []
         self._word = ""
@@ -448,6 +453,11 @@ class CompactStreamReader:
         self._typed_full = []
         self._typed_run = []
         self._type_started = False
+
+    def _is_prose(self) -> bool:
+        """Whether a command without its `«` has unquoted words that no command takes: "Done! I clicked it"."""
+        return self._bare and _ACTION_ALIASES.get(self._name.lower(), self._name.lower()) != "key" and any(
+            not quoted and _num(val.strip("[]")) is None and val.lower() not in _FLAGS + _SCROLL_WORDS for val, quoted in self._args)
 
     def _type_prefix(self) -> dict[str, Any]:
         """Build the known prefix dict when a type/click_type string begins streaming."""
@@ -542,8 +552,21 @@ class CompactStreamReader:
         if st == "outside":
             if c == "«":
                 self._think_buf = ""
+                self._after_note = None
                 self._state = "name"
                 return
+            if self._after_note is not None:
+                self._after_note += c
+                follows = _command_follows(self._after_note)
+                if follows:
+                    self._name = self._after_note[:-1].strip()
+                    self._bare = True
+                    self._think_buf = ""
+                    self._state = "args"
+                if follows is not None:
+                    self._after_note = None
+                if follows:
+                    return
             self._think_buf = (self._think_buf + c)[-8:]
             if self._think_buf.lower().endswith("<think>"):
                 self._think_buf = ""
@@ -574,6 +597,10 @@ class CompactStreamReader:
         if st == "args":
             if c == '"':
                 self._flush_word()
+                if self._is_prose():  # before anything is typed live
+                    self._finish_event()
+                    self._state = "outside"
+                    return
                 kind = _ACTION_ALIASES.get(self._name.strip().lower(), self._name.strip().lower())
                 # Stream the first quoted string of `type` or `click_type` live
                 if kind in ("type", "click_type") and not self._type_started:
@@ -595,6 +622,14 @@ class CompactStreamReader:
             elif c == "»":
                 self._finish_event()
                 self._state = "outside"
+                if self._events and all(e["action"] == "note" for e in self._events):
+                    self._after_note = ""
+            elif c == "«" and self._bare:  # the next command opens: this one lacked its `»` too, or was a word like "Wait!"
+                self._flush_word()
+                if not self._args:
+                    self._name = ""
+                self._finish_event()
+                self._state = "name"
             else:
                 self._word += c
             return

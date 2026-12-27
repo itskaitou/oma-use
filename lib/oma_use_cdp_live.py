@@ -2614,7 +2614,9 @@ def run_live_cdp_goal(
     image, vw, vh, here, title = b"", 1280, 800, str(tab_match.get("url") or ""), str(tab_match.get("title") or "")
     thumb: bytes | None = None
     seen_text: list[str] | None = None
-    ticking: set[str] = set()  # kinds of line that change on their own (clocks, countdowns, rotating ads)
+    ticking: set[str] = set()  # kinds of line not taken for an effect of this turn's action: `clocks_seen` and `moved_alone`
+    clocks_seen: set[str] = set()  # those that changed on their own two turns in a row (clocks, countdowns, rotating ads)
+    moved_alone: set[str] = set()  # those that did so in the latest turn: a clock, or a late effect of the action before
     tabs_before: set[str] | None = None  # tabs opened from this one before our last press
     openers: list[str] = []  # tabs we left by following our own press
     scrolls: dict[str, Any] = {}  # single scrolls in a row: how many, which way, turns, and the part of the page they covered
@@ -3541,7 +3543,11 @@ def run_live_cdp_goal(
                     # What was typed while the model was still answering is on the page already: compare with how it was before that
                     before = stream_before if stream_before and (stream_press or a.get("_streamed_chars")) else look()
                     # Nothing was done between these two looks, so whatever differs moves on its own
-                    ticking |= {_line_kind(x) for pair in _changed_lines(seen_text, before["text"], ticking) for x in pair if x}
+                    # (or came late from the last action, so once is not enough to ignore it for good)
+                    alone = {_line_kind(x) for pair in _changed_lines(seen_text, before["text"], clocks_seen) for x in pair if x}
+                    clocks_seen |= alone & moved_alone
+                    moved_alone = alone
+                    ticking = clocks_seen | moved_alone
                     world.acted(kind, str(((t["els"] or [None])[-1 if kind == "scroll_click" or t["picks"] else 0] or {}).get("name") or ""))
                     try:
                         outcome, sent = scroll(a) if kind == "scroll" else carry_out(a, kind, t, shown)

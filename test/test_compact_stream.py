@@ -457,6 +457,60 @@ class CompactParserTests(unittest.TestCase):
                 self.check(f'«note!"{fact}»{gap}«click_type!5,6,"hi",submit»',
                            {"action": "click_type", "x": 5, "y": 6, "text": "hi", "submit": True, "note": fact})
 
+    def test_a_command_after_a_note_may_leave_out_its_open_mark(self):
+        fact = "Remaining 13, target center at approximately (207,430)"
+        click = {"action": "click", "x": 207, "y": 430, "note": fact}
+        typed = {"action": "click_type", "x": 10, "y": 20, "text": "hi", "note": fact}
+        for gap in ("", "\n", " \n "):
+            for end in ("", "»"):
+                with self.subTest(gap=gap, end=end):
+                    self.check(f'«note!"{fact}"»{gap}click!207,430{end}', click)
+                    events = self.check(f'«note!"{fact}"»{gap}click_type!10,20,"hi"{end}', typed)
+                    self.assertEqual("".join(e[1] for e in events if e[0] == "text"), "hi")
+        for raw, want in (
+            ('scroll!down,5', {"action": "scroll", "direction": "down", "notches": 5, "amount": 5}),
+            ('double!1,2', {"action": "double_click", "x": 1, "y": 2}),
+            ('scroll_click![13]', {"action": "scroll_click", "id": 13}),
+            ('key!ctrl+f', {"action": "key", "combo": "ctrl+f", "name": "ctrl+f"}),
+            ('back!', {"action": "back"}),
+            ('done!"219 ms"', {"action": "done", "summary": "219 ms", "answer": "219 ms"}),
+            ('note!"b"»click!1,2', {"action": "click", "x": 1, "y": 2, "note": "a; b"}),
+            ('click!1,2 «click!3,4»', {"action": "click", "x": 1, "y": 2}),
+        ):
+            with self.subTest(raw=raw):
+                self.check(f'«note!"a"»{raw}', {"note": "a", **want})
+        self.assertIsNone(compact.parse_compact_action('«note!"a"»click!207,43', truncated=True))  # more digits may have been cut off
+        self.assertEqual(compact.parse_compact_action('«note!"a"»click!207,430»', truncated=True), {"action": "click", "x": 207, "y": 430, "note": "a"})
+
+    def test_a_command_without_its_open_mark_types_live(self):
+        r = compact.CompactStreamReader()
+        self.assertEqual(r.feed('«note!"a"»\nclick_ty'), [("event", {"action": "note", "note": "a"})])
+        self.assertEqual(r.feed('pe!10,20,"h'), [("type_start", {"action": "click_type", "x": 10, "y": 20}), ("text", "h")])
+        self.assertEqual(r.feed("i"), [("text", "i")])
+        self.assertEqual(r.feed('",submit»'), [("type_end", ""), ("event", {"action": "click_type", "x": 10, "y": 20, "text": "hi", "submit": True})])
+
+    def test_prose_is_no_command_without_an_open_mark(self):
+        for raw in ("click!1,2", "I will click!1,2 «", 'type!"hi"»'):  # nothing before it
+            with self.subTest(raw=raw):
+                self.assertIsNone(compact.parse_compact_action(raw))
+        for prose in ("Now I click!1,2", "Done! I clicked it", "Done! I clicked it»", "Wait! There is more", 'Type! I would type "hi"', "click!1,2 to hit it", "a click!1,2"):
+            with self.subTest(prose=prose):
+                raw = f'«note!"a"»{prose}'
+                self.assertIsNone(compact.parse_compact_action(raw))
+                self.assertEqual(compact.extract_compact_note(raw), "a")
+                events = self.check(f'{raw} «click!3,4»', {"action": "click", "x": 3, "y": 4, "note": "a"})
+                self.assertNotIn("type_start", [e[0] for e in events])
+        self.check('«note!"a"»Wait! «click!3,4»', {"action": "click", "x": 3, "y": 4, "note": "a"})
+
+    def test_nothing_after_the_action_is_a_second_command(self):
+        want = {"action": "click", "x": 1, "y": 2}
+        for raw, note in (('«click!1,2»', {}), ('«note!"a">click!1,2»', {"note": "a"}), ('«note!"a"»click!1,2»', {"note": "a"}), ('«click!1,2»«note!"a"»', {"note": "a"})):
+            for tail in ('click!3,4', '\ntype!"hi"»', ' click_type!3,4,"hi"', " Done! It worked"):
+                with self.subTest(raw=raw, tail=tail):
+                    events = self.check(raw + tail, {**want, **note})
+                    self.assertEqual([e[1]["action"] for e in events if e[0] == "event" and e[1]["action"] != "note"], ["click"])
+                    self.assertNotIn("type_start", [e[0] for e in events])
+
     def test_quoted_marks_in_a_text_do_not_end_it(self):
         for text in ("« oui » « non »", "«a»«b»", "« oui »\n« click here »", "»«"):
             with self.subTest(text=text):
@@ -531,6 +585,11 @@ class CompactParserTests(unittest.TestCase):
             for line in prompt.splitlines():
                 for example in line.split("«")[1:]:
                     self.assertIn("»", example)
+
+    def test_prompts_keep_the_state_of_the_screen_out_of_the_notes(self):
+        rule = "Facts for the answer only, never where things are on the screen or what you will do next"
+        for prompt in (compact.COMPACT_CDP_SYSTEM_PROMPT, compact.COMPACT_NATIVE_SYSTEM_PROMPT, cdp_live._LIVE_CUA_SYSTEM_PROMPT):
+            self.assertEqual(prompt.count(rule), 1)
 
     def test_prompts_ask_for_escaped_quotes(self):
         for prompt in (compact.COMPACT_CDP_SYSTEM_PROMPT, compact.COMPACT_NATIVE_SYSTEM_PROMPT):
@@ -625,6 +684,7 @@ class RetryTests(unittest.TestCase):
             ('«click_type!500,400,"hun"ter2', '«click_type!500,400,"<typed>'),
             ('«click_type!500,400,hunter2', '«click_type!500,400,<typed>'),
             ('«note!"typing hunter2"; type!"hunter2",enter', None),
+            ('«note!"typing hunter2"»type!"hunter2",enter', None),
             ('«click_type(500,400,"hunter2")', None),
             ('I will type "hunter2" there', None),
             ('{"action":"click_type","x":500,"y":400,"text":"hunter2","submit":true', '{"action":"click_type","x":500,"y":400,"text":"<typed>","submit":true'),

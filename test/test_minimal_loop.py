@@ -89,6 +89,64 @@ class Counted(H.Browser):
         self.assertEqual((res["ok"], res["status"]), (False, "no_change"), res)
 
 
+class MovesOnItsOwn(unittest.TestCase):
+    """What differs between the picture and the press was not done by that press: a clock, or the press before showing late."""
+
+    def changed(self, press, meanwhile, turns=5):
+        """Which clicks counted as having an effect. `press(cdp, n)` is what click n does, `meanwhile(cdp, n)` what happens while the model thinks."""
+        class Page(FakeCdp):
+            left, clock, note = 30, 100, ""
+
+            def page_text(self):
+                return ["Aim", f"Remaining{self.left}", f"{self.clock} s", self.note]
+
+            def quick_sig(self):
+                return (self.url, 0, 0, 0)
+
+            def load_state(self):
+                return (self.url, False, 1)
+
+            def dispatch_click(self, *a, **k):
+                super().dispatch_click(*a, **k)
+                press(self, len(self.at))
+
+        cdp = Page()
+
+        class Vlm(ScriptVlm):
+            def next_action(self, **k):
+                meanwhile(cdp, len(self.prompts) + 1)
+                return super().next_action(**k)
+
+        with mock.patch.object(L, "EFFECT_S", 0.2):
+            res = L.run_live_cdp_goal("Hit the targets", TAB, vlm_client=Vlm(*[{**CLICK, "x": 100 + 90 * n} for n in range(turns)]), cdp_client=cdp, max_steps=turns)
+        return [s["result"]["changed"] for s in res["steps"]]
+
+    def test_one_late_effect_does_not_hide_the_later_ones(self):
+        def press(cdp, n):
+            if n == 1:
+                cdp.note = "Hit"  # this shows at once, the count only after the next picture
+            else:
+                cdp.left -= 1
+
+        def meanwhile(cdp, n):
+            if n == 2:
+                cdp.left -= 1
+
+        self.assertEqual(self.changed(press, meanwhile), [True, False, True, True, True])
+
+    def test_a_clock_is_no_effect_from_the_first_turn_on(self):
+        def tick(cdp, n):
+            cdp.clock -= 1
+
+        self.assertEqual(self.changed(tick, tick), [False] * 5)
+
+    def test_a_clock_seen_twice_in_a_row_is_known_for_good(self):
+        def tick(cdp, n):
+            cdp.clock -= 1
+
+        self.assertEqual(self.changed(tick, lambda cdp, n: tick(cdp, n) if n <= 2 else None), [False] * 5)
+
+
 class Seeing(H.Browser):
     def test_signs_are_named_by_what_they_do_and_twins_are_both_listed(self):
         self.open("/guests")
