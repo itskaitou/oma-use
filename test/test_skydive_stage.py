@@ -45,8 +45,11 @@ def _headless_page(test: unittest.TestCase, td: str, url: str, *flags: str):
     if not browser:
         test.skipTest("needs chromium and PIL")
     env = {k: v for k, v in os.environ.items() if k not in ("WAYLAND_DISPLAY", "DISPLAY")}
+    # The browser ends with the test process even when that is killed: Chromium leaves the test's session and systemd scope,
+    # so nothing else would ever stop it
+    tied = ["setpriv", "--pdeathsig", "TERM"] if shutil.which("setpriv") else []
     proc = subprocess.Popen(
-        [browser, "--headless=new", f"--user-data-dir={td}/prof", "--remote-debugging-port=0",
+        [*tied, browser, "--headless=new", f"--user-data-dir={td}/prof", "--remote-debugging-port=0",
          "--no-first-run", "--window-size=900,700",
          # Without these a headless browser stops answering input after some 15 seconds
          "--disable-background-networking", "--disable-gpu-sandbox", "--disable-renderer-backgrounding", *flags, url],
