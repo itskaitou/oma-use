@@ -564,6 +564,7 @@ class NoAction(RuntimeError):
 
 
 ANSWER_MAX = 2000  # characters kept of what a run found out
+DRAIN_S = 0.5  # for a streamed reply to end after it said [DONE]
 
 
 class LiveCuaVlmClient:
@@ -618,6 +619,19 @@ class LiveCuaVlmClient:
             except Exception:
                 pass
             self._conn = None
+
+    def _finish_stream(self, conn: http.client.HTTPConnection, resp: http.client.HTTPResponse) -> None:
+        """Read what follows [DONE], so the connection can carry the next request. Never raises: the reply is complete and may
+        have been acted on already, so it must not be asked for again."""
+        if resp.will_close or conn.sock is None:
+            self.close()
+            return
+        try:
+            conn.sock.settimeout(DRAIN_S)
+            resp.read()
+            conn.sock.settimeout(self.timeout_s)
+        except Exception:
+            self.close()
 
     def abandon(self) -> None:
         """Let go of a call that another thread is still waiting for; this client is not used again."""
@@ -718,6 +732,7 @@ class LiveCuaVlmClient:
                         if on_delta is not None:
                             on_delta(tok)
                 total_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                self._finish_stream(conn, resp)
                 return "".join(parts), finish, total_ms, ttft_ms or total_ms
             except Exception as exc:
                 last_exc = exc
@@ -3290,6 +3305,7 @@ def run_live_cdp_goal(
                 more = {"zoom_bytes": zoomed[1]} if fresh.startswith("The second picture") else {}
                 fresh = ""
                 prompt = _live_prompt(goal, step, max_steps, page, steps, notes, tabs, *hints)
+                stream_before: dict[str, Any] | None = None  # the page before typing that began while the model was still answering
                 tell(on_phase, "thinking")
                 try:
                     a = ask_by_text(prompt) if text_only else {}
@@ -3305,7 +3321,7 @@ def run_live_cdp_goal(
                             _st_buf = ""
 
                             def _stream_type_start(prefix: dict[str, Any]) -> bool:
-                                nonlocal _st_els
+                                nonlocal _st_els, stream_before
                                 if stop.is_set() or cdp.is_hidden():
                                     return False
                                 pkind = "click_type" if prefix.get("x") is not None else "type"
@@ -3318,17 +3334,19 @@ def run_live_cdp_goal(
                                     return False
                                 if blocked({"action": pkind, "text": ""}, _st_els):
                                     return False
+                                if stream_before is None:
+                                    stream_before = look()
                                 if pkind == "click_type" and px is not None and py is not None:
                                     glide(float(px), float(py))
                                     act_now()
                                     cdp.dispatch_click(float(px), float(py))
                                     did("click", t_pre["name"], float(px), float(py))
-                                    for _ in range(8):
-                                        stop.wait(0.05)
+                                    for _ in range(14):  # a search button may open its field first
                                         if stop.is_set():
                                             return False
                                         if cdp.takes_text():
                                             break
+                                        stop.wait(0.03)
                                     else:
                                         return False
                                     if prefix.get("clear") is not False:
@@ -3466,7 +3484,8 @@ def run_live_cdp_goal(
                         missed = None
                     outcome = f"NO_CHANGE (not done: {kind}. Your press before it had just opened a new tab, and you are in it now)"
                 else:
-                    before = look()
+                    # What was typed while the model was still answering is on the page already: compare with how it was before that
+                    before = stream_before if stream_before and (a.get("_streamed_clicked") or a.get("_streamed_chars")) else look()
                     # Nothing was done between these two looks, so whatever differs moves on its own
                     ticking |= {_line_kind(x) for pair in _changed_lines(seen_text, before["text"], ticking) for x in pair if x}
                     world.acted(kind, str(((t["els"] or [None])[-1 if kind == "scroll_click" or t["picks"] else 0] or {}).get("name") or ""))

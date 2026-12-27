@@ -5,9 +5,11 @@ import io
 import json
 import os
 import sys
+import socket
 import threading
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib"))
 import oma_use_cdp_live as cdp_live  # noqa: E402
@@ -89,6 +91,88 @@ class _SseServer:
         self.srv.server_close()
 
 
+class _KeepAliveSseServer:
+    """HTTP/1.1 chunked SSE server that keeps connections open and counts them. The end of the reply comes a little after [DONE]."""
+
+    def __init__(self, replies: list[str], ends: bool = True) -> None:
+        self.connections = 0
+        self.requests = 0
+        self.over = threading.Event()
+        parent = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def setup(self):
+                parent.connections += 1
+                super().setup()
+
+            def log_message(self, *args):
+                pass
+
+            def chunk(self, data: bytes) -> None:
+                self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
+                self.wfile.flush()
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                reply = replies[parent.requests]
+                parent.requests += 1
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                for tok in (reply[:6], reply[6:]):
+                    self.chunk(f"data: {json.dumps({'choices': [{'delta': {'content': tok}, 'finish_reason': None}]})}\n\n".encode())
+                self.chunk(b"data: [DONE]\n\n")
+                if not ends:
+                    parent.over.wait(10)
+                    self.close_connection = True
+                    return
+                time.sleep(0.02)
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.srv.daemon_threads = True
+        self.url = f"http://127.0.0.1:{self.srv.server_port}/v1"
+
+    def __enter__(self):
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        return self
+
+    def __exit__(self, *exc):
+        self.over.set()
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+class KeepAliveTests(unittest.TestCase):
+    def test_streamed_turns_share_one_connection(self):
+        with _KeepAliveSseServer(["«click!100,200»", "«click!300,400»", "«click!500,600»"]) as srv:
+            vlm = cdp_live.LiveCuaVlmClient(srv.url, "m", compact=True, stream=True)
+            self.addCleanup(vlm.close)
+            conns = []
+            for x, y in ((100, 200), (300, 400), (500, 600)):
+                a = vlm.next_action("go", b"", 1000, 1000)
+                self.assertEqual((a["action"], a["x"], a["y"]), ("click", x, y))
+                conns.append(vlm._conn)
+                self.assertTrue(vlm._conn.sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY))
+                self.assertEqual(vlm._conn.sock.gettimeout(), vlm.timeout_s)
+            self.assertEqual(srv.connections, 1)
+            self.assertEqual(srv.requests, 3)  # nothing was asked twice
+            self.assertEqual(len(set(map(id, conns))), 1)
+
+    def test_a_reply_that_never_ends_is_not_asked_for_again(self):
+        with _KeepAliveSseServer(["«click!100,200»"], ends=False) as srv, mock.patch.object(cdp_live, "DRAIN_S", 0.05):
+            vlm = cdp_live.LiveCuaVlmClient(srv.url, "m", compact=True, stream=True, timeout_s=5)
+            t0 = time.monotonic()
+            self.assertEqual(vlm.next_action("go", b"", 1000, 1000)["x"], 100)
+            self.assertLess(time.monotonic() - t0, 2)
+            self.assertEqual(srv.requests, 1)
+            self.assertIsNone(vlm._conn)
+
+
 class CompactParserTests(unittest.TestCase):
     def test_parses_all_cdp_and_native_actions(self):
         cases = [
@@ -151,6 +235,15 @@ class StreamingCdpTests(unittest.TestCase):
                 self.submits = 0
                 self.clears = 0
 
+            def page_text(self):
+                return ["Compose", self.typed]
+
+            def quick_sig(self):
+                return (self.url, 0, len(self.typed), 0)
+
+            def load_state(self):
+                return (self.url, False, len(self.typed))
+
             def page_map(self):
                 return {"url": "https://example.com/", "title": "Compose", "vw": 1000, "vh": 800, "visible": [{"name": "Body", "role": "input", "x": 500, "y": 320, "w": 400, "h": 40}], "offscreen": []}
 
@@ -181,7 +274,9 @@ class StreamingCdpTests(unittest.TestCase):
                     events_log.append(("submit", "", time.monotonic()))
 
         cdp = StreamCdp()
-        with _SseServer(script, chunk_delay=0.03) as srv:
+        t0 = time.monotonic()
+        # Far longer than the whole run takes, so waiting either of them out shows
+        with _SseServer(script, chunk_delay=0.03) as srv, mock.patch.multiple(cdp_live, EFFECT_S=5.0, LINK_WAIT_S=5.0, SLOW_EFFECT_S=5.0):
             cfg = runner.VLMConfig(base_url=srv.url, model="m", live_compact_actions=True, live_stream_actions=True, live_thinking="none", live_step_thinking="none")
             res = cdp_live.run_live_cdp_goal(
                 "type hello streaming world",
@@ -190,6 +285,8 @@ class StreamingCdpTests(unittest.TestCase):
             )
             last_sse_ts = srv.chunk_times[4][1]  # timestamp of the closing `",submit»` token
         self.assertTrue(res["ok"], res)
+        self.assertIs(res["steps"][0]["result"]["changed"], True)
+        self.assertLess(time.monotonic() - t0, 4.0)
         self.assertEqual(cdp.clicks, 1)
         self.assertEqual(cdp.clears, 1)
         self.assertEqual(cdp.typed, "Hello streaming world")
