@@ -35,11 +35,11 @@ _KNOWN_ACTIONS = frozenset({
 COMPACT_CDP_SYSTEM_PROMPT = """You control one live browser tab to carry out the user's goal. Each turn you get the page (a picture, its controls, your last steps with what they really did, your notes) and reply with ONLY one compact command inside «...»:
 «click!X,Y»
 «scroll_click!ID»   a control listed under Offscreen
-«click_type!X,Y,"text"»   clicks the field and replaces its text; add ,submit to press Return
+«click_type!X,Y,"text",submit»   clicks the field, replaces its text and presses Return: use it for a search box. Leave out ,submit when Return should not be pressed
 «select!ID,"option"»   picks a choice of a [list] (or «select!X,Y,"option"»). If the wanted choice is not there, never pick another: use «cannot!"..."»
 «scroll!down,5»   up|down and notches 1..12; add ,X,Y for an inner panel; «scroll!down,end» goes all the way; «scroll!"Reviews"» jumps to a listed heading
-«read_text!»   reads ~3500 chars from here down (again goes on); «read_text!"Ingredients"» starts at that heading
-«zoom!X,Y»   full-size crop on next turn for small print or prices
+«read_text!»   the exact page text from here down, ~3500 chars (again goes on): for code, commands, tables or long details; «read_text!"Ingredients"» starts at that heading
+«zoom!X,Y»   that part at full size on your next turn: for small print, code, flags, prices or digits you cannot read for sure
 «key!Escape»
 «back!»
 «navigate!"https://..."»
@@ -47,15 +47,16 @@ COMPACT_CDP_SYSTEM_PROMPT = """You control one live browser tab to carry out the
 «wait!2»
 «done!"the full answer"»
 «cannot!"what is missing"»
-You forget a page once you scroll or leave it; only your notes stay. When there is a new fact on screen that the goal asks about or sets a condition on (item, rating, price, time, date...), prefix the command with note!"..." and >:
+You forget a page once you scroll or leave it; only your notes stay. So whenever the screen shows a new fact the goal asks about or sets a condition on (item, rating, price, year, date...), ALWAYS put note!"..."> before the command, whatever it is (scroll, click, click_type, navigate...), and above all before you scroll, search or leave the page:
 «note!"Oak Cabin: 4.7 stars, $120, 2 beds">scroll!down,5»
+«note!"Oak Cabin: built 1967">click_type!400,50,"Pine Lodge",submit»
 Rules:
-- Output ONLY the «...» command. No prose, no markdown fences.
+- Output ONLY the «...» command. No prose, no markdown fences. Always end it with », never with >: a > only follows a note.
 - Inside quoted text, write a double quote as \\" and a new line as \\n: "the \\"10x\\" plan".
 - x and y run from 0 to 1000 across the picture. Take them from UI when listed there, as plain numbers without parentheses: «click!500,300».
 - Do exactly what was asked and no more. A single-step request is done after one step that worked.
 - Before a final submit or action button, and before done, verify every field and condition the goal asks for. If one was skipped, go to it first: «scroll_click!ID» for a control under Offscreen, or scroll back.
-- Before done, check every part of the goal against your notes and what you see. Copy names and numbers exactly as shown; never add a detail you did not read.
+- Before done, check every part of the goal against your notes and what you see. Copy names, numbers and code exactly as shown, never guess at blurry characters (zoom or read_text first), and never add a detail you did not read.
 - If the goal asks for information, done must contain all of it, under 120 words. Otherwise say what is now on screen.
 - If something tried did not help or hit another control, try something different. If it cannot be done here, use cannot.
 - Never answer a "prove you are human" check."""
@@ -87,10 +88,10 @@ COMPACT_NATIVE_SYSTEM_PROMPT = """You control one Linux app window to carry out 
 «wait!1»
 «done!"the full answer, or what is now on screen"»
 «cannot!"what is missing"»
-What you scrolled past or closed is forgotten; only your notes stay. Prefix with note!"..."> when there is a new fact to keep:
+What you scrolled past or closed is forgotten; only your notes stay. When there is a new fact to keep, ALWAYS put note!"..."> before the command, whatever it is:
 «note!"Invoice #42: $180">click!120,340,"Downloads"»
 Rules:
-- Output ONLY the «...» command. No prose, no markdown fences.
+- Output ONLY the «...» command. No prose, no markdown fences. Always end it with », never with >: a > only follows a note.
 - Inside quoted text, write a double quote as \\" and a new line as \\n: "the \\"10x\\" plan".
 - x and y run from 0 to 1000 across the picture, at the middle of what you mean. Take them from UI when listed there.
 - Do exactly what was asked and no more.
@@ -142,9 +143,20 @@ _FLAGS = ("submit", "enter", "return", "clear", "noclear", "keep")
 _SCROLL_WORDS = ("up", "down", "end", "to_end", "bottom", "top", "little", "lot")
 _TAKES_NUMBERS = frozenset({"click", "double_click", "right_click", "scroll_click", "select", "scroll"})
 _TAKES_NAME = frozenset({"click_type", "type", "select"})  # a control's quoted name may follow the quoted text
+_NO_ARGS = frozenset({"back", "read_text", "scroll", "wait", "need_vision"})  # complete without any
 _NAME_MAX = 120  # a longer quoted run after `",` is prose, and typing must not wait for it
 _QUOTED_NAME = re.compile(r'"(?:\\.|[^"\\\n])*"')
 _NUMBER_SO_FAR = re.compile(r"\(?\s*-?\d*\.?\d*\s*\)?")
+
+
+def _command_follows(buf: str) -> bool | None:
+    """Whether `buf` starts with the name of a known command and its `!`. None: more is needed to tell."""
+    word, bang, _ = buf.partition("!")
+    word = word.strip().lower()
+    names = (*_KNOWN_ACTIONS, *_ACTION_ALIASES)
+    if bang:
+        return word in names
+    return None if any(n.startswith(word) for n in names) else False
 
 
 def _quote_closes(kind: str, buf: str) -> bool | None:
@@ -157,6 +169,8 @@ def _quote_closes(kind: str, buf: str) -> bool | None:
             return None
         if buf[i] in "»>":
             return True
+        if buf[i] == ";" and kind == "note":  # «note!"..."; scroll!down,4»
+            return _command_follows(buf[i + 1:])
         if buf[i] != ",":
             return False
         i += 1
@@ -386,6 +400,7 @@ class CompactStreamReader:
 
     Models forget to escape quotes inside a string, so an unescaped `"` ends it only when the rest of the
     command follows (see _quote_closes). Until that is clear, it and what comes after it are held back.
+    They also forget the `"` before a `»`: that ends the string when the next command opens right after it.
 
     Ignores `<think>...</think>` blocks even when split across token boundaries.
     """
@@ -478,6 +493,8 @@ class CompactStreamReader:
         held, self._held = self._held, ""
         if closes:
             self._close_string()
+            if held[0] == "»":
+                self._take("»")
         else:
             self._add(held[0])
         for c in held[1:]:
@@ -491,8 +508,10 @@ class CompactStreamReader:
                 closes = _quote_closes(kind, self._held)
                 if closes is not None:
                     self._release(closes)
-            elif not c.isspace():
-                self._release(False)  # text went on after a `»`, so it was part of it
+            elif rest := self._held[1:].lstrip():  # text that goes on after a `»` makes it part of the text; a new command does not
+                closes = _command_follows(rest[1:]) if rest[0] == "«" else False
+                if closes is not None:
+                    self._release(closes)
         elif not self._escape and c in '"»':
             self._held = c
         else:
@@ -500,16 +519,23 @@ class CompactStreamReader:
             if ch:
                 self._add(ch)
 
-    def _end_of_reply(self) -> None:
-        """Nothing more comes: a string still open ends at the reply's last `»`. Without one the reply was cut off."""
+    def _end_of_reply(self, truncated: bool = False) -> None:
+        """Nothing more comes. Models sometimes leave out the last `»`, or the `"` before it: a reply that ended by itself is
+        closed here. One that was cut off (`truncated`), or that stops inside a string, stays unfinished."""
         self._out = []
         while self._held:
-            if self._held[0] == "»":
-                self._held = ""
-                self._close_string()
-                self._take("»")
-            else:
+            if truncated:
                 self._release(False)
+            elif self._held[0] == "»":
+                self._release(not self._held[1:].strip())
+            else:  # `"` or `",submit` closes the string; after `",` more was to come
+                kind = _ACTION_ALIASES.get(self._name.lower(), self._name.lower())
+                self._release(not self._held.rstrip().endswith(",") and _quote_closes(kind, self._held + "»") is True)
+        if self._state == "args" and not truncated:
+            self._flush_word()
+            if self._args or _ACTION_ALIASES.get(self._name.lower(), self._name.lower()) in _NO_ARGS:
+                self._finish_event()
+                self._state = "outside"
 
     def _take(self, c: str) -> None:
         st = self._state
@@ -563,7 +589,7 @@ class CompactStreamReader:
                     self._state = "quoted"
             elif c == ",":
                 self._flush_word()
-            elif c == ">":
+            elif c == ">" or (c == ";" and self._args and not self._word.strip() and self._name.lower() == "note"):
                 self._finish_event()
                 self._state = "name"
             elif c == "»":
@@ -575,11 +601,26 @@ class CompactStreamReader:
 
         self._take_in_string(c)  # quoted | typed
 
-    def result(self) -> dict[str, Any] | None:
-        """Combine parsed events (attaching any `note` prefix to the primary action). Call it when the reply is over."""
-        self._end_of_reply()
+    def result(self, truncated: bool = False) -> dict[str, Any] | None:
+        """Combine parsed events (attaching any `note` prefix to the primary action). Call it when the reply is over;
+        `truncated` says that it hit the token limit, so a command without its `»` is not taken."""
+        self._end_of_reply(truncated)
         if not self._events:
             return None
+        note, primary = self._note_and_primary()
+        if primary is None:
+            return None
+        if note and not primary.get("note"):
+            primary["note"] = note
+        return primary
+
+    def only_note(self, truncated: bool = False) -> str:
+        """The note of a finished reply that has no action to go with it, else "". A note that was cut off does not count."""
+        self._end_of_reply(truncated)
+        note, primary = self._note_and_primary()
+        return note if primary is None else ""
+
+    def _note_and_primary(self) -> tuple[str, dict[str, Any] | None]:
         note = ""
         primary: dict[str, Any] | None = None
         for ev in self._events:
@@ -588,15 +629,11 @@ class CompactStreamReader:
                     note = (note + "; " + ev["note"]).strip("; ") if note else str(ev["note"])
             elif primary is None:
                 primary = dict(ev)
-        if primary is None:
-            return None
-        if note and not primary.get("note"):
-            primary["note"] = note
-        return primary
+        return note, primary
 
 
-def parse_compact_action(txt: str) -> dict[str, Any] | None:
-    """Parse a complete compact `«...»` (or `<<...>>` fallback) reply into an action dict."""
+def _read_reply(txt: str) -> CompactStreamReader | None:
+    """A reader that was fed the whole reply, or None when there is no compact command in it."""
     if not txt:
         return None
     clean = re.sub(r"<think>.*?</think>", "", txt, flags=re.S | re.I).strip()
@@ -606,4 +643,16 @@ def parse_compact_action(txt: str) -> dict[str, Any] | None:
         return None
     reader = CompactStreamReader()
     reader.feed(clean)
-    return reader.result()
+    return reader
+
+
+def parse_compact_action(txt: str, truncated: bool = False) -> dict[str, Any] | None:
+    """Parse a compact `«...»` (or `<<...>>` fallback) reply into an action dict. `truncated`: it hit the token limit."""
+    reader = _read_reply(txt)
+    return reader.result(truncated) if reader is not None else None
+
+
+def extract_compact_note(txt: str, truncated: bool = False) -> str:
+    """The note of a reply that is `«note!"..."»` or `«note!"...">` without any action, else ""."""
+    reader = _read_reply(txt)
+    return reader.only_note(truncated) if reader is not None else ""

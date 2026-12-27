@@ -37,8 +37,9 @@ def _jpeg(seed: int) -> bytes:
 class _SseServer:
     """Loopback OpenAI-compatible SSE server that drips chunks on cue."""
 
-    def __init__(self, script: list[list[str]], chunk_delay: float = 0.015) -> None:
+    def __init__(self, script: list[list[str]], chunk_delay: float = 0.015, ends: tuple[str, ...] = ()) -> None:
         self.script = list(script)
+        self.ends = list(ends)  # finish_reason of each reply; "stop" once they run out
         self.chunk_delay = chunk_delay
         self.bodies: list[dict] = []
         self.chunk_times: list[tuple[str, float]] = []
@@ -54,6 +55,7 @@ class _SseServer:
                 body = json.loads(raw.decode("utf-8"))
                 parent.bodies.append(body)
                 chunks = parent.script.pop(0) if parent.script else ['«done!"ok"»']
+                end = parent.ends.pop(0) if parent.ends else "stop"
                 if body.get("stream"):
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
@@ -66,11 +68,11 @@ class _SseServer:
                         self.wfile.flush()
                         if parent.chunk_delay:
                             time.sleep(parent.chunk_delay)
-                    end_ev = {"choices": [{"delta": {}, "finish_reason": "stop"}]}
+                    end_ev = {"choices": [{"delta": {}, "finish_reason": end}]}
                     self.wfile.write(f"data: {json.dumps(end_ev)}\n\ndata: [DONE]\n\n".encode("utf-8"))
                     self.wfile.flush()
                 else:
-                    out = {"choices": [{"message": {"content": "".join(chunks)}, "finish_reason": "stop"}]}
+                    out = {"choices": [{"message": {"content": "".join(chunks)}, "finish_reason": end}]}
                     data = json.dumps(out).encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
@@ -395,14 +397,255 @@ class CompactParserTests(unittest.TestCase):
         self.assertEqual(sent, prose)  # a quote that never closes does not hold typing up for good
 
     def test_a_reply_cut_off_inside_a_string_is_no_action(self):
-        for raw in ('«click_type!500,400,"The new "', '«click_type!500,400,"The new "10x', '«done!"Rated "good", ', '«done!"All'):
+        for raw in ('«click_type!500,400,"The new "10x', '«done!"Rated "good", ', '«done!"All', '«note!"x">done!"All', '«note!"x"', '«done!', '«select!7,"Large","Si'):
+            for truncated in (False, True):
+                with self.subTest(raw=raw, truncated=truncated):
+                    self.assertIsNone(compact.parse_compact_action(raw, truncated=truncated))
+        self.assertEqual(compact.parse_compact_action('«done!"All set»\n')["answer"], "All set")
+
+    NO_END = [
+        ('«done!"all 6 facts"', {"action": "done", "summary": "all 6 facts", "answer": "all 6 facts"}),
+        ('«done!"all 6 facts" \n', {"action": "done", "summary": "all 6 facts", "answer": "all 6 facts"}),
+        ('«done!"It is "fast""', {"action": "done", "summary": 'It is "fast"', "answer": 'It is "fast"'}),
+        ('«note!"x">done!"y"', {"action": "done", "summary": "y", "answer": "y", "note": "x"}),
+        ('«click!500,300', {"action": "click", "x": 500, "y": 300}),
+        ('«click!500,300,"Save"', {"action": "click", "x": 500, "y": 300, "control": "Save"}),
+        ('«note!"x">scroll!down,5\n', {"action": "scroll", "direction": "down", "notches": 5, "amount": 5, "note": "x"}),
+        ('«click_type!375,48,"QUIC",submit', {"action": "click_type", "x": 375, "y": 48, "text": "QUIC", "submit": True}),
+        ('«click_type!375,48,"QUIC"  ', {"action": "click_type", "x": 375, "y": 48, "text": "QUIC"}),
+        ('«select!7,"Large","Size"', {"action": "select", "id": 7, "option": "Large", "text": "Large", "control": "Size"}),
+        ('«back!', {"action": "back"}),
+    ]
+
+    def test_a_finished_reply_may_leave_out_the_end_mark(self):
+        for raw, want in self.NO_END:
+            with self.subTest(raw=raw):
+                self.assertEqual(compact.parse_compact_action(raw), want)
+                self.assertEqual(cdp_live._read_action(raw), want)
+                for size in (1, 3, len(raw)):
+                    r = compact.CompactStreamReader()
+                    for i in range(0, len(raw), size):
+                        r.feed(raw[i:i + size])
+                    self.assertEqual(r.result(), want)
+
+    def test_a_truncated_reply_without_the_end_mark_is_no_action(self):
+        for raw, _ in self.NO_END:
+            with self.subTest(raw=raw):
+                self.assertIsNone(compact.parse_compact_action(raw, truncated=True))
+                self.assertIsNone(cdp_live._read_action(raw, truncated=True))
+                r = compact.CompactStreamReader()
+                r.feed(raw)
+                self.assertIsNone(r.result(truncated=True))
+        self.assertEqual(compact.parse_compact_action('«click!500,300»', truncated=True), {"action": "click", "x": 500, "y": 300})
+        self.assertIsNone(compact.parse_compact_action('«type!"« oui »', truncated=True))  # that » may be part of the text
+
+    def check(self, raw, want):
+        """The same action from the whole reply and from the stream, however it is cut up. Returns the events of the last way."""
+        self.assertEqual(compact.parse_compact_action(raw), want)
+        for size in (1, 2, 3, 7, len(raw)):
+            r = compact.CompactStreamReader()
+            events = [e for i in range(0, len(raw), size) for e in r.feed(raw[i:i + size])]
+            self.assertEqual(r.result(), want)
+        return events
+
+    def test_a_note_without_its_quote_ends_where_the_next_command_opens(self):
+        fact = "Fact 4: QUIC version 1 standardized by IETF in May 2021 as RFC 9000 (supported by RFC 8999, 9001, 9002)"
+        for gap in ("", "\n", " \n "):
+            with self.subTest(gap=gap):
+                self.check(f'«note!"{fact}»{gap}«done!"1) Aim Trainer: 219 ms"»',
+                           {"action": "done", "summary": "1) Aim Trainer: 219 ms", "answer": "1) Aim Trainer: 219 ms", "note": fact})
+                self.check(f'«note!"{fact}»{gap}«click_type!5,6,"hi",submit»',
+                           {"action": "click_type", "x": 5, "y": 6, "text": "hi", "submit": True, "note": fact})
+
+    def test_quoted_marks_in_a_text_do_not_end_it(self):
+        for text in ("« oui » « non »", "«a»«b»", "« oui »\n« click here »", "»«"):
+            with self.subTest(text=text):
+                events = self.check(f'«click_type!5,6,"{text}",submit»', {"action": "click_type", "x": 5, "y": 6, "text": text, "submit": True})
+                self.assertEqual("".join(e[1] for e in events if e[0] == "text"), text)
+        for raw in ('«note!"a»«', '«note!"a»«don', '«note!"a»«done'):
             with self.subTest(raw=raw):
                 self.assertIsNone(compact.parse_compact_action(raw))
-        self.assertEqual(compact.parse_compact_action('«done!"All set»\n')["answer"], "All set")
+                self.assertIsNone(compact.parse_compact_action(raw, truncated=True))
+
+    def test_a_note_without_an_action_is_no_action_but_is_not_lost(self):
+        for raw, note in (
+            ('«note!"CMU founded 1900"»', "CMU founded 1900"),
+            ('«note!"flags: --spec dflash2">', "flags: --spec dflash2"),
+            ('«note!"the "Pro" costs $5"»', 'the "Pro" costs $5'),
+            ('«note!"a"»\n«note!"b"»', "a; b"),
+            ('<think>«note!"no"»</think><<note!"yes">>', "yes"),
+        ):
+            for truncated in (False, True):  # the note itself is complete either way
+                with self.subTest(raw=raw, truncated=truncated):
+                    self.assertIsNone(compact.parse_compact_action(raw, truncated=truncated))
+                    self.assertEqual(compact.extract_compact_note(raw, truncated=truncated), note)
+        for size in (1, 3, 50):
+            r = compact.CompactStreamReader()
+            raw = '«note!"CMU founded 1900"»'
+            for i in range(0, len(raw), size):
+                r.feed(raw[i:i + size])
+            self.assertIsNone(r.result())
+            self.assertEqual(r.only_note(), "CMU founded 1900")
+
+    def test_only_a_finished_note_without_an_action_counts(self):
+        self.assertEqual(compact.extract_compact_note('«note!"CMU founded 1900"'), "CMU founded 1900")
+        for raw in ('«note!"CMU founded 1900"', '«note!"CMU founded 1900', '«note!"CMU founded 1900»'):
+            with self.subTest(raw=raw):
+                self.assertEqual(compact.extract_compact_note(raw, truncated=True), "")
+        for raw in ("", "no idea", '«note!"CMU fou', '«note!""»', '«note!"x">scroll!down,5»', '«click!500,300»'):
+            with self.subTest(raw=raw):
+                self.assertEqual(compact.extract_compact_note(raw), "")
+
+    def test_a_semicolon_may_follow_a_note(self):
+        fact = "QUIC infobox RFCs: 9000, 8999, 9001, 9002 — need to confirm which standardized QUIC version 1 (likely RFC 9000)"
+        scroll = {"action": "scroll", "direction": "down", "notches": 4, "amount": 4}
+        for gap in ("; ", ";", " ;\n"):
+            with self.subTest(gap=gap):
+                self.check(f'«note!"{fact}"{gap}scroll!down,4»', {**scroll, "note": fact})
+        self.check('«note!"a; b"; click_type!5,6,"c; d",submit»', {"action": "click_type", "x": 5, "y": 6, "text": "c; d", "submit": True, "note": "a; b"})
+
+    def test_a_semicolon_inside_a_text_stays_there(self):
+        scroll = {"action": "scroll", "direction": "down", "notches": 4, "amount": 4}
+        for raw, want in (
+            ('«note!"a; b">scroll!down,4»', {**scroll, "note": "a; b"}),
+            ('«note!"a; scroll!up,2">scroll!down,4»', {**scroll, "note": "a; scroll!up,2"}),
+            ('«note!"the "Pro"; costs $5">scroll!down,4»', {**scroll, "note": 'the "Pro"; costs $5'}),
+            ('«note!a; b>scroll!down,4»', {**scroll, "note": "a; b"}),
+            ('«click_type!10,20,"if (x) { ok = true; }"»', {"action": "click_type", "x": 10, "y": 20, "text": "if (x) { ok = true; }"}),
+            ('«click_type!10,20,"say "a"; scroll!down,4"»', {"action": "click_type", "x": 10, "y": 20, "text": 'say "a"; scroll!down,4'}),
+            ('«type!"echo "a"; key!b",enter»', {"action": "type", "text": 'echo "a"; key!b', "enter": True}),
+            ('«done!"a; b"»', {"action": "done", "summary": "a; b", "answer": "a; b"}),
+            ('«done!"it says "a"; click!b"»', {"action": "done", "summary": 'it says "a"; click!b', "answer": 'it says "a"; click!b'}),
+        ):
+            with self.subTest(raw=raw):
+                self.check(raw, want)
+
+    def test_json_that_quotes_an_open_mark_stays_json(self):
+        raw = '{"action":"done","summary":"The button says «Click! now"}'
+        self.assertEqual(cdp_live._read_action(raw), json.loads(raw))
+
+    def test_prompts_ask_for_the_end_mark_and_notes(self):
+        for prompt in (compact.COMPACT_CDP_SYSTEM_PROMPT, compact.COMPACT_NATIVE_SYSTEM_PROMPT):
+            self.assertIn("Always end it with », never with >", prompt)
+            self.assertIn('ALWAYS put note!"..."> before the command', prompt)
+            for line in prompt.splitlines():
+                for example in line.split("«")[1:]:
+                    self.assertIn("»", example)
 
     def test_prompts_ask_for_escaped_quotes(self):
         for prompt in (compact.COMPACT_CDP_SYSTEM_PROMPT, compact.COMPACT_NATIVE_SYSTEM_PROMPT):
             self.assertIn('write a double quote as \\" and a new line as \\n', prompt)
+
+
+class RetryTests(unittest.TestCase):
+    def ask(self, replies, ends=(), stream=True, compact_mode=True):
+        """(action or the NoAction raised, requests made, lines logged)"""
+        logs = []
+        with _SseServer([[r] for r in replies], chunk_delay=0, ends=ends) as srv, mock.patch.object(cdp_live, "_append_live_log", logs.append):
+            vlm = cdp_live.LiveCuaVlmClient(srv.url, "m", compact=compact_mode, stream=stream)
+            try:
+                # With the callbacks the stream reader parses the reply, as in a real run
+                got = vlm.next_action("go", b"", 1000, 1000, on_type_start=lambda a: False, on_text_chunk=lambda t: False)
+            except cdp_live.NoAction as exc:
+                got = exc
+            finally:
+                vlm.close()
+        return got, srv.bodies, logs
+
+    def test_a_finished_reply_without_the_end_mark_is_not_asked_again(self):
+        for stream in (True, False):
+            for raw, want in CompactParserTests.NO_END:
+                with self.subTest(raw=raw, stream=stream):
+                    got, bodies, logs = self.ask([raw], stream=stream)
+                    self.assertEqual({k: got.get(k) for k in want}, want)
+                    self.assertEqual((len(bodies), logs), (1, []))
+
+    def test_a_truncated_reply_is_asked_again(self):
+        for stream in (True, False):
+            for raw in ('«click!500,30', '«click_type!375,48,"QUIC",submit', '«click_type!375,48,"QU', '«done!"all 6 facts"', '«done!"all 6'):
+                with self.subTest(raw=raw, stream=stream):
+                    got, bodies, logs = self.ask([raw, "«click!700,800»"], ends=("length",), stream=stream)
+                    self.assertEqual((got["action"], got["x"], got["y"]), ("click", 700, 800))
+                    self.assertEqual(len(bodies), 2)
+                    self.assertIn("cut off", bodies[1]["messages"][-1]["content"])
+                    shown = raw.replace('"QUIC"', '"<typed>"').replace('"QU', '"<typed>')
+                    self.assertEqual(logs, [f"VLM_RETRY compact=True ended=length cut=False raw={shown!r}"])
+
+    def test_a_note_without_an_action_is_kept_for_the_retried_one(self):
+        cmu = "CMU founded 1900"
+        for stream in (True, False):
+            for first, second, note in (
+                (f'«note!"{cmu}"»', '«click_type!375,48,"QUIC",submit»', cmu),
+                (f'«note!"{cmu}">', '«click_type!375,48,"QUIC",submit»', cmu),
+                (f'«note!"{cmu}"»', '«note!"QUIC is next">click_type!375,48,"QUIC",submit»', f"{cmu}; QUIC is next"),
+                (f'«note!"{cmu}"»', f'«note!"{cmu}">click_type!375,48,"QUIC",submit»', cmu),
+                (f'«note!"{cmu}"»', f'«note!"{cmu}, in May">click_type!375,48,"QUIC",submit»', f"{cmu}, in May"),
+                (f'«note!"{cmu}"»', '{"action":"click_type","x":375,"y":48,"text":"QUIC","submit":true}', cmu),
+            ):
+                with self.subTest(first=first, second=second, stream=stream):
+                    got, bodies, logs = self.ask([first, second], stream=stream)
+                    self.assertEqual((got["action"], got["x"], got["y"], got["text"], got["submit"]), ("click_type", 375, 48, "QUIC", True))
+                    self.assertEqual(got["note"], note)
+                    self.assertEqual((len(bodies), len(logs)), (2, 1))
+                    self.assertTrue(bodies[1]["messages"][-1]["content"].startswith("Your note was saved. Now output ONLY the next action command"))
+
+    def test_a_note_that_was_cut_off_is_not_kept(self):
+        for stream in (True, False):
+            for raw in ('«note!"CMU founded 19', '«note!"CMU founded 1900"'):
+                with self.subTest(raw=raw, stream=stream):
+                    got, bodies, _ = self.ask([raw, "«click!700,800»"], ends=("length",), stream=stream)
+                    self.assertEqual((got["action"], got.get("note")), ("click", None))
+                    self.assertNotIn("note was saved", bodies[1]["messages"][-1]["content"])
+
+    def test_a_second_truncated_reply_is_no_action_either(self):
+        got, bodies, _ = self.ask(["«click!500,30", "«click!500,30"], ends=("length", "length"))
+        self.assertIsInstance(got, cdp_live.NoAction)
+        self.assertEqual(len(bodies), 2)
+
+    def test_a_cut_answer_is_kept_when_the_retry_gives_none(self):
+        got, bodies, logs = self.ask(['«done!"all 6 facts"» and', "no idea"], ends=("length",))
+        self.assertEqual((got["action"], got["answer"], len(bodies)), ("done", "all 6 facts", 2))
+        self.assertIn("cut=True", logs[0])
+
+    def test_the_retry_log_has_no_secrets(self):
+        key = "sk-" + "a1B2c3D4" * 4
+        for compact_mode in (True, False):
+            with self.subTest(compact=compact_mode):
+                _, _, logs = self.ask([f"The password is hunter2 and the key {key} " + "x " * 200, '«done!"ok"»'], compact_mode=compact_mode)
+                self.assertEqual(len(logs), 1)
+                self.assertTrue(logs[0].startswith(f"VLM_RETRY compact={compact_mode} ended=stop cut=False raw="), logs[0])
+                self.assertIn("<secret>", logs[0])
+                self.assertNotIn("hunter2", logs[0])
+                self.assertNotIn(key[:12], logs[0])
+                self.assertLess(len(logs[0]), 260)
+
+    def test_the_retry_log_never_has_what_was_to_be_typed(self):
+        for raw, shown in (
+            ('«click_type!500,400,"hunter2",submit', '«click_type!500,400,"<typed>",submit'),
+            ('«click_type!500,400,"hun"ter2', '«click_type!500,400,"<typed>'),
+            ('«click_type!500,400,hunter2', '«click_type!500,400,<typed>'),
+            ('«note!"typing hunter2"; type!"hunter2",enter', None),
+            ('«click_type(500,400,"hunter2")', None),
+            ('I will type "hunter2" there', None),
+            ('{"action":"click_type","x":500,"y":400,"text":"hunter2","submit":true', '{"action":"click_type","x":500,"y":400,"text":"<typed>","submit":true'),
+            ('{"note":"it is hunter2","action":"type","text":"hun"ter2","why":"log in with hunter2"', None),
+            ("{'text': 'hunter2', 'x': 5", None),
+            ("<function=type <parameter=text>hunter2", None),
+            ("<parameter=text>hunter2</parameter>", None),
+            ("text: hunter2", None),
+        ):
+            for compact_mode in (True, False):
+                with self.subTest(raw=raw, compact=compact_mode):
+                    got, _, logs = self.ask([raw, raw], ends=("length", "length"), compact_mode=compact_mode)
+                    if isinstance(got, cdp_live.NoAction):  # its message is logged as well
+                        logs.append(str(got))
+                    for line in logs:
+                        self.assertNotRegex(line, "hunter2|ter2|hun\\b")
+                    if compact_mode:
+                        self.assertEqual(len(logs), 2, logs)
+                        self.assertIn(repr(shown) if shown else "<typed>", logs[0])
+        self.assertEqual(cdp_live._loggable_reply('{"action":"type","text":"1234"'), '{"action":"type","text":"<typed>"')
+        self.assertEqual(cdp_live._loggable_reply('«note!"x"; scroll!down'), '«note!"x"; scroll!down')
 
 
 class StreamingCdpTests(unittest.TestCase):

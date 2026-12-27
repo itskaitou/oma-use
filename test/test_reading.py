@@ -151,7 +151,7 @@ class Reading(H.Browser):
         self.assertEqual(given[2], given[3])
         self.assertIn("read_text (read): read ", vlm.prompts[3])
         _, vlm = self.go("list the parts", {**READ, "to": "Nowhere"}, DONE, path="/recipe")
-        self.assertIn("NO_CHANGE (there is no heading 'Nowhere'", vlm.prompts[1])
+        self.assertIn("NO_CHANGE (there is no heading 'Nowhere'; read_text with no heading reads from here down)", vlm.prompts[1])
 
     def test_the_same_text_is_not_given_twice(self):
         res, vlm = self.go("list the parts", READ, READ, DONE, path="/dialog")

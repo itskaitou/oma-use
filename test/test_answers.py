@@ -103,6 +103,25 @@ class Prose(unittest.TestCase):
         self.assertIsInstance(self.ask(PROSE, PROSE)[0], L.NoAction)
 
 
+class LongGoal(unittest.TestCase):
+    def test_the_checks_see_every_part_of_a_long_goal(self):
+        goal = "Find these six facts. " + " ".join(f"{n}) the full name, version and release date of project number {n}, only if it is still maintained in this year;" for n in range(1, 7)) + " Report ALL SIX."
+        self.assertGreater(len(goal), 600)
+        asked = []
+
+        def chat(client, body):
+            content = body["messages"][0]["content"]
+            asked.append(content if isinstance(content, str) else content[0]["text"])
+            return {"choices": [{"message": {"content": '{"asked":"six facts","missing":"none","carried_out":true}'}}]}, 1.0
+        with mock.patch.object(L.LiveCuaVlmClient, "_post_chat", chat):
+            vlm = L.LiveCuaVlmClient("http://127.0.0.1:9", "m")
+            self.assertEqual(vlm.still_missing(goal, "1) ... 6)", "s", "p", "t", b"x"), (True, ""))
+            self.assertTrue(vlm.carried_out(goal, "clicked"))
+        for prompt in asked:
+            self.assertIn(f'"{goal}"', prompt)
+        self.assertEqual(len(asked), 2)
+
+
 class InBrowser(H.Browser):
     def test_the_result_has_the_whole_answer(self):
         res, _ = self.go("which films", {"action": "done", "summary": ANSWER})
