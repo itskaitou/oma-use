@@ -1437,6 +1437,8 @@ def save_raw_frame(
         # Wayland little-endian XRGB8888 / ARGB8888 is BGRX in memory; XBGR8888 / ABGR8888 is RGBX.
         raw_mode = "RGBX" if shm_format in (DRM_FORMAT_XBGR8888, DRM_FORMAT_ABGR8888) else "BGRX"
         img = Image.frombuffer("RGB", (width, height), raw, "raw", raw_mode, stride, 1)
+        if img.mode != "RGB":  # Pillow keeps RGBX as it is, and PNG cannot store that
+            img = img.convert("RGB")
         if scale_width and img.width > scale_width:
             nh = max(1, int(round(img.height * (scale_width / img.width))))
             img = img.resize((scale_width, nh), Image.Resampling.BILINEAR)
@@ -1500,13 +1502,13 @@ class WaylandCaptureRing:
         self,
         sock_path: str,
         env: dict[str, str] | None = None,
-        max_frames: int = 8,
+        max_frames: int = 1,
         diff_threshold: float = 0.002,
         timeout_s: float = 0.35,
     ) -> None:
         self.sock_path = sock_path
         self.env = dict(env or {})
-        self.max_frames = max(2, max_frames)
+        self.max_frames = max(1, max_frames)  # only the newest is ever read, and a 4K frame is 33 MB
         self.diff_threshold = diff_threshold
         self.timeout_s = timeout_s
         self._lock = threading.RLock()
@@ -2112,6 +2114,16 @@ class WaylandCaptureRing:
                 self._shm_writer.close(unlink=unlink)
                 self._shm_writer = None
             self._shm_path = ""
+
+    def drop_frames(self) -> None:
+        with self._lock:
+            self._ring.clear()
+            self._last_sig = b""
+
+    @property
+    def streaming(self) -> bool:
+        """Whether a viewer has a live stream open."""
+        return self._shm_writer is not None
 
     def ring_stats(self) -> dict:
         with self._lock:

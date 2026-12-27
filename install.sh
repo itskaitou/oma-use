@@ -76,6 +76,7 @@ install -m 0755 "$SRC_DIR/lib/oma_use_recorder.py" "$LIB_DIR/oma_use_recorder.py
 install -m 0755 "$SRC_DIR/lib/oma_use_remote.py" "$LIB_DIR/oma_use_remote.py"
 install -m 0644 "$SRC_DIR/lib/oma_use_remote.html" "$LIB_DIR/oma_use_remote.html"
 install -m 0755 "$SRC_DIR/lib/oma_use_runner.py" "$LIB_DIR/oma_use_runner.py"
+install -m 0755 "$SRC_DIR/lib/oma_use_shots.py" "$LIB_DIR/oma_use_shots.py"
 install -m 0755 "$SRC_DIR/lib/oma_use_second_opinion.py" "$LIB_DIR/oma_use_second_opinion.py"
 install -m 0755 "$SRC_DIR/lib/oma_used_factory.py" "$LIB_DIR/oma_used_factory.py"
 install -m 0755 "$SRC_DIR/lib/oma_use_factory_ui.py" "$LIB_DIR/oma_use_factory_ui.py"

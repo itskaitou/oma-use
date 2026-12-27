@@ -443,10 +443,32 @@ shot_goto_workspace() {
   fi
 }
 
+# Files that must not outlive this command, also when it ends by Ctrl+C or TERM
+OMA_TMP_FILES=()
+oma_tmp_clean() { (( ${#OMA_TMP_FILES[@]} == 0 )) || rm -rf -- "${OMA_TMP_FILES[@]}"; }
+oma_tmp_guard() {
+  OMA_TMP_FILES+=("$@")
+  trap oma_tmp_clean EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+}
+
+# Screenshots nobody gave a path for: the newest 30 of NAME stay, for a day at most. Those past 30 go once they are
+# older than GRACE minutes. /tmp is often RAM.
+oma_prune_shots() {
+  local dir="${TMPDIR:-/tmp}" name="$1" grace="$2" stamp='[0-9]{8}-[0-9]{6}-[A-Za-z0-9]{6}\.png' old=()
+  find "$dir/" -maxdepth 1 -type f -user "$(id -u)" -regextype posix-extended -regex ".*/${name//./\\.}-$stamp" -mmin +1440 -delete 2>/dev/null || true
+  mapfile -d '' -t old < <(find "$dir/" -maxdepth 1 -type f -user "$(id -u)" -regextype posix-extended \
+    -regex ".*/${name//./\\.}-$stamp" -printf '%T@ %p\0' 2>/dev/null | sort -zrn | tail -zn +30 | cut -zd' ' -f2-)
+  (( ${#old[@]} == 0 )) || find "${old[@]}" -maxdepth 0 -mmin "+$grace" -delete 2>/dev/null || true
+}
+
 shot_composite_workspace() {
   local out="$1" mon_json="$2" wins_json="$3"
   local tmp_dir
   tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/oma-use-ws-XXXXXX")
+  oma_tmp_guard "$tmp_dir"
   local got_any=0 count idx
   count=$(jq 'length' <<<"$wins_json")
   local entries='[]'
@@ -540,7 +562,7 @@ PY
 }
 
 cmd_shot() {
-  local monitor="" workspace_q="" win_q="" region="" out="" scale="" grid=0 json=false peek=false
+  local monitor="" workspace_q="" win_q="" region="" out="" scale="" grid=0 json=false peek=false unnamed=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
       -m|--monitor)   monitor="${2:-}"; shift 2 ;;
@@ -602,7 +624,10 @@ EOF
   shot_require_awake
 
   if [[ -z $out ]]; then
-    out="${TMPDIR:-/tmp}/oma-use-shot-$(date +%Y%m%d-%H%M%S).png"
+    oma_prune_shots oma-use-shot 10
+    out=$(mktemp -p "${TMPDIR:-/tmp}" --suffix=.png "oma-use-shot-$(date +%Y%m%d-%H%M%S)-XXXXXX")
+    unnamed="$out"
+    oma_tmp_guard "$out"
   fi
   mkdir -p "$(dirname -- "$out")"
 
@@ -826,10 +851,12 @@ EOF
       magick "$out" -resize "${scale}x>" "$out"
     elif command -v ffmpeg >/dev/null 2>&1; then
       local tmp="${out}.scaled.${out##*.}"
+      oma_tmp_guard "$tmp"
       ffmpeg -y -v error -i "$out" -vf "scale='min($scale,iw)':-2" "$tmp" && mv -f "$tmp" "$out"
     fi
   fi
 
+  [[ -z $unnamed ]] || OMA_TMP_FILES=()  # finished: it is the caller's now
   if [[ $json == true ]]; then
     local bytes dims w=0 h=0
     bytes=$(stat -c%s "$out" 2>/dev/null || echo 0)

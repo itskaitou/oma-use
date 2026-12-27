@@ -86,6 +86,7 @@ if [[ $BG_SESSION == "default" ]]; then
   BG_POINTER_UNIT="oma-use-bg-pointer.service"
   BG_REC_UNIT="oma-use-bg-record.service"
   BG_PEEK_UNIT="oma-use-bg-peek.service"
+  BG_IDLE_UNIT="oma-use-bgidle"
 else
   BG_STATE_DIR="$BG_BASE_STATE_DIR/sessions/$BG_SESSION"
   BG_RT_DIR="${BG_BASE_RT_DIR}-${BG_SESSION}"
@@ -93,6 +94,7 @@ else
   BG_POINTER_UNIT="oma-use-bg-${BG_SESSION}-pointer.service"
   BG_REC_UNIT="oma-use-bg-${BG_SESSION}-record.service"
   BG_PEEK_UNIT="oma-use-bg-${BG_SESSION}-peek.service"
+  BG_IDLE_UNIT="oma-use-bgidle-${BG_SESSION}"
 fi
 BG_ENV_FILE="$BG_STATE_DIR/env"
 BG_REC_STATE="$BG_STATE_DIR/record.json"
@@ -130,8 +132,13 @@ Usage:
   oma-use bg [--session NAME] <command> [args...]
 
 Lifecycle & Parallel Sessions:
-  start [--size WxH] [--json]       Start isolated headless compositor (default 1920x1080)
-  stop                              Stop hidden display and clean up its sockets/processes
+  start [--size WxH] [--keep | --idle-stop TIME] [--keep-profile] [--json]
+                                    Start isolated headless compositor (default 1920x1080)
+                                    It stops by itself after 4h without use (OMA_USE_BG_IDLE_STOP);
+                                    --idle-stop 30m changes that, --keep lets it run
+  stop [--keep-profile | --delete-profile]
+                                    Stop hidden display and clean up its sockets/processes and
+                                    browser profile (logins too), unless --keep-profile was given
   status [--json]                   Show UP/DOWN, resolution, sockets, and open windows
   sessions [--json]                 List all active hidden desktop sessions
   env                               Print shell exports for the hidden display
@@ -180,6 +187,111 @@ Capture, Live Peek & Proof:
 EOF
 }
 
+# Files that must not outlive this command, also when it ends by Ctrl+C or TERM
+OMA_TMP_FILES=()
+oma_tmp_clean() { (( ${#OMA_TMP_FILES[@]} == 0 )) || rm -rf -- "${OMA_TMP_FILES[@]}"; }
+oma_tmp_guard() {
+  OMA_TMP_FILES+=("$@")
+  trap oma_tmp_clean EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+}
+
+# Screenshots nobody gave a path for: the newest 30 of NAME stay, for a day at most. Those past 30 go once they are
+# older than GRACE minutes. /tmp is often RAM.
+oma_prune_shots() {
+  local dir="${TMPDIR:-/tmp}" name="$1" grace="$2" stamp='[0-9]{8}-[0-9]{6}-[A-Za-z0-9]{6}\.png' old=()
+  find "$dir/" -maxdepth 1 -type f -user "$(id -u)" -regextype posix-extended -regex ".*/${name//./\\.}-$stamp" -mmin +1440 -delete 2>/dev/null || true
+  mapfile -d '' -t old < <(find "$dir/" -maxdepth 1 -type f -user "$(id -u)" -regextype posix-extended \
+    -regex ".*/${name//./\\.}-$stamp" -printf '%T@ %p\0' 2>/dev/null | sort -zrn | tail -zn +30 | cut -zd' ' -f2-)
+  (( ${#old[@]} == 0 )) || find "${old[@]}" -maxdepth 0 -mmin "+$grace" -delete 2>/dev/null || true
+}
+
+# ---- Idle stop: a hidden display nobody uses ends by itself ----
+# One small timer per display, no process in between. Each check adds a byte to $BG_RT_DIR/idle; every command and every
+# oma-used request empties it. Counting checks instead of comparing clocks makes time asleep not count.
+BG_IDLE_FILE="$BG_RT_DIR/idle"
+BG_IDLE_ATTACHED_FACTOR=6  # with a program outside the display still tied to it (eval "$(oma-use bg env)")
+
+bg_parse_duration() {
+  case "$1" in
+    never|off|0) echo 0; return 0 ;;
+  esac
+  [[ $1 =~ ^([1-9][0-9]{0,6})(s|m|h|d)?$ ]] || return 1
+  case "${BASH_REMATCH[2]}" in
+    m) echo $(( BASH_REMATCH[1] * 60 )) ;;
+    h) echo $(( BASH_REMATCH[1] * 3600 )) ;;
+    d) echo $(( BASH_REMATCH[1] * 86400 )) ;;
+    *) echo "${BASH_REMATCH[1]}" ;;
+  esac
+}
+
+bg_mark_used() { [[ ! -e $BG_IDLE_FILE ]] || : 2>/dev/null >"$BG_IDLE_FILE" || true; }
+
+# Arm (or with 0 disarm) the idle stop of the running display. BG_RT_DIR/idle-stop says "<seconds> <seconds per check>".
+bg_arm_idle_stop() {
+  local limit="$1" every=0
+  bg_systemctl stop "$BG_IDLE_UNIT.timer" 2>/dev/null || true
+  if (( limit > 0 )); then
+    every=$(( limit / 12 ))
+    (( every >= 1 )) || every=1
+    (( every <= 300 )) || every=300
+    : >"$BG_IDLE_FILE"
+    if ! bg_systemd_run --quiet --collect --unit="$BG_IDLE_UNIT" \
+      --on-active="${every}s" --on-unit-inactive="${every}s" --timer-property=AccuracySec="$(( every > 60 ? 30000 : 100 ))ms" \
+      --setenv=PATH="$PATH" \
+      --setenv=OMA_USE_BG_BASE_RUNTIME_DIR="$BG_HOST_RT_DIR" \
+      --setenv=OMA_USE_BG_RT_DIR="$BG_BASE_RT_DIR" \
+      --setenv=OMA_USE_BG_STATE_DIR="$BG_BASE_STATE_DIR" \
+      -- "$OMA_USE_BIN_DIR/$(basename -- "$SCRIPT_PATH")" --session "$BG_SESSION" idle-check >/dev/null; then
+      echo "oma-use bg: could not set the idle stop; this display runs until 'oma-use bg stop'" >&2
+      limit=0
+    fi
+  fi
+  (( limit > 0 )) || rm -f "$BG_IDLE_FILE"
+  printf '%s %s\n' "$limit" "$every" >"$BG_RT_DIR/idle-stop"
+}
+
+# A program outside the display's own units that lives in its environment, such as a shell after `eval "$(oma-use bg env)"`.
+# oma-used's accessibility helper and a waiting wl-copy are ours, not somebody at work.
+bg_has_attached() {
+  local f pid
+  while IFS= read -r f; do
+    pid="${f#/proc/}"; pid="${pid%%/*}"
+    [[ $(cat "/proc/$pid/comm" 2>/dev/null || true) != wl-copy ]] || continue
+    ! grep -qs "/oma-use-bg" "/proc/$pid/cgroup" || continue
+    ! grep -qsa "oma-use-a11y.py" "/proc/$pid/cmdline" || continue
+    [[ -r /proc/$pid/cgroup ]] || continue
+    return 0
+  done < <(grep -lszxF "XDG_RUNTIME_DIR=$BG_RT_DIR" /proc/[0-9]*/environ 2>/dev/null)
+  return 1
+}
+
+cmd_idle_check() {
+  local limit=0 every=0 unused
+  read -r limit every 2>/dev/null <"$BG_RT_DIR/idle-stop" || true
+  if (( ${limit:-0} <= 0 || ${every:-0} <= 0 )); then
+    cmd_stop >/dev/null  # only a stop that was cut off leaves the timer without its setting: finish it
+    return 0
+  fi
+  if bg_systemctl is-active --quiet "$BG_REC_UNIT" 2>/dev/null || bg_systemctl is-active --quiet "$BG_PEEK_UNIT" 2>/dev/null; then
+    bg_mark_used
+    return 0
+  fi
+  printf . >>"$BG_IDLE_FILE"
+  unused=$(( $(stat -c%s "$BG_IDLE_FILE") * every ))
+  (( unused >= limit )) || return 0
+  if (( unused < limit * BG_IDLE_ATTACHED_FACTOR )) && bg_has_attached; then return 0; fi
+  [[ -s $BG_IDLE_FILE ]] || return 0  # used while we looked
+  cmd_stop >/dev/null
+  printf 'it was stopped after %s without use; keep one with: oma-use bg start --keep\n' "$(bg_show_duration "$unused")" >"$BG_STATE_DIR/idle-stopped"
+}
+
+bg_show_duration() {
+  if (( $1 % 3600 == 0 )); then echo "$(( $1 / 3600 ))h"; elif (( $1 % 60 == 0 )); then echo "$(( $1 / 60 ))m"; else echo "$1s"; fi
+}
+
 bg_is_up() {
   [[ -r $BG_ENV_FILE ]] || return 1
   # shellcheck disable=SC1090
@@ -191,6 +303,7 @@ bg_is_up() {
 load_bg_env() {
   if ! bg_is_up; then
     echo "oma-use bg: hidden display is not running (run 'oma-use bg start')" >&2
+    [[ ! -r $BG_STATE_DIR/idle-stopped ]] || echo "oma-use bg: $(<"$BG_STATE_DIR/idle-stopped")" >&2
     exit 1
   fi
   # shellcheck disable=SC1090
@@ -258,18 +371,25 @@ bg_stop_session_units() {
 }
 
 cmd_start() {
-  local size="1920x1080" json=false
+  local size="1920x1080" json=false idle="" keep_profile=false
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --size)   size="${2:-1920x1080}"; shift 2 ;;
       --size=*) size="${1#*=}"; shift ;;
       -j|--json) json=true; shift ;;
-      -h|--help) echo "Usage: oma-use bg start [--size WxH] [--json]" >&2; exit 0 ;;
+      --keep)   idle=never; shift ;;
+      --idle-stop)   idle="${2:-}"; [[ -n $idle ]] || { echo "Missing time for --idle-stop" >&2; exit 1; }; shift 2 ;;
+      --idle-stop=*) idle="${1#*=}"; shift ;;
+      --keep-profile) keep_profile=true; shift ;;
+      -h|--help) echo "Usage: oma-use bg start [--size WxH] [--keep | --idle-stop TIME] [--keep-profile] [--json]" >&2; exit 0 ;;
       *) echo "Unknown option: $1" >&2; exit 1 ;;
     esac
   done
   [[ $size =~ ^([0-9]+)x([0-9]+)$ ]] || { echo "Invalid --size: $size (expected WxH)" >&2; exit 1; }
-  local width="${BASH_REMATCH[1]}" height="${BASH_REMATCH[2]}"
+  local width="${BASH_REMATCH[1]}" height="${BASH_REMATCH[2]}" idle_s
+  idle_s=$(bg_parse_duration "${idle:-${OMA_USE_BG_IDLE_STOP:-4h}}") || {
+    echo "Invalid idle stop: ${idle:-$OMA_USE_BG_IDLE_STOP} (expected a time such as 90s, 30m, 4h or 2d, or never)" >&2; exit 1; }
+  [[ $keep_profile == false ]] || { mkdir -p "$BG_STATE_DIR"; : >"$BG_STATE_DIR/keep-profile"; }
 
   command -v sway >/dev/null 2>&1 || {
     echo "oma-use bg: 'sway' is required for the isolated headless display." >&2
@@ -282,6 +402,8 @@ cmd_start() {
     # shellcheck disable=SC1090
     source "$BG_ENV_FILE"
     SWAYSOCK="$BG_SWAYSOCK" swaymsg "output HEADLESS-1 resolution ${width}x${height}@60Hz" >/dev/null 2>&1 || true
+    # Running already: only an explicit wish changes its idle stop, or if it has none yet (started by an older version)
+    if [[ -n $idle || ! -e $BG_RT_DIR/idle-stop ]]; then bg_arm_idle_stop "$idle_s"; else bg_mark_used; fi
     if [[ $json == true ]]; then cmd_status --json; else cmd_status; fi
     return 0
   fi
@@ -291,6 +413,7 @@ cmd_start() {
   mkdir -p "$BG_STATE_DIR/logs" "$BG_RT_DIR" "$BG_CHROME_PROFILE"
   chmod 700 "$BG_RT_DIR"
   rm -f "$BG_RT_DIR"/wayland-* "$BG_RT_DIR"/sway-ipc.*.sock
+  bg_arm_idle_stop "$idle_s"  # first, so that a start that is interrupted does not leave a display for ever
 
   local cfg="$BG_STATE_DIR/sway.conf"
   cat >"$cfg" <<EOF
@@ -342,7 +465,7 @@ exec dbus-run-session -- bash -c '
 BOOT
   chmod +x "$boot_script"
 
-  rm -f "$BG_STATE_DIR/dbus.env" "$BG_STATE_DIR/xdisplay.env" "$BG_ENV_FILE"
+  rm -f "$BG_STATE_DIR/dbus.env" "$BG_STATE_DIR/xdisplay.env" "$BG_ENV_FILE" "$BG_STATE_DIR/idle-stopped"
   local renderer="gles2"
   local start_ok=false
   for try_ren in gles2 pixman; do
@@ -451,6 +574,17 @@ EOF
 }
 
 cmd_stop() {
+  local keep_profile="${OMA_USE_BG_KEEP_PROFILE:-0}"
+  [[ ! -e $BG_STATE_DIR/keep-profile ]] || keep_profile=1
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --keep-profile)   keep_profile=1; shift ;;
+      --delete-profile) keep_profile=0; rm -f "$BG_STATE_DIR/keep-profile"; shift ;;
+      -j|--json)        shift ;;
+      -h|--help) echo "Usage: oma-use bg stop [--keep-profile | --delete-profile]" >&2; exit 0 ;;
+      *) echo "Unknown option: $1" >&2; exit 1 ;;
+    esac
+  done
   bg_stop_session_units
   rm -f "$BG_ENV_FILE" "$BG_REC_STATE" "$BG_REFS_FILE" "$BG_CHROME_PROFILE/DevToolsActivePort" "$BG_RT_DIR"/wayland-* "$BG_RT_DIR"/sway-ipc.*.sock "$BG_RT_DIR"/at-spi.sock 2>/dev/null || true
   if command -v fusermount3 >/dev/null 2>&1; then
@@ -458,6 +592,15 @@ cmd_stop() {
     fusermount3 -uz "$BG_RT_DIR/gvfs" 2>/dev/null || true
   fi
   rm -rf "$BG_RT_DIR" 2>/dev/null || true
+  bg_systemctl stop "$BG_IDLE_UNIT.timer" 2>/dev/null || true  # last, for the same reason as in start
+  if [[ $keep_profile != 1 ]]; then
+    # A browser that is still ending may write into it once more
+    local i
+    for i in 1 2 3 4 5; do
+      rm -rf "$BG_CHROME_PROFILE" "$BG_STATE_DIR/firefox-profile" 2>/dev/null && break
+      sleep 0.2
+    done
+  fi
   bg_write_status_file
   echo "stopped"
 }
@@ -495,6 +638,9 @@ cmd_status() {
   read -r w h < <(bg_dims)
   wins=$(bg_windows_json)
   bg_systemctl is-active --quiet "$BG_REC_UNIT" 2>/dev/null && rec=true
+  local idle_s=0 idle_every=0 unused=0
+  read -r idle_s idle_every 2>/dev/null <"$BG_RT_DIR/idle-stop" || true
+  [[ ! -e $BG_IDLE_FILE ]] || unused=$(( $(stat -c%s "$BG_IDLE_FILE" 2>/dev/null || echo 0) * ${idle_every:-0} ))
 
   if [[ $json == true ]]; then
     jq -n \
@@ -506,12 +652,15 @@ cmd_status() {
       --argjson height "$h" \
       --argjson recording "$rec" \
       --argjson windows "$wins" \
-      '{up: true, width: $width, height: $height, renderer: $renderer, waylandDisplay: $wayland, xDisplay: $display, runtimeDir: $rt, recording: $recording, windows: $windows}'
+      --argjson idle "${idle_s:-0}" \
+      --argjson unused "$unused" \
+      '{up: true, width: $width, height: $height, renderer: $renderer, waylandDisplay: $wayland, xDisplay: $display, runtimeDir: $rt, recording: $recording, idleStopSec: $idle, unusedSec: $unused, windows: $windows}'
   else
     local cnt
     cnt=$(jq 'length' <<<"$wins")
-    printf 'UP  %sx%s  renderer:%s  wayland:%s  windows:%s  recording:%s\n' \
-      "$w" "$h" "${BG_RENDERER:-gles2}" "$BG_WAYLAND_DISPLAY" "$cnt" "$rec"
+    printf 'UP  %sx%s  renderer:%s  wayland:%s  windows:%s  recording:%s  idle-stop:%s\n' \
+      "$w" "$h" "${BG_RENDERER:-gles2}" "$BG_WAYLAND_DISPLAY" "$cnt" "$rec" \
+      "$( (( ${idle_s:-0} > 0 )) && bg_show_duration "$idle_s" || echo never)"
   fi
 }
 
@@ -1432,7 +1581,13 @@ cmd_shot() {
       *) echo "Unknown option: $1" >&2; exit 1 ;;
     esac
   done
-  [[ -n $out ]] || out="${TMPDIR:-/tmp}/oma-use-bg-shot-$(date +%Y%m%d-%H%M%S).png"
+  local unnamed=""
+  if [[ -z $out ]]; then
+    oma_prune_shots "oma-use-bg-shot-$BG_SESSION" 0
+    out=$(mktemp -p "${TMPDIR:-/tmp}" --suffix=.png "oma-use-bg-shot-$BG_SESSION-$(date +%Y%m%d-%H%M%S)-XXXXXX")
+    unnamed="$out"
+    oma_tmp_guard "$out"  # until it is finished
+  fi
   mkdir -p "$(dirname -- "$out")"
 
   if [[ -n $win_q ]]; then
@@ -1464,10 +1619,12 @@ cmd_shot() {
       magick "$out" -resize "${scale}x>" "$out"
     elif command -v ffmpeg >/dev/null 2>&1; then
       local tmp="${out}.scaled.${out##*.}"
+      oma_tmp_guard "$tmp"
       ffmpeg -y -v error -i "$out" -vf "scale='min($scale,iw)':-2" "$tmp" && mv -f "$tmp" "$out"
     fi
   fi
 
+  [[ -z $unnamed ]] || OMA_TMP_FILES=()
   if [[ $json == true ]]; then
     local bytes
     bytes=$(stat -c%s "$out" 2>/dev/null || echo 0)
@@ -1638,7 +1795,8 @@ cmd_read() {
   done
   local ocr_tmp=""
   if [[ $ocr == true ]]; then
-    ocr_tmp=$(mktemp --suffix=.png -p "${TMPDIR:-/tmp}" oma-bg-ocr-XXXXXX)
+    ocr_tmp=$(mktemp --suffix=.png -p "$BG_RT_DIR" oma-bg-ocr-XXXXXX)  # goes with the display even after a KILL
+    oma_tmp_guard "$ocr_tmp"
     if [[ -n $win_q ]]; then
       local cid geom
       cid=$(resolve_bg_con_id "$win_q")
@@ -1703,7 +1861,8 @@ cmd_wait() {
   if [[ $idle == true ]]; then
     local deadline prev="" cur="" tmpf
     deadline=$(( $(date +%s) + timeout ))
-    tmpf=$(mktemp --suffix=.ppm -p "${TMPDIR:-/tmp}" oma-bg-idle-XXXXXX)
+    tmpf=$(mktemp --suffix=.ppm -p "$BG_RT_DIR" oma-bg-idle-XXXXXX)  # goes with the display even after a KILL
+    oma_tmp_guard "$tmpf"
     while true; do
       XDG_RUNTIME_DIR="$BG_RT_DIR" WAYLAND_DISPLAY="$BG_WAYLAND_DISPLAY" grim -t ppm -s 0.25 -o HEADLESS-1 "$tmpf" 2>/dev/null || true
       cur=$(sha256sum "$tmpf" 2>/dev/null | awk '{print $1}')
@@ -1834,8 +1993,14 @@ sub="${1:-}"
 [[ -n $sub ]] || { usage; exit 1; }
 shift
 
+case "$sub" in  # looking whether it runs is not using it
+  -h|--help|help|start|stop|status|sessions|live-fingerprint|idle-check) ;;
+  *) bg_mark_used ;;
+esac
+
 case "$sub" in
   -h|--help|help)    usage; exit 0 ;;
+  idle-check)        cmd_idle_check ;;
   start)             cmd_start "$@" ;;
   stop)              cmd_stop "$@" ;;
   status)            cmd_status "$@" ;;

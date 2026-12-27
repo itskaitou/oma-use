@@ -19,7 +19,9 @@ from __future__ import annotations
 
 import argparse
 import collections
+import ctypes
 import fcntl
+import gc
 import importlib.util
 import json
 import os
@@ -97,6 +99,37 @@ def default_socket_path() -> str:
     return os.path.join(rt, "oma-use", "oma-used.sock")
 
 
+def _env_seconds(name: str, default: float) -> float:
+    try:
+        return max(0.0, float(os.environ.get(name, "") or default))
+    except ValueError:
+        return default
+
+
+def _socket_alive(path: str) -> bool:
+    """Whether somebody listens there. A compositor that was killed leaves its socket file behind."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(1.0)
+    try:
+        s.connect(path)
+        return True
+    except (FileNotFoundError, ConnectionRefusedError):
+        return False
+    except OSError:
+        return True  # busy is not gone
+    finally:
+        s.close()
+
+
+def _give_back_memory() -> None:
+    """Freed frames otherwise stay with the process, about 8 MB for each thread that took one."""
+    gc.collect()  # a finished context is in reference cycles, and an idle process never collects by itself
+    try:
+        ctypes.CDLL(None).malloc_trim(0)
+    except (OSError, AttributeError):
+        pass  # not glibc
+
+
 def _read_bg_env_file(session: str = "default") -> dict[str, str]:
     base_state = os.environ.get(
         "OMA_USE_BG_STATE_DIR",
@@ -161,11 +194,36 @@ class TargetContext:
         self._last_ax_gen = 0
         self._hud_requested = bool(hud_enabled and not self.is_bg)
         self._initialized = False
+        self.retired = False  # dropped by the server: whoever still holds it must ask for a new one
+        self._marked_at = 0.0
         self._a11y_lock = threading.Lock()
         self._a11y_proc: subprocess.Popen | None = None
         self._a11y_bus_addr: str = ""
 
     def ensure_ready(self, hud_enabled: bool | None = None) -> None:
+        with self._lock:
+            if self.retired:
+                return
+            try:
+                self._ensure_ready_locked(hud_enabled)
+            except Exception:
+                if not self._initialized:
+                    self.close()  # a half-built context would keep its threads
+                raise
+
+    def mark_used(self) -> None:
+        """Tell the hidden display's idle check (`oma-use bg start --idle-stop`) that somebody works here."""
+        now = time.monotonic()
+        rt = self.env.get("XDG_RUNTIME_DIR", "")
+        if not self.is_bg or not rt or now - self._marked_at < 5.0:
+            return
+        self._marked_at = now
+        try:
+            os.close(os.open(os.path.join(rt, "idle"), os.O_WRONLY | os.O_TRUNC))
+        except OSError:
+            pass  # kept with --keep, or gone
+
+    def _ensure_ready_locked(self, hud_enabled: bool | None) -> None:
         with self._lock:
             if hud_enabled is not None and not self.is_bg:
                 self._hud_requested = bool(hud_enabled)
@@ -490,6 +548,7 @@ class TargetContext:
                 self.vinput.close()
             if self.capture_ring is not None:
                 self.capture_ring.close()
+                self.capture_ring.drop_frames()
             if self.compositor is not None:
                 self.compositor.stop()
             self._initialized = False
@@ -530,6 +589,11 @@ class OmaUsedServer:
         self._started_at = time.time()
         self._req_count = 0
         self._server_sock: socket.socket | None = None
+        self._idle_exit_s = _env_seconds("OMA_USED_IDLE_EXIT_S", 600.0)  # 0 = stay
+        self._in_flight = 0
+        self._clients = 0
+        self._trim_again = False
+        self._last_used = time.monotonic()
         self._annotations: dict[str, AnnotationStore] = {}
         self._cursors = CursorStore()
         self._fence_overlays = FenceOverlayStore()
@@ -580,22 +644,96 @@ class OmaUsedServer:
     def _close_ctx(self, target: str) -> None:
         with self._lock:
             ctx = self._contexts.pop(target, None)
+            if ctx is not None:
+                ctx.retired = True
         if ctx is not None:
             ctx.close()
+
+    def _drop_gone_displays(self) -> None:
+        """Let go of hidden displays that were stopped: each held threads, a frame and an accessibility worker."""
+        with self._lock:
+            held = [c for c in self._contexts.values() if c.is_bg]
+        dropped = False
+        for ctx in held:
+            comp = ctx.compositor
+            if ctx._initialized and comp is not None and _socket_alive(comp.swaysock):
+                continue
+            if not ctx._lock.acquire(blocking=False):
+                continue  # being built or closed right now; next round
+            try:
+                comp = ctx.compositor
+                if ctx._initialized and comp is not None and _socket_alive(comp.swaysock):
+                    continue  # started again in the meantime
+                ctx.retired = True
+            finally:
+                ctx._lock.release()
+            with self._lock:
+                if self._contexts.get(ctx.target) is ctx:
+                    del self._contexts[ctx.target]
+                    self._annotations.pop(ctx.target, None)
+            ctx.close()
+            dropped = True
+        if dropped or self._trim_again:  # once more next round, for a request that was still ending
+            held = ctx = comp = None
+            _give_back_memory()
+        self._trim_again = dropped
+
+    def _idle(self) -> bool:
+        """Nobody needs this daemon: nothing is asked, shown, streamed, queued or fenced off, for long enough."""
+        if not self._idle_exit_s or self._clients or self._in_flight or time.monotonic() - self._last_used < self._idle_exit_s:
+            return False
+        st = self.factory.status()
+        if st["slots"] or st["queue"] or self._scopes.list() or self._cursors.list():
+            return False
+        with self._lock:
+            if any(s.list() for s in self._annotations.values()):
+                return False
+            return not any(c.capture_ring is not None and c.capture_ring.streaming for c in self._contexts.values())
+
+    def _housekeep(self) -> None:
+        while not self._stop.wait(5.0):
+            try:
+                self._drop_gone_displays()
+                self._mark_busy_displays()
+            except Exception:
+                pass
+
+    def _mark_busy_displays(self) -> None:  # not in the loop above, whose variables would hold the last context
+        busy = self.factory.tend(_socket_alive)
+        with self._lock:
+            held = list(self._contexts.values())
+        for ctx in held:
+            if ctx.target in busy or (ctx.capture_ring is not None and ctx.capture_ring.streaming):
+                ctx.mark_used()
 
     def _get_ctx(self, target: str, hud: bool | None = None) -> TargetContext:
         norm = (target or "bg:default").strip()
         if norm == "bg":
             norm = "bg:default"
-        with self._lock:
-            ctx = self._contexts.get(norm)
-            if ctx is None:
-                ctx = TargetContext(norm, hud_enabled=bool(hud))
-                self._contexts[norm] = ctx
-        ctx.ensure_ready(hud_enabled=hud)
-        return ctx
+        while True:
+            with self._lock:
+                ctx = self._contexts.get(norm)
+                if ctx is None:
+                    ctx = TargetContext(norm, hud_enabled=bool(hud))
+                    self._contexts[norm] = ctx
+            ctx.ensure_ready(hud_enabled=hud)
+            if not ctx.retired:
+                ctx.mark_used()
+                return ctx
 
     def handle_request(self, req: dict, caller: dict | None = None) -> dict:
+        looking = req.get("method") in ("ping", "status")  # asking whether it runs does not keep it running
+        with self._lock:
+            self._in_flight += 1
+        try:
+            return self._handle_request(req, caller)
+        finally:
+            with self._lock:
+                self._in_flight -= 1
+                if not looking:
+                    self._last_used = time.monotonic()
+
+    def _handle_request(self, req: dict, caller: dict | None = None) -> dict:
         self._req_count += 1
         method = str(req.get("method") or "")
         params = req.get("params") if isinstance(req.get("params"), dict) else {}
@@ -1208,6 +1346,8 @@ class OmaUsedServer:
         except OSError:
             pass
         finally:
+            with self._lock:
+                self._clients -= 1
             try:
                 conn.close()
             except OSError:
@@ -1217,11 +1357,17 @@ class OmaUsedServer:
         os.makedirs(os.path.dirname(self.sock_path), exist_ok=True)
         lock_path = self.sock_path + ".lock"
         lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            os.close(lock_fd)
-            return 0  # already running
+        deadline = time.monotonic() + 20.0
+        while True:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                # Already running, unless it is on its way out: then it answers no more, and this one takes over
+                if _socket_alive(self.sock_path) or time.monotonic() > deadline:
+                    os.close(lock_fd)
+                    return 0
+                time.sleep(0.05)
 
         if os.path.exists(self.sock_path):
             try:
@@ -1247,26 +1393,31 @@ class OmaUsedServer:
                 lambda *_a: self.handle_request({"method": "preempt", "params": {"target": "live", "reason": "sigusr1"}}),
             )
 
+        self._last_used = time.monotonic()
+        threading.Thread(target=self._housekeep, name="oma-used-housekeep", daemon=True).start()
         try:
-            while not self._stop.is_set():
+            while not self._stop.is_set() and not self._idle():
                 try:
                     conn, _ = srv.accept()
                 except socket.timeout:
                     continue
                 except OSError:
                     break
+                with self._lock:
+                    self._clients += 1
                 threading.Thread(target=self._serve_client, args=(conn,), daemon=True).start()
         finally:
-            self.shutdown()
-            try:
-                srv.close()
-            except OSError:
-                pass
+            # The socket goes first, so a caller that comes now starts a new daemon instead of waiting on this one
             if os.path.exists(self.sock_path):
                 try:
                     os.unlink(self.sock_path)
                 except OSError:
                     pass
+            try:
+                srv.close()
+            except OSError:
+                pass
+            self.shutdown()
             try:
                 os.close(lock_fd)
             except OSError:
@@ -1331,7 +1482,7 @@ def rpc_call(
         stderr=subprocess.DEVNULL,
         start_new_session=True,
     )
-    deadline = time.monotonic() + 2.5
+    deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
         if os.path.exists(sp):
             try:

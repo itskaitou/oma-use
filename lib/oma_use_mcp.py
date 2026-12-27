@@ -13,10 +13,10 @@ import argparse
 import json
 import os
 import re
+import signal
 import struct
 import subprocess
 import sys
-import tempfile
 import threading
 import tomllib
 from typing import Any, BinaryIO, Callable
@@ -26,6 +26,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 from oma_use_doctor import fill_session_env  # noqa: E402
+from oma_use_shots import KEEP, new_shot  # noqa: E402
 
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")  # newest first
 TOOL_TIMEOUT_S = 25.0
@@ -65,9 +66,28 @@ def _state(a: dict[str, Any]) -> list[str]:
     return ["state", f"--workspace={a.get('workspace', 'visible')}", "--json"]
 
 
+_shots: list[str] = []  # screenshots of this server, oldest first
+_shots_lock = threading.Lock()
+
+
+def _drop_shots(keep: int = 0) -> None:
+    """Remove this server's screenshots but the newest `keep`; none stays after it ends."""
+    with _shots_lock:
+        old = _shots[:max(0, len(_shots) - keep)]
+        del _shots[:len(old)]
+    for path in old:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
 def _shot(a: dict[str, Any]) -> list[str]:
-    fd, path = tempfile.mkstemp(prefix="oma-use-mcp-shot-", suffix=".png")  # the caller never picks the path
-    os.close(fd)
+    # The caller never picks the path. Another server's are only removed when they are a day old.
+    path = new_shot("oma-use-mcp-shot-", keep=10_000)
+    with _shots_lock:
+        _shots.append(path)
+    _drop_shots(KEEP)
     bg = a.get("target") == "bg"
     keys = ("window",) if bg else ("monitor", "workspace", "window", "region")
     wrong = [k for k in ("monitor", "workspace", "region") if bg and k in a]
@@ -322,7 +342,28 @@ def _read_message(inp: BinaryIO) -> tuple[bytes, bool] | None:
         return (body, True) if len(body) == size else None
 
 
+def _on_term(signum: int, _frame: Any) -> None:
+    signal.signal(signum, signal.SIG_DFL)
+    for path in list(_shots):  # no lock: the main thread may hold it
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    os.kill(os.getpid(), signum)
+
+
 def serve(inp: BinaryIO, out: BinaryIO, act: Any = None) -> int:
+    """Answer until the client is gone, then remove the screenshots it was given."""
+    if threading.current_thread() is threading.main_thread():
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, _on_term)
+    try:
+        return _serve(inp, out, act)
+    finally:
+        _drop_shots()
+
+
+def _serve(inp: BinaryIO, out: BinaryIO, act: Any = None) -> int:
     """With act, tool calls run beside the reading, so a stop or the end of the client gets through while a person is asked."""
     running: dict[Any, threading.Event] = {}
     threads: list[threading.Thread] = []

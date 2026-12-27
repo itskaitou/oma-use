@@ -1393,6 +1393,24 @@ class FactoryManager:
             evs = [e for e in self._events if e["seq"] > since_seq]
             return {"ok": True, "seq": self._seq, "events": evs}
 
+    def tend(self, alive_fn) -> set[str]:
+        """Close finished or attached slots whose display is gone; return the targets that are at work, waiting included."""
+        busy: set[str] = set()
+        gone: list[str] = []
+        with self._lock:
+            slots = list(self._slots.values())
+        for s in slots:
+            working = s.job.mode == "run" and s.state in ("starting", "running")
+            if working or s.gate_id:
+                busy.add(s.target)
+            elif s.ready and not s._finalizing and self._job_runner is None:
+                sock = _bg_swaysock(s.session)
+                if not sock or not alive_fn(sock):
+                    gone.append(s.slot_id)
+        for slot_id in gone:
+            self.stop(slot_id=slot_id)
+        return busy
+
     def shutdown(self) -> None:
         self.stop(stop_all=True)
 

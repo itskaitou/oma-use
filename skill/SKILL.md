@@ -47,7 +47,8 @@ oma-use bg clip set "text" && oma-use bg clip get
 oma-use bg peek [start|stop|status] [--size 480x360]   # live floating corner PiP preview of bg
 oma-use bg record start [--out FILE] && oma-use bg record stop --json
 oma-use bg clean                               # close all bg windows
-oma-use bg stop
+oma-use bg stop                                # when you are done; also deletes its browser profile (logins)
+                                               # unused for 4h it stops by itself: `start --keep` or `--idle-stop 12h` for longer jobs, `start --keep-profile` keeps logins
 
 # Fast-loop runner, declarative safety policy & resident native daemon (`oma-used`, background-first):
 oma-use run "click \"Search\" then type \"hyprland\" and press Return"  # default --bg, Tier-0 ~1ms + OpenAI-compatible VLM

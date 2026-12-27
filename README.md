@@ -114,14 +114,20 @@ oma-use bg record stop --json
 
 # Clean up windows or tear down the hidden display
 oma-use bg clean
-oma-use bg stop
+oma-use bg stop                               # also removes its browser profile, logins included
 ```
+
+**What goes away by itself**
+- A hidden display stops after 4 hours without use: no `oma-use` command, no agent request, no recording or peek. While a program outside it is still tied to it (a shell after `eval "$(oma-use bg env)"`), it waits 24 hours. Time asleep does not count. `oma-use bg start --keep` lets one run until you stop it, `--idle-stop 30m` changes the time, and `OMA_USE_BG_IDLE_STOP=never` (or `12h`) changes the default. `oma-use bg status` shows it.
+- Its browser profile goes when it stops, by hand or by itself. To stay logged in between uses: `oma-use bg start --keep-profile`, which holds for that session until `oma-use bg stop --delete-profile`. `OMA_USE_BG_KEEP_PROFILE=1` keeps all of them.
+- Screenshots without `--out`: the newest 30 stay in `/tmp`, for a day at most. An MCP server removes its own when it ends.
 
 ## 2. Resident Daemon (`oma-used`) & Background-First Fast Runner (`oma-use run`)
 
 `oma-used` is an on-demand local `AF_UNIX` daemon supporting both hidden `oma-use bg` displays and live Hyprland:
 - **Sub-5ms state & <2ms dispatch:** Persistent Hyprland `.socket.sock`/`.socket2.sock` and Sway binary `i3-ipc` listeners eliminate repeated CLI spawn overhead.
 - **Change-gated DPMS-safe capture ring:** Uses `ext_image_copy_capture_v1` (with `grim` fallback), `<1ms` strided thumbnail frame-diffing, and instant DPMS-off detection so sleeping monitors never hang.
+- **Leaves when nobody needs it:** Lets go of a hidden display within seconds of its stop, and exits after 10 minutes without a request (`OMA_USED_IDLE_EXIT_S`, 0 = stay). The next command starts it again.
 - **Persistent native virtual input:** Holds `zwlr_virtual_pointer_v1` + `zwp_virtual_keyboard_v1` open with zero per-click/per-key spawn and `<1ms` `release_all()`.
 - **`DisplayFrameFence` & `<15ms` live hardware preemption:** Stale actions after focus/window changes return `fence.stale`; in opt-in `--live` mode, physical mouse/key input or double-Esc immediately releases held modifiers and emits `input.nack` (never interferes in `--bg`).
 - **Hyprland + Sway AT-SPI2 incremental AX diffs & optional `--hud`:** Maps AT-SPI2 elements onto both Hyprland and Sway coordinates with pruned incremental diffs, plus an opt-in click-through `zwlr_layer_shell` HUD for `--live`.

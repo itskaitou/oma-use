@@ -43,6 +43,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 import oma_use_endpoint as endpoint  # noqa: E402
+from oma_use_shots import new_shot as _new_shot  # noqa: E402
 
 
 def _load_oma_used():
@@ -2527,7 +2528,7 @@ def execute_action(
         return rpc_fn("ax.text", {"target": target, "window": str(action.get("window") or "")})
 
     if kind == "shot":
-        out = str(action.get("out_path") or "") or os.path.join(tempfile.gettempdir(), f"oma-use-run-{int(time.time()*1000)}.png")
+        out = str(action.get("out_path") or "") or _new_shot("oma-use-run-shot-")
         return rpc_fn("capture", {"target": target, "out_path": out, "force": True})
 
     if kind == "focus":
