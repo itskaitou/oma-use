@@ -64,6 +64,25 @@ def workspace_visible_on_monitor(
         return False
 
 
+def _liftoff_open_flag_path() -> str:
+    state_home = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    return os.path.join(state_home, "omarchy", "liftoff-open")
+
+
+def is_liftoff_open(max_stale_s: float = 300.0) -> bool:
+    """Fast stat-only check for whether the Liftoff workspace overview is currently open."""
+    path = _liftoff_open_flag_path()
+    try:
+        st = os.stat(path)
+        if st.st_size == 0:
+            return False
+        if max_stale_s > 0 and (time.time() - st.st_mtime) > max_stale_s:
+            return False
+        return True
+    except OSError:
+        return False
+
+
 def _coerce_workspace(raw: object) -> int | None:
     if raw is None or raw == "":
         return None
@@ -217,6 +236,14 @@ class AnnotationStore:
         }
         if entry.get("workspace") is not None:
             out["workspace"] = entry["workspace"]
+        if entry.get("window"):
+            out["window"] = entry["window"]
+        if entry.get("wx") is not None:
+            out["wx"] = entry["wx"]
+        if entry.get("wy") is not None:
+            out["wy"] = entry["wy"]
+        if entry.get("seq") is not None:
+            out["seq"] = entry["seq"]
         return out
 
 
@@ -243,6 +270,9 @@ class CursorStore:
         action: str = "move",
         ttl_ms: float = 8000.0,
         workspace: int | None = None,
+        window: str | None = None,
+        wx: int | float | None = None,
+        wy: int | float | None = None,
         now_mono: float | None = None,
     ) -> dict:
         aid = str(agent_id or "").strip()[:64]
@@ -258,11 +288,15 @@ class CursorStore:
         now_m = time.monotonic() if now_mono is None else float(now_mono)
         now_w = time.time()
         clean_ws = _coerce_workspace(workspace)
+        clean_win = str(window or "").strip().lower()
+        if clean_win.startswith("0x"):
+            clean_win = clean_win[2:]
         with self._lock:
             self._prune_locked(now_m)
             prev = self._cursors.get(aid)
             lbl = str(label).strip()[:40] if (label is not None and str(label).strip()) else (prev["label"] if prev else aid)
             col = pick_cursor_color(aid, color or (prev["color"] if prev else None))
+            seq = (int(prev.get("seq", 0)) + 1) if prev else 1
             entry = {
                 "agent_id": aid,
                 "label": lbl,
@@ -272,6 +306,10 @@ class CursorStore:
                 "action": act,
                 "ttl_ms": int(round(ttl_s * 1000.0)),
                 "workspace": clean_ws,
+                "window": clean_win,
+                "wx": int(round(float(wx))) if wx is not None else None,
+                "wy": int(round(float(wy))) if wy is not None else None,
+                "seq": seq,
                 "updated_at": round(now_w, 3),
                 "_expires_mono": now_m + ttl_s,
             }
@@ -311,6 +349,14 @@ class CursorStore:
         }
         if entry.get("workspace") is not None:
             out["workspace"] = entry["workspace"]
+        if entry.get("window"):
+            out["window"] = entry["window"]
+        if entry.get("wx") is not None:
+            out["wx"] = entry["wx"]
+        if entry.get("wy") is not None:
+            out["wy"] = entry["wy"]
+        if entry.get("seq") is not None:
+            out["seq"] = entry["seq"]
         return out
 
 
@@ -1014,19 +1060,20 @@ def _run_hud_process() -> int:
                     for k in [k for k, c in cursors.items() if now >= c["expires"]]:
                         cursors.pop(k, None)
                     mon_ws = monitor_active_ws.get(mon_name)
+                    overview_open = is_liftoff_open()
                     active_anns = [
                         a for a in sorted(annotations.values(), key=lambda a: a["t0"])
                         if workspace_visible_on_monitor(a.get("workspace"), mon_ws)
                     ]
-                    active_cursors = [
+                    active_cursors = [] if overview_open else [
                         c for c in cursors.values()
                         if workspace_visible_on_monitor(c.get("workspace"), mon_ws)
                     ]
-                    active_fences = [
+                    active_fences = [] if overview_open else [
                         fn for fn in fences.values()
                         if workspace_visible_on_monitor(fn.get("workspace"), mon_ws)
                     ]
-                    alive = [
+                    alive = [] if overview_open else [
                         e for e in alive
                         if workspace_visible_on_monitor(e.get("workspace"), mon_ws)
                     ]

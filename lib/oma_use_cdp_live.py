@@ -2318,6 +2318,9 @@ def _glide_overlay_cursor(
     action: str = "click",
     label: str = "oma-use",
     workspace: int | None = None,
+    window_addr: str = "",
+    win_origin: tuple[float, float] | None = None,
+    color: str | None = None,
 ) -> None:
     """Animate oma-use's OWN independent overlay cursor on the Skydive Cursor Stage (never touches real mouse!)."""
     if rpc_fn is None:
@@ -2340,12 +2343,18 @@ def _glide_overlay_cursor(
                 "x": int(round(cx)),
                 "y": int(round(cy)),
                 "label": label,
-                "color": "green",
                 "action": act,
                 "ttl_ms": 6000.0,
             }
+            if color:
+                payload["color"] = color
             if workspace is not None:
                 payload["workspace"] = int(workspace)
+            if window_addr:
+                payload["window"] = window_addr
+            if win_origin is not None:
+                payload["wx"] = max(0, int(round(cx - float(win_origin[0]))))
+                payload["wy"] = max(0, int(round(cy - float(win_origin[1]))))
             rpc_fn("cursor.update", payload)
         except Exception:
             break
@@ -2982,7 +2991,18 @@ def run_live_cdp_goal(
         to = (wx + left + x / vw * max(1.0, ww - left * 2), wy + top + y / vh * max(1.0, wh - top))
         if rpc_fn is not None and clocks is not None:
             clocks.mark("pointer")
-        _glide_overlay_cursor(rpc_fn, cursor_agent_id, cursor, to, action=action, label=cursor_agent_id, workspace=target_ws)
+        win_addr = str((tab_match.get("window") or {}).get("address") or "")
+        _glide_overlay_cursor(
+            rpc_fn,
+            cursor_agent_id,
+            cursor,
+            to,
+            action=action,
+            label=cursor_agent_id,
+            workspace=target_ws,
+            window_addr=win_addr,
+            win_origin=(wx, wy),
+        )
         cursor = to
 
     def take_picture() -> None:

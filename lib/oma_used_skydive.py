@@ -799,6 +799,13 @@ class WindowYieldMonitor:
     def should_yield(self) -> bool:
         if not self.target_window_addr:
             return False
+        # Never false-yield while the Liftoff workspace overview is open over the screen.
+        try:
+            from oma_used_hud import is_liftoff_open
+            if is_liftoff_open():
+                return False
+        except Exception:
+            pass
         st = self._state_fn()
         if not isinstance(st, dict):
             return False

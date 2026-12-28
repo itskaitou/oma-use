@@ -795,6 +795,7 @@ class OmaUsedServer:
             active_cursors = self._cursors.list()
             now_wall = time.time()
             by_ws: dict[str, dict] = {}
+            cursors_pub: list[dict] = []
             soonest_ms: int | None = None
             for cur in active_cursors:
                 ws = cur.get("workspace")
@@ -814,6 +815,20 @@ class OmaUsedServer:
                 slot = by_ws.get(key)
                 lbl = str(cur.get("label") or cur.get("agent_id") or "Agent")[:32]
                 col = str(cur.get("color") or "cyan")
+                cursors_pub.append({
+                    "agent_id": str(cur.get("agent_id") or lbl),
+                    "label": lbl,
+                    "color": col,
+                    "workspace": ws_i,
+                    "window": str(cur.get("window") or ""),
+                    "x": int(cur.get("x") or 0),
+                    "y": int(cur.get("y") or 0),
+                    "wx": cur.get("wx"),
+                    "wy": cur.get("wy"),
+                    "action": str(cur.get("action") or "move"),
+                    "seq": int(cur.get("seq") or 0),
+                    "expiresAt": exp_at,
+                })
                 if slot is None:
                     by_ws[key] = {
                         "workspace": ws_i,
@@ -841,6 +856,7 @@ class OmaUsedServer:
                 "cursorWorkspaces": cursor_ws,
                 "leaseWorkspaces": lease_ws,
                 "byWorkspace": by_ws,
+                "cursors": cursors_pub,
                 "agents": [{"agent_id": l["agent_id"], "label": l["label"], "workspaces": l.get("workspaces") or []} for l in leases],
             })
         except Exception:
@@ -1032,15 +1048,59 @@ class OmaUsedServer:
                     cur_lease = self._scopes.get(str(params.get("agent_id") or ""))
                     if cur_lease is not None and cur_lease.workspaces:
                         cur_ws = cur_lease.workspaces[0]
+                cur_x = float(params.get("x", 0))
+                cur_y = float(params.get("y", 0))
+                cur_win = str(params.get("window") or "").strip()
+                cur_wx = params.get("wx")
+                cur_wy = params.get("wy")
+                if (not cur_win or cur_wx is None or cur_wy is None) and cur_ws is not None:
+                    st_win = params.get("state") if isinstance(params.get("state"), dict) else None
+                    if st_win is None:
+                        live_ctx_w = self._contexts.get("live")
+                        if live_ctx_w is not None and live_ctx_w.compositor is not None:
+                            try:
+                                st_win = live_ctx_w.compositor.state(fresh=False)
+                            except Exception:
+                                st_win = None
+                    if isinstance(st_win, dict):
+                        for w_item in st_win.get("windows") or []:
+                            if not isinstance(w_item, dict):
+                                continue
+                            wws = w_item.get("workspace")
+                            if isinstance(wws, dict):
+                                wws = wws.get("id")
+                            try:
+                                if int(wws) != int(cur_ws):
+                                    continue
+                            except (TypeError, ValueError):
+                                continue
+                            at = w_item.get("at")
+                            sz = w_item.get("size")
+                            if isinstance(at, list) and len(at) == 2 and isinstance(sz, list) and len(sz) == 2:
+                                bx, by, bw, bh = int(at[0]), int(at[1]), int(sz[0]), int(sz[1])
+                                w_addr = str(w_item.get("address") or "").strip()
+                                if (cur_win and w_addr.lower().lstrip("0x") == cur_win.lower().lstrip("0x")) or (
+                                    not cur_win and bx <= cur_x <= bx + bw and by <= cur_y <= by + bh
+                                ):
+                                    if not cur_win:
+                                        cur_win = w_addr
+                                    if cur_wx is None:
+                                        cur_wx = max(0.0, min(float(bw), cur_x - bx))
+                                    if cur_wy is None:
+                                        cur_wy = max(0.0, min(float(bh), cur_y - by))
+                                    break
                 cur = self._cursors.update(
                     agent_id=str(params.get("agent_id") or ""),
-                    x=params.get("x", 0),
-                    y=params.get("y", 0),
+                    x=cur_x,
+                    y=cur_y,
                     label=params.get("label"),
                     color=params.get("color"),
                     action=str(params.get("action") or "move"),
                     ttl_ms=float(params.get("ttl_ms") if params.get("ttl_ms") is not None else 8000.0),
                     workspace=cur_ws,
+                    window=cur_win or None,
+                    wx=cur_wx,
+                    wy=cur_wy,
                 )
                 rendered = False
                 hud_ctrl = self._get_live_annotate_hud(caller)

@@ -354,6 +354,8 @@ def execute_ws_action(
                     action="click" if action == "click" else ("type" if action == "type" else "move"),
                     label=aid,
                     workspace=target_ws,
+                    window_addr=str((tab.get("window") or {}).get("address") or ""),
+                    win_origin=(wx, wy),
                 )
 
             if action == "click":

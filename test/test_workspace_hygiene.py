@@ -174,6 +174,22 @@ class TestWorkspaceHygieneAndYield(unittest.TestCase):
                     self.assertIn("8", sd.get("byWorkspace") or {})
                     self.assertEqual(sd["byWorkspace"]["8"]["agents"], ["Qwen4"])
                     self.assertEqual(sd["byWorkspace"]["8"]["color"], "cyan")
+                    self.assertTrue(isinstance(sd.get("cursors"), list) and len(sd["cursors"]) == 1)
+                    self.assertEqual(sd["cursors"][0]["agent_id"], "Qwen4")
+                    self.assertGreaterEqual(sd["cursors"][0]["seq"], 1)
+                    # Liftoff open flag must suppress WindowYieldMonitor pointer overlap
+                    flag_path = os.path.join(td, "omarchy", "liftoff-open")
+                    os.makedirs(os.path.dirname(flag_path), exist_ok=True)
+                    with open(flag_path, "w", encoding="utf-8") as f:
+                        f.write("1")
+                    st_hit = [_state(active_ws=8, cursor_xy=(300, 400), focused_addr="0x8L")]
+                    ym_lo = WindowYieldMonitor("0x8R", 8, state_fn=lambda: st_hit[0], initial_state=st_hit[0])
+                    st_hit[0] = _state(active_ws=8, cursor_xy=(1200, 520), focused_addr="0x8L")
+                    self.assertFalse(ym_lo.should_yield(), "WindowYieldMonitor must not yield while Liftoff is open")
+                    with open(flag_path, "w", encoding="utf-8") as f:
+                        f.write("")
+                    st_hit[0] = _state(active_ws=8, cursor_xy=(1250, 540), focused_addr="0x8L")
+                    self.assertTrue(ym_lo.should_yield(), "WindowYieldMonitor must yield again once Liftoff closes")
                     # Wait past 400ms TTL + 150ms timer margin -> auto-clears without manual hide!
                     _time.sleep(0.75)
                     with open(bs_path, encoding="utf-8") as fh:
