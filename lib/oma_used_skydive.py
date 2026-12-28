@@ -649,3 +649,172 @@ def post_coloring_book_cursor(
             return 200 <= resp.status < 300
     except Exception:
         return False
+
+
+_AUTH_OR_PICKER_RE = __import__("re").compile(
+    r"polkit|policykit|pinentry|keyring|askpass|1password|bitwarden|keepass|"
+    r"xdg-desktop-portal|file\s*picker|open\s+file|save\s+as|choose\s+file|"
+    r"sign\s+in|log\s+in|oauth|authorize\s+application|two-?factor|2fa",
+    __import__("re").I,
+)
+
+
+def build_silent_launch_cmd(workspace: int, command: str) -> list[str]:
+    """Build a Hyprland command that opens an app silently on a leased workspace without stealing focus."""
+    ws = int(workspace)
+    if ws <= 0:
+        raise ValueError(f"workspace must be positive, got {ws}")
+    cmd = str(command or "").strip()
+    if not cmd:
+        raise ValueError("command is required")
+    return ["hyprctl", "dispatch", "exec", f"[workspace {ws} silent] {cmd}"]
+
+
+def build_silent_move_cmd(window_address: str, workspace: int) -> list[str]:
+    """Build a Hyprland command that pins a leaked child window back onto a leased workspace silently."""
+    ws = int(workspace)
+    addr = str(window_address or "").strip()
+    if ws <= 0 or not addr:
+        raise ValueError("positive workspace and non-empty window address are required")
+    return ["hyprctl", "dispatch", "movetoworkspacesilent", f"{ws},address:{addr}"]
+
+
+def classify_spawned_window(
+    win: dict[str, Any],
+    *,
+    leased_workspaces: set[int],
+    leased_pids: set[int],
+) -> str:
+    """Classify a newly opened window for workspace hygiene: 'ignore' | 'pin_to_leased_workspace' | 'pause_for_user'."""
+    if not isinstance(win, dict):
+        return "ignore"
+    pid = win.get("pid")
+    cls = str(win.get("class") or win.get("app_id") or "")
+    title = str(win.get("title") or "")
+    ws = win.get("workspace")
+    if isinstance(ws, dict):
+        ws = ws.get("id")
+    try:
+        ws_id = int(ws) if ws is not None else None
+    except (TypeError, ValueError):
+        ws_id = None
+
+    is_leased_pid = pid is not None and int(pid) in leased_pids
+    is_dialog = bool(_AUTH_OR_PICKER_RE.search(f"{cls} {title}"))
+
+    if is_dialog and (is_leased_pid or ws_id in leased_workspaces):
+        return "pause_for_user"
+    if not is_leased_pid:
+        return "ignore"
+    if ws_id is not None and ws_id in leased_workspaces:
+        return "ignore"
+    return "pin_to_leased_workspace"
+
+
+class WindowYieldMonitor:
+    """Per-window human-yield detector for zero-seat workspace Skydive runs.
+
+    Yields ONLY when the user actively interacts with the exact target window (moves their physical cursor
+    into the target window while its workspace is visible, or newly focuses the target window).
+    Activity in any other workspace or sibling pane on the same workspace NEVER interrupts the agent.
+    """
+
+    def __init__(
+        self,
+        target_window_addr: str,
+        target_workspace: int | None,
+        state_fn: Callable[[], dict[str, Any] | None],
+        *,
+        initial_state: dict[str, Any] | None = None,
+        move_threshold_px: int = 12,
+    ) -> None:
+        self.target_window_addr = str(target_window_addr or "").strip().lower()
+        self.target_workspace = int(target_workspace) if target_workspace is not None else None
+        self._state_fn = state_fn
+        self._move_px = max(1, int(move_threshold_px))
+        self._last_cursor: tuple[int, int] | None = None
+        self._was_focused = False
+        self._init_from_state(initial_state)
+
+    @staticmethod
+    def _extract_cursor(st: dict[str, Any] | None) -> tuple[int, int] | None:
+        cur = (st or {}).get("cursor")
+        if isinstance(cur, dict) and cur.get("x") is not None and cur.get("y") is not None:
+            return (int(cur["x"]), int(cur["y"]))
+        return None
+
+    def _find_target(self, st: dict[str, Any] | None) -> dict[str, Any] | None:
+        if not self.target_window_addr or not isinstance(st, dict):
+            return None
+        for w in st.get("windows") or []:
+            if isinstance(w, dict) and str(w.get("address") or "").strip().lower() == self.target_window_addr:
+                return w
+        return None
+
+    @staticmethod
+    def _active_workspaces(st: dict[str, Any] | None) -> set[int]:
+        out: set[int] = set()
+        for m in (st or {}).get("monitors") or []:
+            if isinstance(m, dict) and not m.get("disabled"):
+                aw = m.get("activeWorkspace") if m.get("activeWorkspace") is not None else m.get("active_workspace")
+                if isinstance(aw, dict):
+                    aw = aw.get("id")
+                if aw is not None:
+                    try:
+                        out.add(int(aw))
+                    except (TypeError, ValueError):
+                        pass
+        return out
+
+    @staticmethod
+    def _window_box(w: dict[str, Any]) -> list[int] | None:
+        at = w.get("at")
+        sz = w.get("size")
+        if isinstance(at, list) and len(at) == 2 and isinstance(sz, list) and len(sz) == 2:
+            return [int(at[0]), int(at[1]), max(1, int(sz[0])), max(1, int(sz[1]))]
+        if all(k in w for k in ("x", "y", "width", "height")):
+            return [int(w["x"]), int(w["y"]), max(1, int(w["width"])), max(1, int(w["height"]))]
+        return None
+
+    def _init_from_state(self, st: dict[str, Any] | None) -> None:
+        self._last_cursor = self._extract_cursor(st)
+        tw = self._find_target(st)
+        self._was_focused = bool(tw and tw.get("focused"))
+
+    def should_yield(self) -> bool:
+        if not self.target_window_addr:
+            return False
+        st = self._state_fn()
+        if not isinstance(st, dict):
+            return False
+        tw = self._find_target(st)
+        if tw is None:
+            return False
+        now_focused = bool(tw.get("focused"))
+        # 1. User newly switched focus into the exact target window
+        if now_focused and not self._was_focused:
+            return True
+        if not now_focused:
+            self._was_focused = False
+
+        # 2. User actively moved their physical pointer into the target window while its workspace is visible
+        cur = self._extract_cursor(st)
+        prev = self._last_cursor
+        if cur is not None:
+            self._last_cursor = cur
+        if cur is None or prev is None:
+            return False
+        moved = abs(cur[0] - prev[0]) >= self._move_px or abs(cur[1] - prev[1]) >= self._move_px
+        if not moved:
+            return False
+        tw_ws = tw.get("workspace")
+        if isinstance(tw_ws, dict):
+            tw_ws = tw_ws.get("id")
+        eff_ws = int(tw_ws) if tw_ws is not None else self.target_workspace
+        active_ws = self._active_workspaces(st)
+        if eff_ws is not None and active_ws and eff_ws not in active_ws:
+            return False
+        box = self._window_box(tw)
+        if box is not None and point_in_box(cur[0], cur[1], box):
+            return True
+        return False

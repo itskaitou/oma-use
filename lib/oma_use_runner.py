@@ -2857,6 +2857,16 @@ def run_goal(
             )
             if tab is not None:
                 win_addr = str((tab.get("window") or {}).get("address") or "")
+                eff_yield_fn = window_yield_fn
+                if eff_yield_fn is None and win_addr:
+                    from oma_used_skydive import WindowYieldMonitor
+                    ym = WindowYieldMonitor(
+                        win_addr,
+                        tab.get("workspace"),
+                        state_fn=lambda: rpc_fn("state", {"target": "live", "fresh": False}),
+                        initial_state=live_st if isinstance(live_st, dict) else None,
+                    )
+                    eff_yield_fn = ym.should_yield
                 res = cdp_live.run_live_cdp_goal(
                     goal,
                     tab,
@@ -2876,7 +2886,7 @@ def run_goal(
                     allow_background_workspace=True,
                     stop_before=stop_before,
                     agent_id=aid,
-                    window_yield_fn=window_yield_fn,
+                    window_yield_fn=eff_yield_fn,
                 )
                 return build_supervisor_receipt(
                     res,
