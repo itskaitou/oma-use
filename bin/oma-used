@@ -603,6 +603,7 @@ class OmaUsedServer:
         self._arbiter = LiveSeatArbiter(self._scopes, human_guard_ms=500.0)
         self._live_annotate_hud: HudController | None = None
         self._cursor_expiry_timer: threading.Timer | None = None
+        self._bar_status_live_allowed: bool = False
         self.factory = FactoryManager(
             rpc_fn=lambda m, p=None: self.handle_request({"method": m, "params": p or {}}),
             close_ctx_fn=self._close_ctx,
@@ -778,9 +779,17 @@ class OmaUsedServer:
                 self._cursor_expiry_timer = t
                 t.start()
 
-    def _publish_scope_bar_status(self) -> None:
+    def _publish_scope_bar_status(self, caller: dict | None = None) -> None:
         if os.environ.get("OMA_USE_NO_LIVE_LAUNCH") == "1" and not os.environ.get("OMA_USE_BAR_STATUS_TEST"):
-            return
+            caller_allowed = (
+                self._bar_status_live_allowed
+                or (caller is not None and not caller.get("live_blocked", True))
+                or os.environ.get("OMA_ALLOW_LIVE_DISPLAY") == "1"
+                or os.environ.get("OMA_USE_ALLOW_LIVE_RUN") == "1"
+            )
+            if not caller_allowed:
+                return
+            self._bar_status_live_allowed = True
         try:
             leases = [l for l in self._scopes.list() if l.get("is_workspace_scoped")]
             active_cursors = self._cursors.list()
@@ -1041,7 +1050,7 @@ class OmaUsedServer:
                         rendered = hud_ctrl.hide_cursor(cur["agent_id"])
                     else:
                         rendered = hud_ctrl.update_cursor(cur, force_enable=True)
-                self._publish_scope_bar_status()
+                self._publish_scope_bar_status(caller)
                 return {"ok": True, "cursor": cur, "rendered": rendered, "count": len(self._cursors.list())}
 
             if method == "hud.active_workspaces":
@@ -1059,7 +1068,7 @@ class OmaUsedServer:
                     hud_ctrl = (live_ctx.hud if live_ctx is not None else None) or self._live_annotate_hud
                 if hud_ctrl is not None:
                     hud_ctrl.hide_cursor(str(aid) if aid else None)
-                self._publish_scope_bar_status()
+                self._publish_scope_bar_status(caller)
                 return {"ok": True, "cleared": cleared, "count": len(self._cursors.list())}
 
             if method == "cursor.list":
@@ -1109,7 +1118,7 @@ class OmaUsedServer:
                     if hud_ctrl is not None:
                         hud_ctrl.clear_fence(aid)
                         hud_ctrl.hide_cursor(aid)
-                self._publish_scope_bar_status()
+                self._publish_scope_bar_status(caller)
                 return {"ok": True, "lease": lease_dict}
 
             if method == "scope.renew":
@@ -1134,7 +1143,7 @@ class OmaUsedServer:
                 if hud_ctrl is not None:
                     hud_ctrl.clear_fence(aid_s)
                     hud_ctrl.hide_cursor(aid_s)
-                self._publish_scope_bar_status()
+                self._publish_scope_bar_status(caller)
                 return {"ok": True, "agent_id": aid_s, "lease": lease_dict, "scopes": self._scopes.list()}
 
             if method == "scope.list":
