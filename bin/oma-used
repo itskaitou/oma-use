@@ -1181,6 +1181,19 @@ class OmaUsedServer:
                     restore_focus_fn=lambda addr: live_ctx.compositor.dispatch(f"focuswindow address:{addr}") if addr else None,
                 )
 
+            if method.startswith("input.") and target == "live" and method != "input.release_all":
+                aid = str(params.get("agent_id") or "").strip()
+                if aid:
+                    lease = self._scopes.get(aid)
+                    if lease is not None and lease.is_workspace_scoped and not lease.allow_seat_borrow:
+                        return {
+                            "ok": False,
+                            "error": "seat.denied",
+                            "method": method,
+                            "agent_id": aid,
+                            "reason": "workspace lease forbids physical seat0 input.* (keyboard/pointer); use zero-seat CDP or AT-SPI2",
+                        }
+
             ctx = self._get_ctx(target, hud=hud_flag)
             assert ctx.compositor is not None and ctx.vinput is not None and ctx.capture_ring is not None
 

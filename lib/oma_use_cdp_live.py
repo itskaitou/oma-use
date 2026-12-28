@@ -2790,6 +2790,8 @@ def run_live_cdp_goal(
     def to_front(c: Any) -> None:
         """An input event for a tab that is not in front gets no answer, so the tab we drive is put there."""
         if own_cdp:
+            if bg_ws and not _quiet(c.is_hidden, False):
+                return
             _quiet(lambda: c.call("Page.bringToFront", {}, timeout=1.0))
 
     def move_to(ws_url: str) -> None:
@@ -2797,6 +2799,8 @@ def run_live_cdp_goal(
         new = CdpPageClient(ws_url)
         new.gate = go_on
         new.connect()
+        if bg_ws and hasattr(new, "set_focus_emulation"):
+            new.set_focus_emulation(True)
         cdp.close()
         cdp, tabs_before, cursor = new, None, None
         scrolls.clear()

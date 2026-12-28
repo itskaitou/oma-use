@@ -162,6 +162,20 @@ class TestWorkspaceScopes(unittest.TestCase):
             self.assertFalse(r_seat["ok"])
             self.assertEqual(r_seat["error"], "seat.denied")
 
+            # Direct live input.* (including keyboard input.key / input.type with no x/y) must also be seat.denied
+            for meth, extra in (
+                ("input.type", {"text": "should not leak"}),
+                ("input.key", {"combo": "Left"}),
+                ("input.click", {"x": 1800, "y": 400}),
+                ("input.move", {"x": 1800, "y": 400}),
+            ):
+                r_inp = daemon.handle_request({
+                    "method": meth,
+                    "params": {"target": "live", "agent_id": "sup-1", **extra},
+                })
+                self.assertFalse(r_inp["ok"], f"{meth} should be denied")
+                self.assertEqual(r_inp["error"], "seat.denied", f"{meth} wrong error: {r_inp}")
+
             r_cdp = daemon.handle_request({
                 "method": "skydive.act",
                 "params": {"agent_id": "sup-1", "kind": "browser_cdp", "x": 1800, "y": 400},
