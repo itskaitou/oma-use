@@ -1,6 +1,6 @@
 # oma-use
 
-**Fast, zero-dependency Computer Use CLI + Agent Skill for [Omarchy](https://omarchy.org) Linux (Hyprland + Wayland).**
+**Fast, zero-dependency Computer Use CLI + Agent Skill for [Omarchy](https://omarchy.org) Linux (Hyprland + Wayland).** See [CHANGELOG.md](CHANGELOG.md) for recent updates and release notes.
 
 ![oma-use — 20ms atomic Hyprland tiling & isolated hidden Wayland display](assets/preview.png)
 
