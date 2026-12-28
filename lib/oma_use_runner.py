@@ -2762,6 +2762,7 @@ def run_goal(
     stop_before: str = "",
     agent_id: str = "",
     allow_seat_borrow: bool = False,
+    notify: bool = True,
     window_yield_fn=None,
     live_cdp_tabs: list[dict] | None = None,
     live_vlm_client: Any = None,
@@ -2861,6 +2862,23 @@ def run_goal(
                 popups = containment_guard.contained_windows
                 if popups:
                     receipt["contained_popups"] = popups
+            if notify:
+                try:
+                    import oma_use_notify as _ws_notify
+                    cur_st = None
+                    try:
+                        cur_st = rpc_fn("state", {"target": "live", "fresh": False})
+                    except Exception:
+                        cur_st = live_st if isinstance(live_st, dict) else None
+                    nres = _ws_notify.maybe_notify_workspace_receipt(
+                        receipt,
+                        enabled=True,
+                        live_state=cur_st if isinstance(cur_st, dict) else None,
+                    )
+                    if nres.get("sent"):
+                        receipt["notified"] = True
+                except Exception:
+                    pass
             return receipt
 
         try:
@@ -4489,6 +4507,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--stop-before", dest="stop_before", default="", help="Stop cleanly before clicking a matching control (e.g. 'Add To Bag')")
     ap.add_argument("--agent-id", dest="agent_id", default="", help="Named cursor/lease ID for this supervisor run")
     ap.add_argument("--allow-seat-borrow", dest="allow_seat_borrow", action="store_true", help="Allow fallback to physical seat0 if no zero-seat lane exists (default off)")
+    ap.add_argument("--no-notify", dest="no_notify", action="store_true", help="Suppress desktop push notifications on completion/approval/take-a-look")
     ap.add_argument("-S", "--session", default=os.environ.get("OMA_USE_BG_SESSION", "default"), help="bg session name")
     ap.add_argument("--hud", action="store_true", help="Enable click-through layer-shell HUD (live opt-in only)")
     ap.add_argument("--max-steps", type=int, default=None, help="Step cap (default: 24 on a web page, 12 otherwise; 0 = no cap)")
@@ -4548,6 +4567,7 @@ def main(argv: list[str] | None = None) -> int:
         stop_before=args.stop_before,
         agent_id=args.agent_id,
         allow_seat_borrow=args.allow_seat_borrow,
+        notify=not args.no_notify,
     )
     if recorder is not None:
         res["trace"] = recorder.stop().get("session_dir")

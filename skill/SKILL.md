@@ -97,6 +97,7 @@ oma-use swarm status [--json] && oma-use swarm stop <SLOT|--all>
 oma-use voice [--bg|--live|--swarm] [status]   # always-open silent voice channel (local ASR, <100ms 'stop', zero TTS)
                                                # --live: a web page in front over CDP (own cursor), else the native app in front with the real mouse
 oma-use annotate --text "<note>" [--box X,Y,W,H] [--point X,Y] [--ttl 5] [--clear|--list]
+oma-use notify [-w N] [-k done|approval|look] [--always] "<headline>" "[body]"  # native push notification w/ 1-click WS jump (auto-fires on unfocused --workspaces runs for done/approval/look)
 oma-use daemon status                          # inspect oma-used AF_UNIX daemon (<1ms cached state, capture ring, virtual input)
 ```
 

@@ -126,6 +126,8 @@ Capture, Background Desktop, Daemon & Fast-Loop Runner:
   voice mode [ask|auto|read_only]                Safety mode for live browser runs
   annotate [--text STR] [--box X,Y,W,H] [--point X,Y] [--ttl SEC] [--clear|--list]
                                                  Click-through Wayland Layer-Shell highlight boxes, pointers & 1-line notes
+  notify [-w N] [-k done|approval|look] [--always] "<headline>" "[body]"
+                                                 High-signal Omarchy push notification with 1-click workspace jump
   policy <show|allow|deny|reset|apps|forget> ... Declarative safety allowlists ("Safe defaults. Your machine, your policy.")
   daemon <start|stop|status|ping|rpc ...>        Resident native Wayland/Hyprland daemon (oma-used: <5ms state, capture ring, virtual input)
   record <start|stop|status> ...                 Agent-safe persistent screen recording (survives across tool calls)
@@ -1524,6 +1526,7 @@ case "$sub" in
   factory)         exec python3 "$(lib_file oma_used_factory.py)" --prog "oma-use factory" "$@" ;;
   voice)           exec python3 "$(lib_file oma_use_voice.py)" "$@" ;;
   annotate)        exec python3 "$(lib_file oma_used_hud.py)" --cli "$@" ;;
+  notify)          exec python3 "$(lib_file oma_use_notify.py)" "$@" ;;
   policy)          exec python3 "$(lib_file oma_use_runner.py)" policy "$@" ;;
   daemon)          exec "$(helper_bin oma-used)" "$@" ;;
   state)           cmd_state "$@" ;;
