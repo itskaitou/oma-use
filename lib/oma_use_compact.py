@@ -97,6 +97,8 @@ Rules:
 - x and y run from 0 to 1000 across the picture, at the middle of what you mean. Take them from UI when listed there.
 - Do exactly what was asked and no more.
 - In a terminal, type the command with ,enter and read its output before done.
+- If something you tried did not help, or hit something else than you meant, try something different.
+- Before done, check every part of the goal against the picture and your notes. Copy names and numbers exactly as shown.
 - Never type a password, PIN or code, and never press anything in a password or permission prompt: use cannot.
 - If the goal cannot be done in this app, use cannot and say why."""
 
@@ -140,7 +142,8 @@ def _unescape_char(buf: str, c: str) -> tuple[str | None, str, bool]:
     return None, nxt, False
 
 
-_FLAGS = ("submit", "enter", "return", "clear", "noclear", "keep")
+_NO_RETURN = ("noenter", "nosubmit", "false")  # false: borrowed from the "enter":false of JSON
+_FLAGS = ("submit", "enter", "return", "clear", "noclear", "keep", *_NO_RETURN)
 _SCROLL_WORDS = ("up", "down", "end", "to_end", "bottom", "top", "little", "lot")
 _TAKES_NUMBERS = frozenset({"click", "double_click", "right_click", "scroll_click", "select", "scroll"})
 _TAKES_NAME = frozenset({"click_type", "type", "select"})  # a control's quoted name may follow the quoted text
@@ -235,6 +238,7 @@ def _event_to_action(name: str, args: list[tuple[str, bool]]) -> dict[str, Any] 
         out = {"action": kind}
         nums = []
         saw_text = False
+        any_quoted = any(quoted for _, quoted in args)
         for val, quoted in args:
             low = val.strip().lower()
             if not saw_text:
@@ -249,12 +253,16 @@ def _event_to_action(name: str, args: list[tuple[str, bool]]) -> dict[str, Any] 
                     out["clear"] = False
                 elif low in ("submit", "enter", "return"):
                     out["submit" if kind == "click_type" else "enter"] = True
+                elif low in _NO_RETURN and any_quoted:  # else it is the text itself, without its quotes
+                    out["submit" if kind == "click_type" else "enter"] = False
                 elif val.strip():
                     out["text"] = val
                     saw_text = True
             else:
                 if not quoted and low in ("submit", "enter", "return"):
                     out["submit" if kind == "click_type" else "enter"] = True
+                elif not quoted and low in _NO_RETURN:
+                    out["submit" if kind == "click_type" else "enter"] = False
                 elif not quoted and low == "clear":
                     out["clear"] = True
                 elif not quoted and low in ("noclear", "keep"):

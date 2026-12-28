@@ -395,6 +395,31 @@ class CompactParserTests(unittest.TestCase):
                         self.assertEqual("".join(e[1] for e in events if e[0] == "text"), want["text"])
                         self.assertEqual([e[0] for e in events if e[0] != "text"], ["type_start", "type_end", "event"])
 
+    def test_a_flag_against_return_ends_the_text(self):
+        cases = [(f'«{head}"hello",{flag}»', {**act, "text": "hello", key: False})
+                 for flag in ("false", "noenter", "nosubmit", " False ")
+                 for head, act, key in (("type!", {"action": "type"}, "enter"), ("type!5,6,clear,", {"action": "type", "x": 5, "y": 6, "clear": True}, "enter"),
+                                        ("click_type!5,6,", {"action": "click_type", "x": 5, "y": 6}, "submit"))]
+        cases += [
+            ('«type!"hello",false,"Name"»', {"action": "type", "text": "hello", "enter": False, "control": "Name"}),
+            ('«type!"hello",false', {"action": "type", "text": "hello", "enter": False}),
+            ('«type!5,6,noenter,"hello"»', {"action": "type", "x": 5, "y": 6, "text": "hello", "enter": False}),
+            ('«type!"he said "hi", false hope"»', {"action": "type", "text": 'he said "hi", false hope'}),
+            ('«type!"he said "hi", false hope",false»', {"action": "type", "text": 'he said "hi", false hope', "enter": False}),
+            ('«type!"f("a", false)",enter»', {"action": "type", "text": 'f("a", false)', "enter": True}),
+            ('«type!"["a", false, "b"]"»', {"action": "type", "text": '["a", false, "b"]'}),
+            ('«type!"say "no", noentering"»', {"action": "type", "text": 'say "no", noentering'}),
+            ('«type!"false"»', {"action": "type", "text": "false"}),
+        ]
+        for raw, want in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(compact.parse_compact_action(raw), want)
+                for size in (1, 2, 3, 7):
+                    r = compact.CompactStreamReader()
+                    live = "".join(e[1] for i in range(0, len(raw), size) for e in r.feed(raw[i:i + size]) if e[0] == "text")
+                    self.assertEqual((r.result(), live), (want, want["text"]))
+        self.assertEqual(compact.parse_compact_action("«type!false»"), {"action": "type", "text": "false"})  # nothing else it could be
+
     def test_text_with_inner_quotes_still_streams_as_it_comes(self):
         r = compact.CompactStreamReader()
         got = [[e[1] for e in r.feed(tok) if e[0] == "text"] for tok in ('«click_type!500,560,"delivers ', '"', "10x faster", '"', " inference", ', ok"', ",sub", "mit»")]
@@ -617,6 +642,12 @@ class CompactParserTests(unittest.TestCase):
         rule = "Facts for the answer only, never where things are on the screen or what you will do next"
         for prompt in (compact.COMPACT_CDP_SYSTEM_PROMPT, compact.COMPACT_NATIVE_SYSTEM_PROMPT, cdp_live._LIVE_CUA_SYSTEM_PROMPT):
             self.assertEqual(prompt.count(rule), 1)
+
+    def test_the_native_prompts_share_their_rules_on_failure_and_on_done(self):
+        self.assertIn("hit something else than you meant, try something different", compact.COMPACT_NATIVE_SYSTEM_PROMPT)
+        for prompt in (compact.COMPACT_NATIVE_SYSTEM_PROMPT, native_live.SYSTEM_PROMPT):
+            self.assertIn("try something different", prompt)
+            self.assertIn("Before done, check every part of the goal against the picture and your notes. Copy names and numbers exactly as shown.", prompt)
 
     def test_prompts_ask_for_escaped_quotes(self):
         for prompt in (compact.COMPACT_CDP_SYSTEM_PROMPT, compact.COMPACT_NATIVE_SYSTEM_PROMPT):

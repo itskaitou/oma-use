@@ -841,7 +841,9 @@ def run_live_native_goal(
             did("click" if kind == "type" else kind, label, a)
             typed = ""
             if kind != "type":
-                return f"{ {'double_click': 'double-clicked', 'right_click': 'right-clicked'}.get(kind, 'clicked') } {label or 'there'}"
+                meant = scrub_secrets(a.get("control"))[:60]
+                missed = f" (not {meant!r})" if meant and meant.casefold() != label.casefold() else ""  # the point is on another control
+                return f"{ {'double_click': 'double-clicked', 'right_click': 'right-clicked'}.get(kind, 'clicked') } {label or 'there'}{missed}"
             stop.wait(0.12)
         if kind == "type":
             text = str(a.get("text") or "")
@@ -1068,7 +1070,8 @@ def run_live_native_goal(
                 a, kind, wrong = understood(raw)
                 why = str(a.get("why") or "")[:90]
                 el = at_point(a["x"], a["y"]) if a.get("x") is not None else None
-                label = scrub_secrets(a.get("control") or (el or {}).get("name"))[:60]
+                # what the app says is there, not what the model takes it for
+                label = (scrub_secrets((el or {}).get("name")) or scrub_secrets(a.get("control")))[:60]
                 secret = kind == "type" and "password" in str((el or next((it for it in items if it.get("focused")), None) or {}).get("role") or "")
                 shown = {**a, "text": "[hidden]", "_raw_vlm": "[hidden]", "note": ""} if secret else a
                 _take_note(notes, shown.get("note"))

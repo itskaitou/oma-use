@@ -439,6 +439,32 @@ class Loop(unittest.TestCase):
         d = Desktop(desk(APP), items=[{"role": "button", "raw_role": "push button", "name": "Delete forever", "cx": 600, "cy": 450, "box": [580, 440, 40, 20], "window_id": "0x1"}])
         self.assertEqual(go(d, click("Trash can"))["category"], "destructive")
 
+    def test_the_control_under_the_point_is_named_not_the_one_the_model_meant(self):
+        def key(name):  # under (500, 500) of APP
+            return {"role": "button", "raw_role": "push button", "name": name, "cx": 600, "cy": 450, "box": [580, 440, 40, 20], "window_id": "0x1"}
+        for kind, did in (("click", "clicked"), ("double_click", "double-clicked"), ("right_click", "right-clicked")):
+            for real, meant, want in (("8", "4", "8 (not '4')"), ("Save", " save ", "Save"), ("8", None, "8"), ("", "4", "4"), (None, "4", "4"), (None, None, "there")):
+                with self.subTest(kind=kind, real=real, meant=meant):
+                    d, vlm, seen = Desktop(desk(APP), items=[] if real is None else [key(real)]), Says({**click(meant), "action": kind}), []
+                    self.assertTrue(go(d, vlm=vlm, on_action=lambda i: seen.append(i["label"]))["ok"])
+                    self.assertIn(f"PrevResult: {did} {want} changed:", vlm.prompts[1])
+                    self.assertEqual(seen, [want.split(" (")[0] if want != "there" else ""])
+
+    def test_the_person_is_asked_about_the_control_under_the_point(self):
+        def ask(real, meant):
+            asked = []
+            d = Desktop(desk(APP), items=[{"role": "button", "raw_role": "push button", "name": real, "cx": 600, "cy": 450, "box": [580, 440, 40, 20], "window_id": "0x1"}])
+            r = go(d, click(meant), approval_fn=lambda info: asked.append((info["category"], info["label"])) or "deny")
+            self.assertEqual((r["status"], d.inputs), ("blocked_safety", []))
+            return asked
+        self.assertEqual(ask("Delete forever", "Archive"), [("destructive", "Delete forever")])
+        self.assertEqual(ask("Archive", "Delete forever"), [("destructive", "Archive")])  # what the model means to press counts too
+
+    def test_showing_a_spot_names_the_control_that_is_there(self):
+        d, spots = Desktop(desk(APP), items=[{"role": "button", "raw_role": "push button", "name": "8", "cx": 600, "cy": 450, "box": [580, 440, 40, 20], "window_id": "0x1"}]), []
+        r = go(d, click("4"), show_fn=spots.append)
+        self.assertEqual((r["status"], spots[0]["label"], d.inputs), ("shown", "8", []))
+
     def test_controls_without_a_place_are_only_named(self):
         there = {"role": "button", "raw_role": "button", "box": [100, 50, 90, 30], "cx": 145, "cy": 65, "window_id": "0x1"}
         d, vlm = Desktop(desk(APP), items=[{**there, "name": "Next"}, {**there, "name": "Delete all"}]), Says(click("Next", 40, 15))
