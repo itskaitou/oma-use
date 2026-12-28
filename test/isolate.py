@@ -6,4 +6,5 @@ import tempfile
 
 _STATE = tempfile.mkdtemp(prefix="oma-use-test-state.")
 os.environ["XDG_STATE_HOME"] = _STATE
+os.environ.pop("HYPRLAND_INSTANCE_SIGNATURE", None)  # nor does a test ask the desktop it runs on
 atexit.register(shutil.rmtree, _STATE, ignore_errors=True)

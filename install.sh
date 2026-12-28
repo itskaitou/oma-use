@@ -65,6 +65,7 @@ install -m 0755 "$SRC_DIR/lib/oma_used_skydive.py" "$LIB_DIR/oma_used_skydive.py
 install -m 0755 "$SRC_DIR/lib/oma_use_act.py" "$LIB_DIR/oma_use_act.py"
 install -m 0755 "$SRC_DIR/lib/oma_use_android.py" "$LIB_DIR/oma_use_android.py"
 install -m 0755 "$SRC_DIR/lib/oma_use_approval.py" "$LIB_DIR/oma_use_approval.py"
+install -m 0755 "$SRC_DIR/lib/oma_use_bg_ax.py" "$LIB_DIR/oma_use_bg_ax.py"
 install -m 0755 "$SRC_DIR/lib/oma_use_bg_cdp.py" "$LIB_DIR/oma_use_bg_cdp.py"
 install -m 0755 "$SRC_DIR/lib/oma_use_cdp_live.py" "$LIB_DIR/oma_use_cdp_live.py"
 install -m 0755 "$SRC_DIR/lib/oma_use_compact.py" "$LIB_DIR/oma_use_compact.py"
@@ -86,6 +87,18 @@ install -m 0755 "$SRC_DIR/lib/oma_use_understand.py" "$LIB_DIR/oma_use_understan
 install -m 0755 "$SRC_DIR/lib/oma_use_turns.py" "$LIB_DIR/oma_use_turns.py"
 install -m 0755 "$SRC_DIR/lib/oma_use_voice.py" "$LIB_DIR/oma_use_voice.py"
 install -m 0755 "$SRC_DIR/lib/oma_use_world.py" "$LIB_DIR/oma_use_world.py"
+
+# The compiled core: optional, the scripts do the same without it, only slower and with an interpreter that stays loaded.
+# Moved into place in one step, because a running watcher or hidden display may be using the old one.
+core_note=""
+if cc=$(command -v cc || command -v gcc || command -v clang) &&
+  "$cc" -std=c11 -O2 -o "$LIB_DIR/oma-use-core.new" "$SRC_DIR/src/oma-use-core.c" -lm 2>/dev/null; then
+  mv -f "$LIB_DIR/oma-use-core.new" "$LIB_DIR/oma-use-core"
+else
+  rm -f "$LIB_DIR/oma-use-core.new" "$LIB_DIR/oma-use-core"  # never an old one next to newer scripts
+  core_note="no working C compiler, so the slower scripts are used; for the fast core: omarchy pkg add base-devel, then run this again"
+fi
+
 install -m 0644 "$SRC_DIR/skill/SKILL.md" "$SKILL_DIR/SKILL.md"
 
 # Wire the agent skill into any installed coding-agent harness skill directories
@@ -149,6 +162,7 @@ fi
 
 echo "Installed oma-use into $BIN_DIR"
 echo "Installed agent skill into $SKILL_DIR"
+if [[ -n $core_note ]]; then echo "Note: $core_note"; fi
 if (( ${#linked[@]} > 0 )); then
   printf 'Linked skill into: %s\n' "${linked[*]}"
 fi

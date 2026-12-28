@@ -1136,6 +1136,7 @@ class ShutdownGuard:
 class HyprBackend:
     def __init__(self) -> None:
         self._lua_mode: bool | None = None
+        self._own_session = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
         if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
             rt = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
             hdir = Path(rt) / "hypr"
@@ -1146,11 +1147,34 @@ class HyprBackend:
                         os.environ["HYPRLAND_INSTANCE_SIGNATURE"] = c.name
                         break
 
+    def _ask(self, what: str) -> Any:
+        """Ask Hyprland's socket itself. Only questions, and only the session this process was started in."""
+        if not self._own_session:
+            return None
+        path = f"{os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}'}/hypr/{self._own_session}/.socket.sock"
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(3.0)
+                s.connect(path)
+                s.sendall(f"j/{what}".encode())
+                got = b""
+                while chunk := s.recv(65536):
+                    got += chunk
+            return json.loads(got.decode("utf-8", errors="replace"))
+        except (OSError, ValueError):
+            return None  # hyprctl may know better
+
     def json_cmd(self, *args: str) -> Any:
+        got = self._ask(" ".join(args))
+        if got is not None:
+            return got
         r = subprocess.run(["hyprctl", "-j", *args], capture_output=True, text=True, check=True)
         return json.loads(r.stdout)
 
     def get_option(self, opt: str) -> Any:
+        got = self._ask(f"getoption {opt}")
+        if got is not None:
+            return got
         r = subprocess.run(["hyprctl", "-j", "getoption", opt], capture_output=True, text=True)
         if r.returncode != 0:
             return None
@@ -2135,6 +2159,43 @@ def hyprland_socket2_path() -> Path | None:
     return p if p.exists() else None
 
 
+def auto_save_once(guard: ShutdownGuard, backend: HyprBackend, cfg: dict[str, Any]) -> str:
+    """Save the layout unless it is off, being restored, or looks like a desktop on its way out. Returns what happened."""
+    if not cfg.get("auto_save", False):
+        return "off"
+    if is_restore_in_progress():
+        return "restoring"
+    stopping, _reason = is_system_stopping()
+    if stopping:
+        return "system_stopping"
+    try:
+        snap = capture_snapshot(backend)
+    except Exception:
+        return "no_snapshot"
+    live_cnt = count_snapshot_windows(snap)
+    target_name = cfg.get("default_name") or "last"
+    saved_cnt = 0
+    existing_p = layouts_dir() / f"{target_name}.json"
+    if existing_p.is_file():
+        try:
+            saved_cnt = count_snapshot_windows(json.loads(existing_p.read_text(encoding="utf-8")))
+        except Exception:
+            saved_cnt = 0
+    allowed, why = guard.evaluate(live_cnt, saved_cnt, system_stopping=stopping)
+    if allowed:
+        save_named_snapshot(target_name, snap, force=False)
+    return "saved" if allowed else why
+
+
+def cmd_autosave(args: argparse.Namespace) -> int:
+    """One save for `oma-use-core watch`, which stays resident in place of this interpreter."""
+    guard = ShutdownGuard()
+    now = time.monotonic()
+    guard.close_times = [now - float(a) for a in args.close_ages.split(",") if a]
+    print(auto_save_once(guard, HyprBackend(), load_config()))
+    return 0
+
+
 def cmd_watch(args: argparse.Namespace) -> int:
     stop_flag = False
 
@@ -2189,29 +2250,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
                     cfg = load_config()
                     if time.monotonic() - dirty_since >= dirty_delay:
                         dirty_since = None
-                        if not cfg.get("auto_save", False):
-                            continue
-                        if is_restore_in_progress():
-                            continue
-                        stopping, _reason = is_system_stopping()
-                        if stopping:
-                            continue
-                        try:
-                            snap = capture_snapshot(backend)
-                        except Exception:
-                            continue
-                        live_cnt = count_snapshot_windows(snap)
-                        target_name = cfg.get("default_name") or "last"
-                        saved_cnt = 0
-                        existing_p = layouts_dir() / f"{target_name}.json"
-                        if existing_p.is_file():
-                            try:
-                                saved_cnt = count_snapshot_windows(json.loads(existing_p.read_text(encoding="utf-8")))
-                            except Exception:
-                                saved_cnt = 0
-                        allowed, _why = guard.evaluate(live_cnt, saved_cnt, system_stopping=stopping)
-                        if allowed:
-                            save_named_snapshot(target_name, snap, force=False)
+                        auto_save_once(guard, backend, cfg)
         except OSError:
             time.sleep(2.0)
         finally:
@@ -2537,6 +2576,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_watch = sub.add_parser("watch", help="Background Hyprland event watcher (run by systemd user service)")
     p_watch.set_defaults(func=cmd_watch)
+
+    p_one = sub.add_parser("autosave", help="One automatic save (called by the compiled watcher)")
+    p_one.add_argument("--close-ages", default="", help="How many seconds ago windows were closed, with commas")
+    p_one.set_defaults(func=cmd_autosave)
 
     return p
 

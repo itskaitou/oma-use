@@ -3,3 +3,4 @@
 __pycache__/
 *.pyc
 /tmp/
+lib/oma-use-core

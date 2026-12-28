@@ -4,6 +4,20 @@
 
 set -euo pipefail
 
+# The commands agents call most, without starting an interpreter. Status 75: the core cannot answer this one, go on here.
+case "${1:-}" in
+  state|windows|ls)
+    if [[ ${OMA_USE_CORE:-1} != 0 && -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]]; then
+      for candidate in "${BASH_SOURCE[0]%/*}/../lib/oma-use/oma-use-core" "${BASH_SOURCE[0]%/*}/../lib/oma-use-core"; do
+        [[ -x $candidate ]] || continue
+        core_cmd="${1/#ls/windows}" core_rc=0
+        "$candidate" "$core_cmd" "${@:2}" || core_rc=$?
+        (( core_rc == 75 )) || exit "$core_rc"
+        break
+      done
+    fi ;;
+esac
+
 OMA_USE_VERSION="0.5.0"
 
 # Resolve script directory (follows symlinks)
@@ -54,6 +68,16 @@ lib_file() {
     fi
   done
   echo "oma-use: missing library helper: $name" >&2
+  return 1
+}
+
+# The compiled core, when install.sh could build it
+core_bin() {
+  local candidate
+  [[ ${OMA_USE_CORE:-1} != 0 ]] || return 1
+  for candidate in "$OMA_USE_BIN_DIR/../lib/oma-use/oma-use-core" "$OMA_USE_BIN_DIR/../lib/oma-use-core"; do
+    [[ -x $candidate ]] && { printf '%s' "$candidate"; return 0; }
+  done
   return 1
 }
 
@@ -469,31 +493,20 @@ shot_composite_workspace() {
   local tmp_dir
   tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/oma-use-ws-XXXXXX")
   oma_tmp_guard "$tmp_dir"
-  local got_any=0 count idx
-  count=$(jq 'length' <<<"$wins_json")
-  local entries='[]'
-  for (( idx=0; idx<count; idx++ )); do
-    local sid x y w h cls title
-    sid=$(jq -r ".[$idx].stableId // \"\"" <<<"$wins_json")
-    x=$(jq -r ".[$idx].at[0] // 0" <<<"$wins_json")
-    y=$(jq -r ".[$idx].at[1] // 0" <<<"$wins_json")
-    w=$(jq -r ".[$idx].size[0] // 0" <<<"$wins_json")
-    h=$(jq -r ".[$idx].size[1] // 0" <<<"$wins_json")
-    cls=$(jq -r ".[$idx].class // \"\"" <<<"$wins_json")
-    title=$(jq -r ".[$idx].title // \"\"" <<<"$wins_json")
-    local wfile="$tmp_dir/win-${idx}.png"
+  local got_any=0 idx=0 sid wfile files=()
+  while IFS= read -r sid; do
+    wfile="$tmp_dir/win-${idx}.png"
     if [[ -n $sid ]]; then
-      timeout 2 env WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-${OMA_HOST_WAYLAND_DISPLAY:-}}" grim -T "$sid" "$wfile" >/dev/null 2>&1 || true
+      timeout 2 env WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-${OMA_HOST_WAYLAND_DISPLAY:-}}" grim -T "$sid" "$wfile" </dev/null >/dev/null 2>&1 || true
     fi
-    if [[ -s $wfile ]]; then
-      got_any=1
-    else
-      wfile=""
-    fi
-    entries=$(jq --arg file "$wfile" --argjson x "$x" --argjson y "$y" --argjson w "$w" --argjson h "$h" \
-      --arg cls "$cls" --arg title "$title" \
-      '. + [{file: $file, x: $x, y: $y, w: $w, h: $h, class: $cls, title: $title}]' <<<"$entries")
-  done
+    if [[ -s $wfile ]]; then got_any=1; else wfile=""; fi
+    files+=("$wfile")
+    idx=$((idx + 1))
+  done < <(jq -r '.[] | .stableId // ""' <<<"$wins_json")
+  local entries
+  entries=$(jq '[., $ARGS.positional] | transpose | map(select(.[0] != null) | . as [$w, $file]
+    | {file: ($file // ""), x: ($w.at[0] // 0), y: ($w.at[1] // 0), w: ($w.size[0] // 0), h: ($w.size[1] // 0), class: ($w.class // ""), title: ($w.title // "")})' \
+    --args "${files[@]}" <<<"$wins_json")
 
   if (( got_any == 0 )); then
     rm -rf "$tmp_dir"
@@ -501,10 +514,7 @@ shot_composite_workspace() {
   fi
 
   local mon_x mon_y mon_w mon_h
-  mon_x=$(jq -r '.x // 0' <<<"$mon_json")
-  mon_y=$(jq -r '.y // 0' <<<"$mon_json")
-  mon_w=$(jq -r '.width // 1920' <<<"$mon_json")
-  mon_h=$(jq -r '.height // 1080' <<<"$mon_json")
+  read -r mon_x mon_y mon_w mon_h < <(jq -r '"\(.x // 0) \(.y // 0) \(.width // 1920) \(.height // 1080)"' <<<"$mon_json")
 
   if command -v python3 >/dev/null 2>&1 && python3 -c "import PIL" 2>/dev/null; then
     python3 - "$out" "$mon_x" "$mon_y" "$mon_w" "$mon_h" "$entries" <<'PY'
@@ -536,22 +546,14 @@ PY
     [[ -s $out ]] && return 0 || return 1
   elif command -v magick >/dev/null 2>&1; then
     local magick_args=(-size "${mon_w}x${mon_h}" "xc:#121216")
-    local e_count e_i
-    e_count=$(jq 'length' <<<"$entries")
-    for (( e_i=0; e_i<e_count; e_i++ )); do
-      local ef ex ey ew eh rx ry
-      ef=$(jq -r ".[$e_i].file" <<<"$entries")
+    local ef ex ey ew eh rx ry ox oy
+    while IFS=$'\t' read -r ex ey ew eh ef; do
       [[ -n $ef && -s $ef ]] || continue
-      ex=$(jq -r ".[$e_i].x" <<<"$entries")
-      ey=$(jq -r ".[$e_i].y" <<<"$entries")
-      ew=$(jq -r ".[$e_i].w" <<<"$entries")
-      eh=$(jq -r ".[$e_i].h" <<<"$entries")
       rx=$(( ex - mon_x )); ry=$(( ey - mon_y ))
-      local ox oy
       (( rx >= 0 )) && ox="+$rx" || ox="$rx"
       (( ry >= 0 )) && oy="+$ry" || oy="$ry"
       magick_args+=("(" "$ef" -resize "${ew}x${eh}!" ")" -geometry "${ox}${oy}" -composite)
-    done
+    done < <(jq -r '.[] | [.x, .y, .w, .h, .file] | @tsv' <<<"$entries")
     magick "${magick_args[@]}" "$out" 2>/dev/null || true
     rm -rf "$tmp_dir"
     [[ -s $out ]] && return 0 || return 1
@@ -1520,7 +1522,10 @@ case "$sub" in
   arrange)         exec python3 "$(lib_file oma-use-arrange.py)" arrange "$@" ;;
   window|win)      cmd_window "$@" ;;
   workspace|ws)    cmd_workspace "$@" ;;
-  layout)          exec python3 "$(lib_file oma-use-layout.py)" "$@" ;;
+  layout)          if [[ ${1:-} == watch && $# -eq 1 && ${OMA_USE_CORE:-1} != 0 && -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]] && core=$(core_bin); then
+                     exec "$core" watch -- python3 "$(lib_file oma-use-layout.py)" autosave
+                   fi
+                   exec python3 "$(lib_file oma-use-layout.py)" "$@" ;;
   shot|screenshot) cmd_shot "$@" ;;
   record|rec)      cmd_record "$@" ;;
   launch|open)     cmd_launch "$@" ;;
