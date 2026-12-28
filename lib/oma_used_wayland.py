@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import collections
 from dataclasses import dataclass, field
+import fcntl
 import mmap
 import os
 import select
@@ -394,6 +395,26 @@ class ShmFrameWriter:
             self._write_header_locked(int(time.time() * 1000) if ts_ms is None else int(ts_ms))
             return self._seq
 
+    def watched(self) -> bool:
+        """Whether anybody still has the frames open."""
+        try:
+            fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(self._fd, fcntl.LOCK_UN)
+        except OSError:
+            return True
+        # Nobody took the lock, but a viewer of another make may read the file without one
+        want, me = os.path.realpath(self.path), str(os.getpid())
+        for pid in filter(str.isdigit, os.listdir("/proc")):
+            if pid == me:
+                continue
+            try:
+                with open(f"/proc/{pid}/maps", encoding="utf-8", errors="replace") as fh:
+                    if want in fh.read():
+                        return True
+            except OSError:
+                continue
+        return False
+
     def update_cursor(self, x: int, y: int) -> None:
         """Update live 60fps cursor coordinates in-place (<0.01 ms, zero pixel copy)."""
         with self._lock:
@@ -461,6 +482,10 @@ class ShmFrameReader:
         if st.st_size < SHM_HEADER_SIZE:
             os.close(fd)
             raise ValueError(f"SHM file too small: {self.path}")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)  # tells the writer that somebody looks; gone with this process
+        except OSError:
+            pass
         self._fd = fd
         self._size = st.st_size
         self._ino = st.st_ino
@@ -517,7 +542,8 @@ class ShmFrameReader:
             self._maybe_remap()
             if end > self._size:
                 return None
-        buf = bytearray(self._mm[off:end])
+        with memoryview(self._mm) as whole, whole[off:end] as part:
+            buf = bytearray(part)  # the reader's own: a viewer draws from it while the next frame comes
         self._last_seq = hdr["seq"]
         # If format is RGBX/ABGR8888 (R,G,B,X), swap R and B for Cairo FORMAT_RGB24 (BGRX)
         if hdr["shm_format"] in (DRM_FORMAT_XBGR8888, DRM_FORMAT_ABGR8888):
@@ -602,7 +628,9 @@ def capture_shm_jpeg(shm_path: str, out_path: str, max_width: int = 448, quality
         if w <= 0 or h <= 0 or len(buf) < h * stride:
             return False
         from PIL import Image
-        im = Image.frombuffer("RGBX", (w, h), bytes(buf), "raw", "BGRX", stride, 1).convert("RGB")
+        im = Image.frombuffer("RGB", (w, h), buf, "raw", "BGRX", stride, 1)
+        if im.mode != "RGB":  # some Pillow versions keep RGBX as it is
+            im = im.convert("RGB")
         if max_width > 0 and w > max_width:
             nh = max(28, int(round(h * (max_width / float(w)))))
             im = im.resize((max_width, nh), Image.Resampling.BILINEAR)
@@ -1399,24 +1427,27 @@ def diff_signatures(sig_a: bytes, sig_b: bytes) -> float:
     return total / (255.0 * len(sig_a))
 
 
-def _encode_png_stdlib(rgb_bytes: bytes, width: int, height: int) -> bytes:
-    """Zero-dependency PNG encoder fallback when Pillow is absent."""
+def _encode_png_rows(rows, width: int, height: int) -> bytes:
+    """Zero-dependency PNG encoder fallback when Pillow is absent. rows gives the RGB bytes of each line."""
     def chunk(tag: bytes, data: bytes) -> bytes:
-        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(data, zlib.crc32(tag)) & 0xFFFFFFFF)
 
-    raw = bytearray()
-    row_len = width * 3
-    mv = memoryview(rgb_bytes)
-    for y in range(height):
-        raw.append(0)
-        raw.extend(mv[y * row_len : (y + 1) * row_len])
-    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    squeeze, packed = zlib.compressobj(level=1), []
+    for line in rows:
+        packed.append(squeeze.compress(b"\0"))  # no filter
+        packed.append(squeeze.compress(line))
+    packed.append(squeeze.flush())
     return (
         b"\x89PNG\r\n\x1a\n"
-        + chunk(b"IHDR", ihdr)
-        + chunk(b"IDAT", zlib.compress(bytes(raw), level=1))
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", b"".join(packed))
         + chunk(b"IEND", b"")
     )
+
+
+def _encode_png_stdlib(rgb_bytes: bytes, width: int, height: int) -> bytes:
+    mv, row = memoryview(rgb_bytes), width * 3
+    return _encode_png_rows((mv[y * row : (y + 1) * row] for y in range(height)), width, height)
 
 
 def save_raw_frame(
@@ -1448,25 +1479,18 @@ def save_raw_frame(
             img.save(out_path, format="PNG", compress_level=1)
         return {"path": out_path, "width": img.width, "height": img.height, "bytes": os.path.getsize(out_path)}
     except Exception:
-        # Pure stdlib BGRX -> RGB conversion
-        is_rgbx = shm_format in (DRM_FORMAT_XBGR8888, DRM_FORMAT_ABGR8888)
-        rgb = bytearray(width * height * 3)
+        # Pure stdlib BGRX -> RGB conversion, a row at a time so that no second whole picture is needed
+        order = (0, 1, 2) if shm_format in (DRM_FORMAT_XBGR8888, DRM_FORMAT_ABGR8888) else (2, 1, 0)
         mv = memoryview(raw)
-        dst = 0
-        for y in range(height):
-            row = y * stride
-            for x in range(width):
-                p = row + x * 4
-                if is_rgbx:
-                    rgb[dst] = mv[p]
-                    rgb[dst + 1] = mv[p + 1]
-                    rgb[dst + 2] = mv[p + 2]
-                else:
-                    rgb[dst] = mv[p + 2]
-                    rgb[dst + 1] = mv[p + 1]
-                    rgb[dst + 2] = mv[p]
-                dst += 3
-        png = _encode_png_stdlib(bytes(rgb), width, height)
+
+        def rows():
+            line = bytearray(width * 3)
+            for y in range(height):
+                row = mv[y * stride : y * stride + width * 4]
+                for to, c in enumerate(order):
+                    line[to::3] = row[c::4]
+                yield line
+        png = _encode_png_rows(rows(), width, height)
         with open(out_path, "wb") as fh:
             fh.write(png)
         return {"path": out_path, "width": width, "height": height, "bytes": len(png)}
@@ -1546,6 +1570,9 @@ class WaylandCaptureRing:
         self._shm_fps = 60
         self._shm_frames_published = 0
         self._shm_started_at = 0.0
+        self._asked_at = 0.0
+        self._watched_at = 0.0
+        self._unwatched = 0
 
     def _alloc_id(self) -> int:
         oid = self._next_id
@@ -1837,20 +1864,15 @@ class WaylandCaptureRing:
             tokens.append(data[start:idx])
         idx += 1  # single whitespace after maxval
         w, h = int(tokens[0]), int(tokens[1])
-        rgb = data[idx:]
-        # Pack into XBGR8888 (RGBX) 4-byte stride for uniform downstream handling
-        buf = bytearray(w * h * 4)
-        src = 0
-        dst = 0
         n_pix = w * h
-        for _ in range(n_pix):
-            buf[dst] = rgb[src]
-            buf[dst + 1] = rgb[src + 1]
-            buf[dst + 2] = rgb[src + 2]
-            buf[dst + 3] = 255
-            src += 3
-            dst += 4
-        return bytes(buf), w, h, w * 4, DRM_FORMAT_XBGR8888
+        if len(data) - idx < n_pix * 3:
+            raise RuntimeError("grim fallback sent half a picture")
+        # Pack into XBGR8888 (RGBX) 4-byte stride for uniform downstream handling
+        rgb = memoryview(data)[idx : idx + n_pix * 3]
+        buf = bytearray(b"\xff") * (n_pix * 4)
+        for c in range(3):
+            buf[c::4] = rgb[c::3]
+        return buf, w, h, w * 4, DRM_FORMAT_XBGR8888
 
     def capture_region(self, region: list[int], out_path: str, dpms_on: bool = True, max_width: int = 0, jpeg_quality: int = 78) -> dict:
         """A JPEG of [x, y, width, height] in window coordinates. grim does the scaling and turning of the monitors it lies on."""
@@ -1885,10 +1907,10 @@ class WaylandCaptureRing:
             return {"ok": False, "error": "dpms_off", "dpms": False, "changed": False}
 
         with self._lock:
-            t0 = time.monotonic()
+            t0 = self._asked_at = time.monotonic()
             # Fast path: when 60fps SHM pump is actively streaming, reuse latest warm frame directly
             # without tearing down the persistent ext_image_copy_capture_v1 session!
-            if self._shm_writer is not None and self._ring:
+            if self._shm_writer is not None and self._ring and self._ring[-1].raw:
                 last = self._ring[-1]
                 now_ms = int(time.time() * 1000)
                 if (now_ms - last.ts_ms) < 250:
@@ -1924,7 +1946,7 @@ class WaylandCaptureRing:
                     monitor=monitor, force_fresh=force
                 )
             except TimeoutError:
-                if self._ring and not force:
+                if self._ring and self._ring[-1].raw and not force:
                     last = self._ring[-1]
                     raw, w, h, stride, fmt, compositor_changed = (
                         last.raw, last.width, last.height, last.stride, last.shm_format, False
@@ -1972,6 +1994,8 @@ class WaylandCaptureRing:
                 self._ring.append(frame)
             else:
                 frame = self._ring[-1]
+                if not frame.raw:  # let go while nobody asked; the picture is still the same one
+                    frame.raw = raw
 
             saved = None
             if out_path:
@@ -2114,6 +2138,32 @@ class WaylandCaptureRing:
                 self._shm_writer.close(unlink=unlink)
                 self._shm_writer = None
             self._shm_path = ""
+
+    def rest(self, idle_s: float = 20.0, unwatched_s: float = 30.0) -> bool:
+        """Called every few seconds. Lets go of the pixels nobody asked for lately, and of a stream whose viewer died.
+
+        The small signature stays, so the next capture still knows whether anything changed. True if memory came free."""
+        now = time.monotonic()
+        if self._shm_writer is not None:
+            writer = self._shm_writer
+            if now - self._shm_started_at < unwatched_s or now - self._watched_at < unwatched_s / 2:
+                return False
+            if writer.watched():
+                self._watched_at, self._unwatched = now, 0
+                return False
+            self._watched_at = now
+            self._unwatched += 1
+            if self._unwatched < 2:  # once can be a viewer that is just opening it again
+                return False
+            self._unwatched = 0
+            self.stop_shm_stream(unlink=True)
+        with self._lock:
+            if self._shm_writer is not None or now - self._asked_at < idle_s or not (self._pool_mm is not None or any(f.raw for f in self._ring)):
+                return False
+            for f in self._ring:
+                f.raw = b""
+        self.close()  # the capture session has a buffer of the same size
+        return True
 
     def drop_frames(self) -> None:
         with self._lock:

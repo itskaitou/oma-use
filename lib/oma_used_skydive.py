@@ -18,7 +18,6 @@ import os
 import subprocess
 import threading
 import time
-import urllib.request
 from typing import Any, Callable
 
 
@@ -447,6 +446,7 @@ def post_coloring_book_cursor(
             "y": y,
             "action": action,
         }).encode("utf-8")
+        import urllib.request  # 4 MB, for a call few people make
         req = urllib.request.Request(
             f"{base_url.rstrip('/')}/api/cursors",
             data=payload,

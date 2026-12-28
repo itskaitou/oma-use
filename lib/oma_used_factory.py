@@ -23,7 +23,6 @@ import sys
 import threading
 import time
 import urllib.parse
-import urllib.request
 import uuid
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -31,6 +30,7 @@ _BIN_DIR = os.path.abspath(os.path.join(_HERE, "..", "bin"))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
+from oma_use_bg_ax import http_json  # noqa: E402
 from oma_use_telemetry import (  # noqa: E402
     append_slot_log,
     events_log_path,
@@ -46,6 +46,22 @@ from oma_use_telemetry import (  # noqa: E402
 MAX_FACTORY_SLOTS = 32
 DEFAULT_MAX_SLOTS = 8
 DEFAULT_SLOT_SIZE = "960x540"
+
+SLOT_MB = 450         # one hidden display with a browser
+MEMORY_KEEP_MB = 1500  # what stays free for the person's own work
+SLOT_WARMUP_S = 25.0  # a slot younger than this has not taken its memory yet, so /proc/meminfo does not show it
+
+
+def memory_available_mb() -> int | None:
+    """What programs can still get without swapping; None if the kernel does not say."""
+    try:
+        with open(os.environ.get("OMA_USE_MEMINFO") or "/proc/meminfo", encoding="ascii", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) // 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
 
 
 def _ws_send_text(sock: socket.socket, text: str) -> None:
@@ -72,8 +88,7 @@ def _cdp_navigate(port: int, url: str, timeout: float = 1.8) -> bool:
     if not port or not url:
         return False
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{int(port)}/json", timeout=min(timeout, 1.0)) as resp:
-            targets = json.loads(resp.read().decode("utf-8"))
+        targets = http_json(int(port), "/json", timeout=min(timeout, 1.0))
     except Exception:
         return False
     page_targets = [
@@ -87,8 +102,7 @@ def _cdp_navigate(port: int, url: str, timeout: float = 1.8) -> bool:
         tid = str(extra.get("id") or "")
         if tid:
             try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{int(port)}/json/close/{tid}", timeout=0.3):
-                    pass
+                http_json(int(port), f"/json/close/{tid}", timeout=0.3)  # answers in words, not JSON
             except Exception:
                 pass
     ws_url = str(page_targets[0]["webSocketDebuggerUrl"])
@@ -348,6 +362,7 @@ class FactoryJob:
     keep_open: bool = False
     max_steps: int = 0
     confirm_irreversible: bool = False
+    force: bool = False  # start it also when memory is short
     ask: bool = False  # wait for a person when SafetyGuard stops an action, instead of ending the job
     mode: str = "run"  # "run" | "attach"
     session_override: str = ""
@@ -389,6 +404,7 @@ class FactorySlot:
     cursor_x: int = 0
     cursor_y: int = 0
     started_at: float = field(default_factory=time.monotonic)
+    opened_at: float = field(default_factory=time.monotonic)  # not reset when the slot takes its next job
     wall_started_at: float = field(default_factory=time.time)
     finished_at: float | None = None
     safety_category: str = ""
@@ -487,6 +503,7 @@ class FactoryManager:
         self._history: collections.deque[dict] = collections.deque(maxlen=64)
         self._voice_focus_slot: str = ""
         self._voice_focus_locked: bool = False
+        self._mem_fn = memory_available_mb if job_runner is None else (lambda: None)  # a stand-in runner opens no displays
 
     def _emit(self, event_type: str, slot: FactorySlot | None = None, **extra) -> dict:
         with self._lock:
@@ -552,7 +569,9 @@ class FactoryManager:
             if max_slots is not None:
                 self.max_slots = max(1, min(MAX_FACTORY_SLOTS, int(max_slots)))
             self._drain_queue_locked()
-            return {"ok": True, "max_slots": self.max_slots}
+            free = self._mem_fn()
+            fits = None if free is None else max(1, len(self._slots) + (free - MEMORY_KEEP_MB) // SLOT_MB)
+            return {"ok": True, "max_slots": self.max_slots, "fits_in_memory": fits}
 
     def submit(
         self,
@@ -566,6 +585,7 @@ class FactoryManager:
         keep_open: bool = False,
         max_steps: int = 0,
         confirm_irreversible: bool = False,
+        force: bool = False,
         ask: bool = False,
         mode: str = "run",
         session: str = "",
@@ -588,6 +608,7 @@ class FactoryManager:
             keep_open=bool(keep_open),
             max_steps=max(0, int(max_steps)),
             confirm_irreversible=bool(confirm_irreversible),
+            force=bool(force),
             ask=bool(ask),
             mode="attach" if mode == "attach" else "run",
             session_override=str(session or "").strip(),
@@ -621,7 +642,7 @@ class FactoryManager:
                         "active_count": len(self._slots),
                         "max_slots": self.max_slots,
                     }
-            free_num = self._next_free_slot_locked(preferred=pref)
+            free_num = self._next_free_slot_locked(preferred=pref, job=job)
             if free_num is None:
                 # Zero-flicker warm in-place reuse of any idle finished keep_open slot (0 tile respawns, 0 arrange!)
                 reusable = [
@@ -659,8 +680,9 @@ class FactoryManager:
             closing_to_wait._closed_event.wait(timeout=18.0)
 
         with self._lock:
-            free_num = self._next_free_slot_locked(preferred=pref)
+            free_num = self._next_free_slot_locked(preferred=pref, job=job)
             if free_num is None:
+                short = len(self._slots) < self.max_slots  # a slot is free, memory is not
                 self._queue.append(job)
                 self._emit("slot.queued", job_id=job.job_id, name=job.name, queue_pos=len(self._queue))
                 log_event(
@@ -675,6 +697,7 @@ class FactoryManager:
                     "queued": True,
                     "job_id": job.job_id,
                     "queue_position": len(self._queue),
+                    "waiting_for": "memory" if short else "slot",
                     "active_count": len(self._slots),
                     "max_slots": self.max_slots,
                 }
@@ -692,8 +715,19 @@ class FactoryManager:
                 "max_slots": self.max_slots,
             }
 
-    def _next_free_slot_locked(self, preferred: int | None = None) -> int | None:
+    def _fits_in_memory_locked(self) -> bool:
+        """Whether one more slot leaves the desktop enough. The first one may always start, or nothing ever would."""
+        own = [s for s in self._slots.values() if s.job.mode == "run"]
+        free = self._mem_fn() if own else None
+        if free is None:
+            return True
+        young = sum(time.monotonic() - s.opened_at < SLOT_WARMUP_S for s in own)
+        return free - young * SLOT_MB - SLOT_MB >= MEMORY_KEEP_MB
+
+    def _next_free_slot_locked(self, preferred: int | None = None, job: FactoryJob | None = None) -> int | None:
         if len(self._slots) >= self.max_slots:
+            return None
+        if job is not None and job.mode == "run" and not job.force and not self._fits_in_memory_locked():
             return None
         if preferred is not None and 1 <= preferred <= self.max_slots and preferred not in self._slots:
             return preferred
@@ -1195,7 +1229,7 @@ class FactoryManager:
 
     def _drain_queue_locked(self) -> None:
         while self._queue:
-            free_num = self._next_free_slot_locked()
+            free_num = self._next_free_slot_locked(job=self._queue[0])
             if free_num is None:
                 break
             nxt = self._queue.popleft()
@@ -1409,6 +1443,8 @@ class FactoryManager:
                     gone.append(s.slot_id)
         for slot_id in gone:
             self.stop(slot_id=slot_id)
+        with self._lock:
+            self._drain_queue_locked()  # memory can come free without a slot ending
         return busy
 
     def shutdown(self) -> None:
@@ -1504,6 +1540,7 @@ def factory_main(argv: list[str] | None = None, prog: str = "oma-use swarm") -> 
     p_sub.add_argument("--reap-delay", type=float, default=1.4, help="Seconds to flash Done before reaping slot")
     p_sub.add_argument("--max-steps", type=int, default=0, help="Hard step cap (0 = unified progress/churn guard)")
     p_sub.add_argument("--confirm-irreversible", action="store_true")
+    p_sub.add_argument("--force", action="store_true", help="Start it also when memory is short (otherwise it waits in the queue)")
     p_sub.add_argument("--ask", action="store_true", help="When SafetyGuard stops an action, wait up to 120 s for a person to approve or deny it")
     p_sub.add_argument("--wait", action="store_true", help="Wait until submitted job completes")
     p_sub.add_argument("--socket", default=None)
@@ -1640,6 +1677,8 @@ def factory_main(argv: list[str] | None = None, prog: str = "oma-use swarm") -> 
             print(json.dumps(res, indent=2))
         else:
             print(f"Swarm max_slots={res.get('max_slots')} (cap={MAX_FACTORY_SLOTS})")
+            if res.get("fits_in_memory") is not None and res["fits_in_memory"] < int(res.get("max_slots") or 0):
+                print(f"Free memory is enough for about {res['fits_in_memory']} now; more jobs wait in the queue until some is free")
         return 0 if res.get("ok") else 1
 
     if args.cmd == "status":
@@ -1688,6 +1727,7 @@ def factory_main(argv: list[str] | None = None, prog: str = "oma-use swarm") -> 
                 "reap_delay_s": args.reap_delay,
                 "max_steps": args.max_steps,
                 "confirm_irreversible": bool(args.confirm_irreversible),
+                "force": bool(args.force),
                 "ask": bool(args.ask),
             },
             sock_path=sock,
@@ -1711,7 +1751,8 @@ def factory_main(argv: list[str] | None = None, prog: str = "oma-use swarm") -> 
             print(json.dumps(res, indent=2))
         else:
             if res.get("queued"):
-                print(f"Queued {job_id} (position {res.get('queue_position')})")
+                why = "; waiting for free memory, --force starts it anyway" if res.get("waiting_for") == "memory" else ""
+                print(f"Queued {job_id} (position {res.get('queue_position')}{why})")
             else:
                 print(f"Dispatched {job_id} -> {res.get('slot_id')} ({res.get('target')})")
         return 0

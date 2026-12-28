@@ -695,8 +695,15 @@ class OmaUsedServer:
             try:
                 self._drop_gone_displays()
                 self._mark_busy_displays()
+                self._rest_captures()
             except Exception:
                 pass
+
+    def _rest_captures(self) -> None:
+        with self._lock:
+            rings = [c.capture_ring for c in self._contexts.values() if c.capture_ring is not None]
+        if any([r.rest() for r in rings]):
+            _give_back_memory()
 
     def _mark_busy_displays(self) -> None:  # not in the loop above, whose variables would hold the last context
         busy = self.factory.tend(_socket_alive)
@@ -796,6 +803,7 @@ class OmaUsedServer:
                     keep_open=bool(params.get("keep_open", False)),
                     max_steps=int(params["max_steps"]) if params.get("max_steps") is not None else 0,
                     confirm_irreversible=bool(params.get("confirm_irreversible", False)),
+                    force=bool(params.get("force", False)),
                     ask=bool(params.get("ask", False)),
                     mode=str(params.get("mode") or "run"),
                     session=str(params.get("session") or ""),
