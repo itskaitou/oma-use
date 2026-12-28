@@ -148,6 +148,7 @@ _SCROLL_WORDS = ("up", "down", "end", "to_end", "bottom", "top", "little", "lot"
 _TAKES_NUMBERS = frozenset({"click", "double_click", "right_click", "scroll_click", "select", "scroll"})
 _TAKES_NAME = frozenset({"click_type", "type", "select"})  # a control's quoted name may follow the quoted text
 _NO_ARGS = frozenset({"back", "read_text", "scroll", "wait", "need_vision"})  # complete without any
+_LEAD_NOTE = 'note!"'  # how a reply starts whose first `«` was left out
 _STRAY_ENDS_MAX = 4  # this many `»` or `>` after a `»` may be a sloppy end of the command; typing must not wait for more
 _NAME_MAX = 120  # a longer quoted run after `",` is prose, and typing must not wait for it
 _QUOTED_NAME = re.compile(r'"(?:\\.|[^"\\\n])*"')
@@ -183,7 +184,7 @@ def _quote_closes(kind: str, buf: str) -> bool | None:
             return None
         if buf[i] in "»>":
             return True
-        if buf[i] == ";" and kind == "note":  # «note!"..."; scroll!down,4»
+        if buf[i] in ";«" and kind == "note":  # «note!"..."; scroll!down,4» or note!"..."«scroll!down,4»
             return _command_follows(buf[i + 1:])
         if buf[i] != ",":
             return False
@@ -425,6 +426,7 @@ class CompactStreamReader:
     Stray `»` or `>` in between (`»>`) are dropped (see _mark_closes).
     And they forget the `«` after a note's `»`: the name of a command and its `!` right there open it too, as long as there is
     no action yet. Such a bare command may turn out to be prose ("Done! I clicked it"), and is then dropped (see _is_prose).
+    A reply may also start with `note!"` without its `«`; no other command is taken that way.
 
     Ignores `<think>...</think>` blocks even when split across token boundaries.
     """
@@ -433,6 +435,7 @@ class CompactStreamReader:
         self._state = "outside"  # outside | think | name | args | quoted | typed
         self._think_buf = ""
         self._after_note: str | None = None  # what came after a note's `»` while it may still be the name of a command
+        self._lead: str | None = ""  # how the reply starts, while that may still be a note without its `«`
         self._bare = False  # the command being read had no `«`
         self._name = ""
         self._args: list[tuple[str, bool]] = []
@@ -570,6 +573,14 @@ class CompactStreamReader:
     def _take(self, c: str) -> None:
         st = self._state
         if st == "outside":
+            if self._lead is not None and (self._lead or not c.isspace()):
+                self._lead = (self._lead + c).lower()
+                if self._lead == _LEAD_NOTE:
+                    self._lead, self._name, self._bare, self._state = None, "note", True, "args"
+                    self._take(c)
+                    return
+                if not _LEAD_NOTE.startswith(self._lead):
+                    self._lead = None
             if c == "«":
                 self._think_buf = ""
                 self._after_note = None
@@ -598,6 +609,7 @@ class CompactStreamReader:
             if self._think_buf.lower().endswith("</think>"):
                 self._think_buf = ""
                 self._state = "outside"
+                self._lead = "" if not self._events else None
             return
 
         if st == "name":
@@ -644,7 +656,8 @@ class CompactStreamReader:
                 self._state = "outside"
                 if self._events and all(e["action"] == "note" for e in self._events):
                     self._after_note = ""
-            elif c == "«" and self._bare:  # the next command opens: this one lacked its `»` too, or was a word like "Wait!"
+            elif c == "«" and (self._bare or self._name.lower() == "note" and self._args and not self._word.strip()):
+                # the next command opens: this one lacked its `»` too, or was a word like "Wait!"
                 self._flush_word()
                 if not self._args:
                     self._name = ""
@@ -694,7 +707,7 @@ def _read_reply(txt: str) -> CompactStreamReader | None:
     clean = re.sub(r"<think>.*?</think>", "", txt, flags=re.S | re.I).strip()
     if "«" not in clean and "<<" in clean and ">>" in clean:
         clean = clean.replace("<<", "«").replace(">>", "»")
-    if "«" not in clean:
+    if "«" not in clean and not clean.lower().startswith(_LEAD_NOTE):
         return None
     reader = CompactStreamReader()
     reader.feed(clean)

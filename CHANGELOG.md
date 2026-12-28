@@ -2,7 +2,18 @@
 
 All notable updates to `oma-use` are documented here so users and contributors can see what changed and why.
 
-## Unreleased
+## v0.6.2 (2026-12-28)
+
+### Live browser forms & reading
+- **Typing into a form field counts as an effect:** The value of a field is compared before and after a step (`"Full name" field now "Alice"`), so a run no longer waits in vain and then reports `NO_CHANGE`. Of password, payment and similar fields only whether something stands in them is told, never what.
+- **Date and time fields:** Native `date`, `time`, `month`, `week` and `datetime-local` inputs take dates as people write them (`7 May 2027`, `2:30 pm`), are listed with their format (`[date:YYYY-MM-DD]`), and are checked after they were set.
+- **Labels name their fields:** A field without a name of its own is listed once, under the text of its `<label>`.
+- **`read_text` stays at hand:** What was read is kept as a reference after a tab, form or page of the same site, until something else is read or a password field appears.
+- **Compact actions:** A reply that starts with `note!"..."` without its `«` keeps its note.
+
+**Full Changelog:** https://github.com/itskaitou/oma-use/compare/v0.6.1...v0.6.2
+
+---
 
 ## v0.6.1 (2026-12-28)
 

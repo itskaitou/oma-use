@@ -18,7 +18,7 @@ case "${1:-}" in
     fi ;;
 esac
 
-OMA_USE_VERSION="0.6.1"
+OMA_USE_VERSION="0.6.2"
 
 # Resolve script directory (follows symlinks)
 SCRIPT_PATH="${BASH_SOURCE[0]}"
