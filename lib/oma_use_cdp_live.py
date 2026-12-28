@@ -353,6 +353,8 @@ def _front_tabs(
     tabs: list[dict[str, Any]],
     windows: list[dict[str, Any]],
     visibility_fn: Callable[[list[dict[str, Any]]], dict[str, str]] | None,
+    *,
+    allow_background_workspace: bool = False,
 ) -> tuple[list[tuple[dict[str, Any], dict[str, Any] | None]], set[str]]:
     """The tab in front of each browser window, with that window (None if unclear), and the tabs known to be hidden."""
     def ws(t: dict[str, Any]) -> str:
@@ -373,7 +375,14 @@ def _front_tabs(
         )
         if unclear:
             seen.update(visibility_fn([t for t in tabs if ws(t) not in seen]))
-        front = {ws(t): t for t in tabs if seen.get(ws(t)) == "visible"}
+        if allow_background_workspace:
+            # On an unfocused workspace, the front tab of a window matches the compositor window title even if
+            # Chromium reports document.visibilityState == "hidden". Keep title-matched front tabs alongside visible ones.
+            title_matched = {ws(t): t for hits in named.values() for t in hits}
+            visible_tabs = {ws(t): t for t in tabs if seen.get(ws(t)) == "visible"}
+            front = {**title_matched, **visible_tabs} if (title_matched or visible_tabs) else {}
+        else:
+            front = {ws(t): t for t in tabs if seen.get(ws(t)) == "visible"}
 
     left = list(windows)
     out: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
@@ -389,7 +398,10 @@ def _front_tabs(
         left = [w for w in left if w.get("pid") in {x.get("pid") for _, x in out if x}]
     for t in unplaced:
         out.append((t, left[0] if len(unplaced) == len(left) == 1 else None))
-    return out, {k for k, v in seen.items() if v and v != "visible"}
+    hidden_urls = {k for k, v in seen.items() if v and v != "visible"}
+    if allow_background_workspace:
+        hidden_urls -= {ws(t) for t, w in out if w is not None}
+    return out, hidden_urls
 
 
 def _window_under_mouse(live_state: dict[str, Any] | None, in_view: set[int]) -> dict[str, Any] | None:
@@ -423,13 +435,15 @@ def find_live_cdp_tab(
     tabs: list[dict[str, Any]] | None = None,
     allow_active_fallback: bool = False,
     visibility_fn: Callable[[list[dict[str, Any]]], dict[str, str]] | None = None,
+    workspaces: set[int] | list[int] | tuple[int, ...] | None = None,
+    exclude_focused: bool = False,
 ) -> dict[str, Any] | None:
     """Pick the browser tab a spoken goal is about, among the tabs that are in front of their window right now.
 
     Live mode drives what is on screen. The goal, the mouse, the focus and the window driven in the last 90 s only
     choose between windows; a tab hidden behind another one is never picked (a click on it would get no answer).
-    Without window or visibility facts every tab is scored. visibility_fn is only needed when tabs are passed in.
-    An empty goal asks for the tab in front before anything was said; it is not logged.
+    When workspaces is provided, strictly restricts candidates to browser windows on those workspace IDs
+    (including unfocused/background workspaces) and never falls back to windows on unleased workspaces.
     """
     note = _append_live_log if goal else (lambda _line: None)
     if tabs is None:
@@ -442,6 +456,15 @@ def find_live_cdp_tab(
     goal_words = _normalize_words(goal)
     windows = [w for w in ((live_state or {}).get("windows") or []) if isinstance(w, dict)]
     browser_wins = [w for w in windows if _is_browser_window(w)]
+    if exclude_focused:
+        browser_wins = [w for w in browser_wins if not w.get("focused")]
+
+    ws_filter: set[int] | None = {int(x) for x in workspaces} if workspaces else None
+    if ws_filter is not None:
+        browser_wins = [w for w in browser_wins if _window_workspace(w) in ws_filter]
+        if not browser_wins:
+            note(f"TAB_PICK goal={goal!r} -> none (no browser window in workspaces={sorted(ws_filter)})")
+            return None
 
     active_ws_ids: set[int] = set()
     for m in ((live_state or {}).get("monitors") or []):
@@ -452,17 +475,26 @@ def find_live_cdp_tab(
             elif isinstance(aw, int):
                 active_ws_ids.add(aw)
 
-    front, hidden = _front_tabs(page_tabs, browser_wins, visibility_fn)
-    # Windows in view first, then a tab whose window is unclear, then windows on other workspaces
-    tiers = [
-        [(t, w) for t, w in front if w is not None and _window_workspace(w) in active_ws_ids],
-        [(t, w) for t, w in front if w is None],
-        [(t, w) for t, w in front if w is not None and _window_workspace(w) not in active_ws_ids],
-    ]
-    known = next((tier for tier in tiers if tier), None)
-    pool = known or [(t, None) for t in page_tabs if str(t["webSocketDebuggerUrl"]) not in hidden]
+    front, hidden = _front_tabs(
+        page_tabs,
+        browser_wins,
+        visibility_fn,
+        allow_background_workspace=(ws_filter is not None),
+    )
+    if ws_filter is not None:
+        pool = [(t, w) for t, w in front if w is not None and _window_workspace(w) in ws_filter]
+        known = pool or None
+    else:
+        # Windows in view first, then a tab whose window is unclear, then windows on other workspaces
+        tiers = [
+            [(t, w) for t, w in front if w is not None and _window_workspace(w) in active_ws_ids],
+            [(t, w) for t, w in front if w is None],
+            [(t, w) for t, w in front if w is not None and _window_workspace(w) not in active_ws_ids],
+        ]
+        known = next((tier for tier in tiers if tier), None)
+        pool = known or [(t, None) for t in page_tabs if str(t["webSocketDebuggerUrl"]) not in hidden]
     if not pool:
-        note(f"TAB_PICK goal={goal!r} -> none (all {len(page_tabs)} tabs are hidden)")
+        note(f"TAB_PICK goal={goal!r} -> none (all {len(page_tabs)} tabs are hidden or outside workspaces)")
         return None
 
     hovered: dict[str, Any] | None = None
@@ -550,6 +582,7 @@ def find_live_cdp_tab(
         "title": str(best_tab.get("title") or ""),
         "window": matched_win,
         "window_rect": rect,
+        "workspace": _window_workspace(matched_win) if matched_win else None,
         "screen_label": scr_lbl,
         "score": best_score,
         "named": str(best_tab["webSocketDebuggerUrl"]) in named,
@@ -1687,6 +1720,14 @@ class CdpPageClient:
         res = self.call("Runtime.evaluate", {"expression": expr, "returnByValue": True}, timeout=timeout)
         return ((res.get("result") or {}) if isinstance(res, dict) else {}).get("value")
 
+    def set_focus_emulation(self, enabled: bool) -> bool:
+        """Keep timers, layout, and SPA updates responsive when the target browser window is on a hidden workspace."""
+        try:
+            self.call("Emulation.setFocusEmulationEnabled", {"enabled": bool(enabled)}, timeout=0.8)
+            return True
+        except Exception:
+            return False
+
     def is_hidden(self) -> bool:
         """True when another tab is in front of this one. Not knowing counts as not hidden."""
         try:
@@ -2276,6 +2317,7 @@ def _glide_overlay_cursor(
     target_xy: tuple[float, float],
     action: str = "click",
     label: str = "oma-use",
+    workspace: int | None = None,
 ) -> None:
     """Animate oma-use's OWN independent overlay cursor on the Skydive Cursor Stage (never touches real mouse!)."""
     if rpc_fn is None:
@@ -2293,7 +2335,7 @@ def _glide_overlay_cursor(
         cy = sy + (ty - sy) * eased
         act = action if i == steps else "move"
         try:
-            rpc_fn("cursor.update", {
+            payload: dict[str, Any] = {
                 "agent_id": agent_id,
                 "x": int(round(cx)),
                 "y": int(round(cy)),
@@ -2301,7 +2343,10 @@ def _glide_overlay_cursor(
                 "color": "green",
                 "action": act,
                 "ttl_ms": 6000.0,
-            })
+            }
+            if workspace is not None:
+                payload["workspace"] = int(workspace)
+            rpc_fn("cursor.update", payload)
         except Exception:
             break
         if i < steps:
@@ -2559,6 +2604,30 @@ def _quiet(look: Callable[[], Any], default: Any = None) -> Any:
     return default
 
 
+def _matches_stop_before(stop_before: str, labels: list[str]) -> str | None:
+    """Return the matching control label if any label hits the --stop-before boundary (substring or regex)."""
+    pat = (stop_before or "").strip()
+    if not pat:
+        return None
+    low_pat = pat.lower()
+    rx: re.Pattern[str] | None = None
+    if any(ch in pat for ch in "|.*+?[]()^$"):
+        try:
+            rx = re.compile(pat, re.I)
+        except re.error:
+            rx = None
+    for raw in labels:
+        lbl = str(raw or "").strip()
+        if not lbl:
+            continue
+        if rx is not None:
+            if rx.search(lbl):
+                return lbl
+        elif low_pat in lbl.lower():
+            return lbl
+    return None
+
+
 def run_live_cdp_goal(
     goal: str,
     tab_match: dict[str, Any],
@@ -2589,6 +2658,11 @@ def run_live_cdp_goal(
     page_ahead: PageAhead | None = None,
     second_fn: Callable[[dict[str, Any]], SafetyVerdict | None] | None = None,
     show_fn: Callable[[dict[str, Any]], None] | None = None,
+    workspaces: set[int] | list[int] | tuple[int, ...] | None = None,
+    allow_background_workspace: bool = False,
+    stop_before: str = "",
+    agent_id: str = "oma-use-live",
+    window_yield_fn: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Drive a live browser tab: look, ask for one action, do it, say plainly what happened, repeat.
 
@@ -2664,12 +2738,31 @@ def run_live_cdp_goal(
     zoomed: tuple[str, bytes] = ("", b"")  # address and picture of the last zoom
     zooms, fresh, unread = 0, "", 0  # zooms since the page last changed; what goes with the next prompt only; replies in a row without an action
     on_the_way: tuple[Any, ...] | None = None  # counted steps: the last press worked but was not the one asked for
-    text_only = cfg.live_text_fast_lane and step_count > 0 and effort == "none" and getattr(vlm, "text_only", False)  # until the text was not enough once
+    bg_ws = bool(allow_background_workspace or workspaces)
+    ws_tuple = tuple(sorted({int(w) for w in workspaces})) if workspaces else ()
+    target_ws = tab_match.get("workspace")
+    if target_ws is None and tab_match.get("window"):
+        target_ws = _window_workspace(tab_match["window"])
+    if target_ws is None and ws_tuple:
+        target_ws = ws_tuple[0]
+    cursor_agent_id = str(agent_id or "oma-use-live").strip() or "oma-use-live"
+    stop_before_pat = str(stop_before or "").strip()
+    text_only = cfg.live_text_fast_lane and (step_count > 0 or bg_ws) and effort == "none" and getattr(vlm, "text_only", False)  # until the text was not enough once
     diff: float | None = None  # how much the last picture differs from the one before
+    fast_lane_steps = 0
+    vision_steps = 0
 
     def go_on() -> None:
         if stop.is_set():
             raise _Stopped()
+        if window_yield_fn is not None:
+            try:
+                if window_yield_fn():
+                    raise _End("yielded_to_user", "Yielded control: user interacted with the active target window", ok=False)
+            except _End:
+                raise
+            except Exception:
+                pass
 
     def act_now() -> None:
         """Last look before an input goes out: after a stop, or on a tab that went behind another, nothing more reaches the page."""
@@ -2677,7 +2770,7 @@ def run_live_cdp_goal(
         if cdp.is_hidden() and isolated:  # nobody chose the other tab: the page opened it by itself
             to_front(cdp)
             stop.wait(0.1)
-        if cdp.is_hidden():
+        if not bg_ws and cdp.is_hidden():
             raise _TabHidden(BEHIND)
         go_on()
         if clocks is not None:
@@ -2800,7 +2893,7 @@ def run_live_cdp_goal(
         to = (wx + left + x / vw * max(1.0, ww - left * 2), wy + top + y / vh * max(1.0, wh - top))
         if rpc_fn is not None and clocks is not None:
             clocks.mark("pointer")
-        _glide_overlay_cursor(rpc_fn, "oma-use-live", cursor, to, action=action)
+        _glide_overlay_cursor(rpc_fn, cursor_agent_id, cursor, to, action=action, label=cursor_agent_id, workspace=target_ws)
         cursor = to
 
     def take_picture() -> None:
@@ -3142,6 +3235,10 @@ def run_live_cdp_goal(
                 return f"NO_CHANGE ({'list' if kind == 'select' else 'offscreen element'} [{t['id']}] " + ("could not be scrolled into view or is covered)" if t["loc"] else "not found)"), False
             # Scrolling can recycle or relabel nodes (virtualized lists): check again what is there now
             el = {"name": loc.get("label") or "", "role": loc.get("role") or "", **(loc.get("facts") or {})}
+            if stop_before_pat:
+                hit = _matches_stop_before(stop_before_pat, [str(el.get("name") or "")])
+                if hit:
+                    raise _End("stopped_at_boundary", f"Stopped before {hit!r} (matched --stop-before={stop_before_pat!r})", ok=True, stopped_before=stop_before_pat, target_label=hit)
             if t.get("approved") != el["name"] and (v := blocked(a, [el])):
                 refuse(v)
             if second_fn is not None and scrub_secrets(el["name"]) != t["name"]:
@@ -3289,8 +3386,21 @@ def run_live_cdp_goal(
         ms = round((time.monotonic() - t_start) * 1000.0, 1)
         text = end.text[:ANSWER_MAX if ok else 200]
         _append_live_log(f"RUN_{end.status.upper()} steps={len(history)} total_ms={ms} {text!r}")
-        return {"ok": ok, "status": end.status, "lane": "bg_cdp" if isolated else "live_cdp", "model": model, "url": here, "steps": history, "total_ms": ms,
-                **({"summary" if ok else "error": text} if text else {}), **end.more}
+        out = {
+            "ok": ok,
+            "status": end.status,
+            "lane": "bg_cdp" if isolated else ("workspace_cdp" if bg_ws else "live_cdp"),
+            "model": model,
+            "url": here,
+            "steps": history,
+            "total_ms": ms,
+            "lane_breakdown": {"cdp_fast": fast_lane_steps, "vision": vision_steps},
+            **({"workspace": target_ws} if target_ws is not None else {}),
+            **({"workspaces": list(ws_tuple)} if ws_tuple else {}),
+            **({"summary" if ok else "error": text} if text else {}),
+            **end.more,
+        }
+        return out
 
     end, run_id, locked = _End("error"), 0, False
     run_lock = _BG_RUN_LOCKS.setdefault(tab_match["ws_url"].split("/devtools/")[0], threading.Lock()) if isolated else _LIVE_CDP_RUN_LOCK
@@ -3310,10 +3420,13 @@ def run_live_cdp_goal(
             go_on()
             cdp.gate = go_on
             cdp.connect()
+        if bg_ws and hasattr(cdp, "set_focus_emulation"):
+            cdp.set_focus_emulation(True)
         if real_vlm and vlm_client is None and cancel_event is not None:
             threading.Thread(target=hang_up, name="oma-live-hang-up", daemon=True).start()
         with _no_focus_steal(own_cdp and not isolated and (rpc_fn is not None or bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")))):
-            to_front(cdp)
+            if not bg_ws:
+                to_front(cdp)
             _append_live_log(f"RUN_START model={model} thinking={effort} url={here[:80]} goal={goal!r}")
             if rec is not None:
                 run_id = _try(lambda: rec.begin_run(goal=goal, url=here, title=title, model=model)) or 0
@@ -3535,6 +3648,24 @@ def run_live_cdp_goal(
                     raise _End("stuck", "Scrolled this page without finding it, so I stopped")
 
                 # ---- allowed? ----
+                if stop_before_pat and kind not in ("scroll", "wait", "read_text", "zoom", "back"):
+                    cand_labels = [
+                        str(a.get("control") or ""),
+                        str(t.get("name") or ""),
+                        str(t.get("picks") or ""),
+                        *[str((el or {}).get("name") or "") for el in (t.get("els") or [])],
+                        str((t.get("enter") or {}).get("name") or ""),
+                    ]
+                    hit_label = _matches_stop_before(stop_before_pat, cand_labels)
+                    if hit_label:
+                        record(f"stopped at boundary: {hit_label}")
+                        raise _End(
+                            "stopped_at_boundary",
+                            f"Stopped before {hit_label!r} (matched --stop-before={stop_before_pat!r})",
+                            ok=True,
+                            stopped_before=stop_before_pat,
+                            target_label=hit_label,
+                        )
                 if mode() == "read_only" and kind not in _READ_ONLY_ACTIONS:
                     refuse(SafetyVerdict(False, "read_only", f"Read-only mode: did not {kind.replace('_', ' ') or 'act'}"))
                 stale = False
@@ -3606,6 +3737,10 @@ def run_live_cdp_goal(
                         reading.clear()
                 elif changed:
                     zooms = 0
+                if text_only:
+                    fast_lane_steps += 1
+                else:
+                    vision_steps += 1
                 record(outcome)
                 history.append({"step": step, "action": shown, "result": {"ok": True, "changed": changed}})
                 steps.append([f"{step}. {kind}{f' ({why})' if why else ''}", outcome + (f" changed: {told}" if told else "")])
@@ -3632,7 +3767,7 @@ def run_live_cdp_goal(
                         missed = m  # the next picture decides
                     text_only = text_only and changed and not on_the_way
                 else:
-                    text_only = False
+                    text_only = bool(bg_ws and text_only and changed)
                 if step < max_steps:
                     pace(acted_at)
 
@@ -3662,7 +3797,9 @@ def run_live_cdp_goal(
         if vlm_client is None:
             vlm.close()
         if rpc_fn is not None and end.status != "shown":  # there it points at what it found, and fades by itself
-            _try(lambda: rpc_fn("cursor.hide", {"agent_id": "oma-use-live"}))
+            _try(lambda: rpc_fn("cursor.hide", {"agent_id": cursor_agent_id}))
+        if bg_ws and hasattr(cdp, "set_focus_emulation"):
+            _try(lambda: cdp.set_focus_emulation(False))
         if own_cdp:
             if not isolated:
                 _LAST_DRIVEN_TAB.update(ws_url=str(getattr(cdp, "ws_url", "") or tab_match.get("ws_url") or ""), ts=time.monotonic())
