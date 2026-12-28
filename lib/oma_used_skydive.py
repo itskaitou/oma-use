@@ -21,10 +21,60 @@ import time
 from typing import Any, Callable
 
 
+class LeaseConflictError(RuntimeError):
+    """Raised when an agent attempts to lease a workspace already held by another agent."""
+
+    def __init__(self, holder: str, workspaces: list[int]) -> None:
+        self.holder = str(holder)
+        self.workspaces = sorted({int(w) for w in workspaces})
+        ws_txt = ",".join(str(w) for w in self.workspaces)
+        super().__init__(f"workspace(s) [{ws_txt}] already leased by '{self.holder}'")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "error": "lease.busy",
+            "holder": self.holder,
+            "workspaces": list(self.workspaces),
+            "reason": str(self),
+        }
+
+
+def parse_workspaces(raw: Any) -> tuple[int, ...]:
+    """Parse workspace spec (int, '8', '6,8', 'workspace:8', 'workspaces:6,8', or iterable) into unique ordered ints."""
+    if raw is None or raw == "":
+        return ()
+    items: list[Any]
+    if isinstance(raw, (list, tuple, set)):
+        items = list(raw)
+    elif isinstance(raw, int):
+        items = [raw]
+    else:
+        txt = str(raw).strip()
+        if ":" in txt:
+            head, tail = txt.split(":", 1)
+            if head.strip().lower() in ("ws", "workspace", "workspaces"):
+                txt = tail.strip()
+        items = [p.strip() for p in txt.replace(" ", ",").split(",") if p.strip()]
+    out: list[int] = []
+    seen: set[int] = set()
+    for item in items:
+        try:
+            ws = int(item)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid workspace id '{item}'") from exc
+        if ws <= 0:
+            raise ValueError(f"workspace id must be positive, got {ws}")
+        if ws not in seen:
+            seen.add(ws)
+            out.append(ws)
+    return tuple(out)
+
+
 @dataclasses.dataclass
 class ScopeLease:
     agent_id: str
-    scope: str  # bg | half | split | window | monitor | box | full
+    scope: str  # bg | half | split | window | monitor | box | full | workspace | workspaces | unfocused
     label: str
     color: str = "cyan"
     monitor: str = ""
@@ -32,17 +82,26 @@ class ScopeLease:
     window_query: str = ""
     explicit_box: list[int] | None = None
     bg_session: str = "default"
+    workspaces: tuple[int, ...] = ()
+    allow_seat_borrow: bool = False
+    ttl_s: float = 0.0
     updated_at: float = dataclasses.field(default_factory=time.time)
+    _expires_mono: float = 0.0
 
     @property
     def is_live(self) -> bool:
         return self.scope != "bg"
+
+    @property
+    def is_workspace_scoped(self) -> bool:
+        return self.scope in ("workspace", "workspaces", "unfocused")
 
     def to_dict(self, resolved_box: list[int] | None = None) -> dict[str, Any]:
         return {
             "agent_id": self.agent_id,
             "scope": self.scope,
             "is_live": self.is_live,
+            "is_workspace_scoped": self.is_workspace_scoped,
             "label": self.label,
             "color": self.color,
             "monitor": self.monitor,
@@ -50,6 +109,9 @@ class ScopeLease:
             "window_query": self.window_query,
             "box": resolved_box if resolved_box is not None else self.explicit_box,
             "bg_session": self.bg_session,
+            "workspaces": list(self.workspaces),
+            "allow_seat_borrow": self.allow_seat_borrow,
+            "ttl_s": self.ttl_s,
             "updated_at": round(self.updated_at, 3),
         }
 
@@ -64,6 +126,38 @@ def resolve_scope_box(lease: ScopeLease, state: dict[str, Any] | None) -> list[i
     st = state or {}
     monitors = [m for m in (st.get("monitors") or []) if isinstance(m, dict) and not m.get("disabled")]
     windows = [w for w in (st.get("windows") or []) if isinstance(w, dict)]
+
+    if lease.scope in ("workspace", "workspaces") and lease.workspaces:
+        primary_ws = lease.workspaces[0]
+        for m in monitors:
+            aw = m.get("activeWorkspace") if m.get("activeWorkspace") is not None else m.get("active_workspace")
+            if isinstance(aw, dict):
+                aw = aw.get("id")
+            if aw == primary_ws:
+                return [int(m.get("x", 0)), int(m.get("y", 0)), max(1, int(m.get("width", 1920))), max(1, int(m.get("height", 1080)))]
+        for w in windows:
+            wws = w.get("workspace")
+            if isinstance(wws, dict):
+                wws = wws.get("id")
+            if wws == primary_ws:
+                wmon = w.get("monitor")
+                for m in monitors:
+                    if m.get("id") == wmon or m.get("name") == wmon:
+                        return [int(m.get("x", 0)), int(m.get("y", 0)), max(1, int(m.get("width", 1920))), max(1, int(m.get("height", 1080)))]
+        if monitors:
+            m = monitors[0]
+            return [int(m.get("x", 0)), int(m.get("y", 0)), max(1, int(m.get("width", 1920))), max(1, int(m.get("height", 1080)))]
+        return lease.explicit_box
+
+    if lease.scope == "unfocused":
+        ordered_u = sorted(monitors, key=lambda m: (int(m.get("x", 0)), int(m.get("y", 0)), str(m.get("name", ""))))
+        if ordered_u:
+            x0 = min(int(m.get("x", 0)) for m in ordered_u)
+            y0 = min(int(m.get("y", 0)) for m in ordered_u)
+            x1 = max(int(m.get("x", 0)) + int(m.get("width", 1920)) for m in ordered_u)
+            y1 = max(int(m.get("y", 0)) + int(m.get("height", 1080)) for m in ordered_u)
+            return [x0, y0, max(1, x1 - x0), max(1, y1 - y0)]
+        return lease.explicit_box
 
     if lease.scope == "window" and lease.window_query:
         q = lease.window_query.lower()
@@ -126,11 +220,22 @@ def point_in_box(x: int | float, y: int | float, box: list[int]) -> bool:
 
 
 class ScopeManager:
-    """Manages per-agent ScopeLeases (bg | half | split | window | monitor | box | full)."""
+    """Manages per-agent ScopeLeases (bg | half | split | window | monitor | box | full | workspace | workspaces | unfocused)."""
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._leases: dict[str, ScopeLease] = {}
+
+    def _prune_locked(self, now_mono: float | None = None) -> int:
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        expired = [aid for aid, l in self._leases.items() if l._expires_mono > 0 and now >= l._expires_mono]
+        for aid in expired:
+            self._leases.pop(aid, None)
+        return len(expired)
+
+    def prune_expired(self, now_mono: float | None = None) -> int:
+        with self._lock:
+            return self._prune_locked(now_mono)
 
     def parse_and_set(
         self,
@@ -142,6 +247,10 @@ class ScopeManager:
         label: str = "",
         color: str = "cyan",
         bg_session: str = "default",
+        workspaces: Any = None,
+        allow_seat_borrow: bool = False,
+        ttl_s: float = 0.0,
+        now_mono: float | None = None,
         state: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         aid = str(agent_id or "default").strip()[:64]
@@ -152,12 +261,23 @@ class ScopeManager:
         half_side = ""
         mon = str(monitor or "").strip()
         win_q = ""
+        ws_tuple: tuple[int, ...] = parse_workspaces(workspaces) if workspaces is not None else ()
         exp_box = [int(v) for v in box] if (isinstance(box, list) and len(box) == 4) else None
         lbl = label.strip() if label else ""
 
-        if low in ("bg", "background", "hidden"):
+        if low in ("bg", "background", "hidden") and not ws_tuple:
             scope = "bg"
             lbl = lbl or "Background"
+        elif low.startswith(("workspace:", "workspaces:", "ws:")) or (ws_tuple and low in ("bg", "workspace", "workspaces", "live", "")):
+            if not ws_tuple:
+                ws_tuple = parse_workspaces(raw)
+            if not ws_tuple:
+                raise ValueError(f"scope '{raw}' requires at least one workspace id")
+            scope = "workspace" if len(ws_tuple) == 1 else "workspaces"
+            lbl = lbl or (f"WS {ws_tuple[0]}" if len(ws_tuple) == 1 else "WS " + ",".join(str(w) for w in ws_tuple))
+        elif low in ("unfocused", "unfocused_live"):
+            scope = "unfocused"
+            lbl = lbl or "Unfocused Live"
         elif low in ("full", "fullscreen", "desktop", "all"):
             scope = "full"
             lbl = lbl or "Full Screen"
@@ -187,7 +307,13 @@ class ScopeManager:
             scope = "box"
             lbl = lbl or "Custom Fence"
         else:
-            raise ValueError(f"unknown scope '{raw}' (use bg, half, half:right, monitor:left|right, window:<name>, box, or full)")
+            raise ValueError(
+                f"unknown scope '{raw}' (use bg, workspace:<N>, workspaces:<N,M>, unfocused, half, half:right, monitor:left|right, window:<name>, box, or full)"
+            )
+
+        clean_ttl = max(0.0, float(ttl_s or 0.0))
+        now_m = time.monotonic() if now_mono is None else float(now_mono)
+        expires_m = (now_m + clean_ttl) if clean_ttl > 0 else 0.0
 
         lease = ScopeLease(
             agent_id=aid,
@@ -199,15 +325,60 @@ class ScopeManager:
             window_query=win_q,
             explicit_box=exp_box,
             bg_session=str(bg_session or "default"),
+            workspaces=ws_tuple,
+            allow_seat_borrow=bool(allow_seat_borrow),
+            ttl_s=clean_ttl,
+            _expires_mono=expires_m,
         )
         with self._lock:
+            self._prune_locked(now_m)
+            if ws_tuple:
+                want = set(ws_tuple)
+                for other_id, other in self._leases.items():
+                    if other_id == aid or not other.workspaces:
+                        continue
+                    overlap = want.intersection(other.workspaces)
+                    if overlap:
+                        raise LeaseConflictError(other_id, sorted(overlap))
             self._leases[aid] = lease
         rbox = resolve_scope_box(lease, state)
         return lease.to_dict(resolved_box=rbox)
 
-    def get(self, agent_id: str) -> ScopeLease | None:
+    def get(self, agent_id: str, now_mono: float | None = None) -> ScopeLease | None:
         with self._lock:
+            self._prune_locked(now_mono)
             return self._leases.get(str(agent_id or "default").strip())
+
+    def renew(self, agent_id: str, ttl_s: float | None = None, now_mono: float | None = None) -> bool:
+        now_m = time.monotonic() if now_mono is None else float(now_mono)
+        with self._lock:
+            self._prune_locked(now_m)
+            lease = self._leases.get(str(agent_id or "default").strip())
+            if lease is None:
+                return False
+            eff_ttl = lease.ttl_s if ttl_s is None else max(0.0, float(ttl_s))
+            lease.ttl_s = eff_ttl
+            lease.updated_at = time.time()
+            lease._expires_mono = (now_m + eff_ttl) if eff_ttl > 0 else 0.0
+            return True
+
+    def owner_of_workspace(self, workspace_id: int, now_mono: float | None = None) -> str | None:
+        ws = int(workspace_id)
+        with self._lock:
+            self._prune_locked(now_mono)
+            for aid, l in self._leases.items():
+                if ws in l.workspaces:
+                    return aid
+            return None
+
+    def active_workspaces(self, now_mono: float | None = None) -> dict[int, str]:
+        with self._lock:
+            self._prune_locked(now_mono)
+            out: dict[int, str] = {}
+            for aid, l in self._leases.items():
+                for ws in l.workspaces:
+                    out[ws] = aid
+            return out
 
     def clear(self, agent_id: str | None = None) -> int:
         with self._lock:
@@ -217,8 +388,9 @@ class ScopeManager:
             self._leases.clear()
             return n
 
-    def list(self, state: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    def list(self, state: dict[str, Any] | None = None, now_mono: float | None = None) -> list[dict[str, Any]]:
         with self._lock:
+            self._prune_locked(now_mono)
             leases = list(self._leases.values())
         return [l.to_dict(resolved_box=resolve_scope_box(l, state)) for l in leases]
 
@@ -228,6 +400,8 @@ class ScopeManager:
         x: int | float,
         y: int | float,
         state: dict[str, Any] | None = None,
+        *,
+        workspace: int | None = None,
     ) -> tuple[bool, str, list[int] | None]:
         lease = self.get(agent_id)
         if lease is None:
@@ -235,6 +409,17 @@ class ScopeManager:
             return (True, "ok", None)
         if not lease.is_live:
             return (False, "scope.bg_only:agent_restricted_to_bg", None)
+        if lease.scope in ("workspace", "workspaces"):
+            if workspace is not None and int(workspace) not in lease.workspaces:
+                return (
+                    False,
+                    f"scope.workspace_denied:workspace {int(workspace)} not in leased {list(lease.workspaces)}",
+                    None,
+                )
+            box = resolve_scope_box(lease, state)
+            if box is not None and not point_in_box(x, y, box):
+                return (False, f"fence.out_of_bounds:({int(x)},{int(y)}) outside {box}", box)
+            return (True, "ok", box)
         box = resolve_scope_box(lease, state)
         if box is None:
             return (False, f"fence.unresolved:{lease.scope}", None)
@@ -414,7 +599,7 @@ def dispatch_mpris(cmd: str) -> dict[str, Any]:
 
 
 def select_execution_lane(params: dict[str, Any], lease: ScopeLease | None) -> str:
-    """Deterministic zero-seat-first lane router: bg -> mpris -> coloring_book -> cdp -> live_seat."""
+    """Deterministic zero-seat-first lane router: bg -> mpris -> coloring_book -> cdp -> atspi -> oma_seat -> live_seat."""
     kind = str(params.get("kind") or "").strip().lower()
     if kind == "media" or params.get("media_cmd"):
         return "mpris"
@@ -422,8 +607,15 @@ def select_execution_lane(params: dict[str, Any], lease: ScopeLease | None) -> s
         return "coloring_book"
     if kind == "browser_cdp" or params.get("cdp"):
         return "cdp"
+    if kind == "atspi" or params.get("atspi"):
+        return "atspi"
+    if kind == "oma_seat" or params.get("oma_seat"):
+        return "oma_seat"
     if str(params.get("target") or "").startswith("bg:") or (lease is not None and not lease.is_live):
         return "bg"
+    if lease is not None and lease.is_workspace_scoped:
+        if not lease.allow_seat_borrow and not bool(params.get("allow_seat_borrow")):
+            return "workspace_denied_seat"
     return "live_seat"
 
 

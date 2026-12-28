@@ -49,6 +49,31 @@ def pick_cursor_color(agent_id: str, color: str | None = None) -> str:
     return _CURSOR_PALETTE[h % len(_CURSOR_PALETTE)]
 
 
+def workspace_visible_on_monitor(
+    item_workspace: int | None,
+    monitor_active_workspace: int | None,
+) -> bool:
+    """Return True if an overlay tagged with item_workspace should render on a monitor showing monitor_active_workspace."""
+    if item_workspace is None:
+        return True
+    if monitor_active_workspace is None:
+        return False
+    try:
+        return int(item_workspace) == int(monitor_active_workspace)
+    except (TypeError, ValueError):
+        return False
+
+
+def _coerce_workspace(raw: object) -> int | None:
+    if raw is None or raw == "":
+        return None
+    try:
+        ws = int(raw)
+        return ws if ws > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
 def project_to_monitor(gx: float, gy: float, mon_rect: tuple[int, int, int, int]) -> tuple[float, float, bool]:
     """Translate global desktop (gx, gy) into monitor-local (lx, ly) and whether it lies within the monitor."""
     mx, my, mw, mh = mon_rect
@@ -127,6 +152,7 @@ class AnnotationStore:
         color: str = "cyan",
         ttl: float = 5.0,
         ann_id: str = "",
+        workspace: int | None = None,
     ) -> dict:
         clean_text = " ".join(str(text or "").split())[:NOTE_MAX]
         parsed_box = parse_box(box)
@@ -136,6 +162,7 @@ class AnnotationStore:
         clean_ttl = max(0.5, min(120.0, float(ttl if ttl is not None else 5.0)))
         clean_color = (color or "cyan").strip().lower()
         aid = (ann_id or "").strip() or f"ann-{uuid.uuid4().hex[:8]}"
+        clean_ws = _coerce_workspace(workspace)
         now_mono = time.monotonic()
         now_wall = time.time()
         entry = {
@@ -145,6 +172,7 @@ class AnnotationStore:
             "point": parsed_point,
             "color": clean_color,
             "ttl": round(clean_ttl, 3),
+            "workspace": clean_ws,
             "created_at": round(now_wall, 3),
             "expires_at": round(now_wall + clean_ttl, 3),
             "_created_mono": now_mono,
@@ -176,7 +204,7 @@ class AnnotationStore:
 
     @staticmethod
     def _public(entry: dict, now_mono: float) -> dict:
-        return {
+        out = {
             "id": entry["id"],
             "text": entry["text"],
             "box": entry["box"],
@@ -187,6 +215,9 @@ class AnnotationStore:
             "expires_at": entry["expires_at"],
             "remaining_s": round(max(0.0, entry["_expires_mono"] - now_mono), 3),
         }
+        if entry.get("workspace") is not None:
+            out["workspace"] = entry["workspace"]
+        return out
 
 
 class CursorStore:
@@ -211,6 +242,7 @@ class CursorStore:
         color: str | None = None,
         action: str = "move",
         ttl_ms: float = 8000.0,
+        workspace: int | None = None,
         now_mono: float | None = None,
     ) -> dict:
         aid = str(agent_id or "").strip()[:64]
@@ -225,6 +257,7 @@ class CursorStore:
         ttl_s = max(0.3, min(120.0, float(ttl_ms) / 1000.0))
         now_m = time.monotonic() if now_mono is None else float(now_mono)
         now_w = time.time()
+        clean_ws = _coerce_workspace(workspace)
         with self._lock:
             self._prune_locked(now_m)
             prev = self._cursors.get(aid)
@@ -238,6 +271,7 @@ class CursorStore:
                 "y": int(round(float(y))),
                 "action": act,
                 "ttl_ms": int(round(ttl_s * 1000.0)),
+                "workspace": clean_ws,
                 "updated_at": round(now_w, 3),
                 "_expires_mono": now_m + ttl_s,
             }
@@ -264,7 +298,7 @@ class CursorStore:
 
     @staticmethod
     def _public(entry: dict, now_mono: float) -> dict:
-        return {
+        out = {
             "agent_id": entry["agent_id"],
             "label": entry["label"],
             "color": entry["color"],
@@ -275,6 +309,9 @@ class CursorStore:
             "updated_at": entry["updated_at"],
             "remaining_ms": int(round(max(0.0, entry["_expires_mono"] - now_mono) * 1000.0)),
         }
+        if entry.get("workspace") is not None:
+            out["workspace"] = entry["workspace"]
+        return out
 
 
 class FenceOverlayStore:
@@ -284,12 +321,15 @@ class FenceOverlayStore:
         self._lock = threading.Lock()
         self._fences: dict[str, dict] = {}
 
-    def set(self, fence_id: str, box: list[int], label: str = "", color: str = "cyan") -> dict:
+    def set(self, fence_id: str, box: list[int], label: str = "", color: str = "cyan", workspace: int | None = None) -> dict:
         fid = str(fence_id or "default").strip()[:64]
         parsed = parse_box(box)
         if not parsed:
             raise ValueError("fence box [x,y,w,h] is required")
-        entry = {"id": fid, "box": parsed, "label": str(label or fid)[:48], "color": str(color or "cyan")}
+        entry: dict = {"id": fid, "box": parsed, "label": str(label or fid)[:48], "color": str(color or "cyan")}
+        clean_ws = _coerce_workspace(workspace)
+        if clean_ws is not None:
+            entry["workspace"] = clean_ws
         with self._lock:
             self._fences[fid] = entry
         return dict(entry)
@@ -380,6 +420,7 @@ class HudController:
             "point": ann.get("point"),
             "color": str(ann.get("color") or "cyan"),
             "ttl": float(ann.get("ttl") or 5.0),
+            "workspace": _coerce_workspace(ann.get("workspace")),
         }
         return self._send(payload, force_enable=force_enable)
 
@@ -400,6 +441,7 @@ class HudController:
             "y": int(cursor.get("y", 0)),
             "action": str(cursor.get("action") or "move"),
             "ttl_ms": int(cursor.get("ttl_ms") or 8000),
+            "workspace": _coerce_workspace(cursor.get("workspace")),
         }
         return self._send(payload, force_enable=force_enable)
 
@@ -411,11 +453,31 @@ class HudController:
             payload["agent_id"] = str(agent_id)
         return self._send(payload, force_enable=True)
 
-    def show_fence(self, fence_id: str, box: list[int], label: str = "", color: str = "cyan") -> bool:
+    def show_fence(
+        self,
+        fence_id: str,
+        box: list[int],
+        label: str = "",
+        color: str = "cyan",
+        workspace: int | None = None,
+    ) -> bool:
         return self._send(
-            {"kind": "fence", "id": str(fence_id), "box": list(box), "label": str(label), "color": str(color)},
+            {
+                "kind": "fence",
+                "id": str(fence_id),
+                "box": list(box),
+                "label": str(label),
+                "color": str(color),
+                "workspace": _coerce_workspace(workspace),
+            },
             force_enable=True,
         )
+
+    def set_active_workspaces(self, ws_by_monitor: dict[str, int]) -> bool:
+        if self._proc is None or self._proc.poll() is not None:
+            return False
+        clean = {str(k): int(v) for k, v in (ws_by_monitor or {}).items() if _coerce_workspace(v) is not None}
+        return self._send({"kind": "active_workspaces", "monitors": clean}, force_enable=True)
 
     def clear_fence(self, fence_id: str | None = None) -> bool:
         if self._proc is None or self._proc.poll() is not None:
@@ -563,17 +625,31 @@ def _draw_arrow(cr, x1: float, y1: float, x2: float, y2: float, rgb: tuple[float
     cr.fill()
 
 
-def _query_hypr_monitor_rects() -> dict[str, tuple[int, int, int, int]]:
-    """Map Hyprland connector name (e.g. 'HDMI-A-1') -> global (x, y, w, h) rect."""
+def _query_hypr_monitor_info() -> tuple[dict[str, tuple[int, int, int, int]], dict[str, int]]:
+    """Map Hyprland connector name -> (global rect, active workspace id)."""
     rects: dict[str, tuple[int, int, int, int]] = {}
+    active_ws: dict[str, int] = {}
     try:
         r = subprocess.run(["hyprctl", "monitors", "-j"], capture_output=True, text=True, timeout=1.0)
         if r.returncode == 0 and r.stdout.strip():
             for m in json.loads(r.stdout):
                 if isinstance(m, dict) and not m.get("disabled") and m.get("name"):
-                    rects[str(m["name"])] = (int(m.get("x", 0)), int(m.get("y", 0)), int(m.get("width", 1920)), int(m.get("height", 1080)))
+                    name = str(m["name"])
+                    rects[name] = (int(m.get("x", 0)), int(m.get("y", 0)), int(m.get("width", 1920)), int(m.get("height", 1080)))
+                    aw = m.get("activeWorkspace")
+                    if isinstance(aw, dict):
+                        aw = aw.get("id")
+                    ws_id = _coerce_workspace(aw)
+                    if ws_id is not None:
+                        active_ws[name] = ws_id
     except Exception:
         pass
+    return rects, active_ws
+
+
+def _query_hypr_monitor_rects() -> dict[str, tuple[int, int, int, int]]:
+    """Map Hyprland connector name (e.g. 'HDMI-A-1') -> global (x, y, w, h) rect."""
+    rects, _ = _query_hypr_monitor_info()
     return rects
 
 
@@ -711,8 +787,8 @@ def _run_hud_process() -> int:
         if disp is not None:
             Gtk.StyleContext.add_provider_for_display(disp, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
-        hypr_rects = _query_hypr_monitor_rects()
-        gdk_mons: list[tuple[Any, tuple[int, int, int, int]]] = []
+        hypr_rects, monitor_active_ws = _query_hypr_monitor_info()
+        gdk_mons: list[tuple[Any, str, tuple[int, int, int, int]]] = []
         if disp is not None:
             mlist = disp.get_monitors()
             for i in range(mlist.get_n_items()):
@@ -727,13 +803,13 @@ def _run_hud_process() -> int:
                 else:
                     geo = gm.get_geometry()
                     rect = (int(geo.x), int(geo.y), int(geo.width), int(geo.height))
-                gdk_mons.append((gm, rect))
+                gdk_mons.append((gm, conn or f"mon-{i}", rect))
         if not gdk_mons:
-            gdk_mons.append((None, (0, 0, 3440, 1440)))
+            gdk_mons.append((None, "default", (0, 0, 3440, 1440)))
 
         areas: list[Gtk.DrawingArea] = []
 
-        def make_surface(gdk_mon: Any, mon_rect: tuple[int, int, int, int]) -> None:
+        def make_surface(gdk_mon: Any, mon_name: str, mon_rect: tuple[int, int, int, int]) -> None:
             mx, my, mw, mh = mon_rect
             win = Gtk.ApplicationWindow(application=gtk_app)
             win.set_decorated(False)
@@ -782,9 +858,23 @@ def _run_hud_process() -> int:
                         annotations.pop(k, None)
                     for k in [k for k, c in cursors.items() if now >= c["expires"]]:
                         cursors.pop(k, None)
-                    active_anns = sorted(annotations.values(), key=lambda a: a["t0"])
-                    active_cursors = list(cursors.values())
-                    active_fences = list(fences.values())
+                    mon_ws = monitor_active_ws.get(mon_name)
+                    active_anns = [
+                        a for a in sorted(annotations.values(), key=lambda a: a["t0"])
+                        if workspace_visible_on_monitor(a.get("workspace"), mon_ws)
+                    ]
+                    active_cursors = [
+                        c for c in cursors.values()
+                        if workspace_visible_on_monitor(c.get("workspace"), mon_ws)
+                    ]
+                    active_fences = [
+                        fn for fn in fences.values()
+                        if workspace_visible_on_monitor(fn.get("workspace"), mon_ws)
+                    ]
+                    alive = [
+                        e for e in alive
+                        if workspace_visible_on_monitor(e.get("workspace"), mon_ws)
+                    ]
 
                 # 0. Subtle 1px spatial fence perimeter borders
                 for fn in active_fences:
@@ -935,8 +1025,8 @@ def _run_hud_process() -> int:
             GLib.timeout_add(250, lambda w=win: (clear_input_region(w), False)[1])
             areas.append(area)
 
-        for gm, rect in gdk_mons:
-            make_surface(gm, rect)
+        for gm, mon_name, rect in gdk_mons:
+            make_surface(gm, mon_name, rect)
 
         def queue_all():
             for a in areas:
@@ -1009,6 +1099,7 @@ def _run_hud_process() -> int:
                         ttl_s = max(0.3, min(120.0, float(msg.get("ttl_ms") or 8000.0) / 1000.0))
                         tx = float(msg.get("x", 0))
                         ty = float(msg.get("y", 0))
+                        cws = _coerce_workspace(msg.get("workspace"))
                         with effects_lock:
                             prev = cursors.get(cid)
                             cursors[cid] = {
@@ -1020,10 +1111,11 @@ def _run_hud_process() -> int:
                                 "cur_x": prev["cur_x"] if prev else tx,
                                 "cur_y": prev["cur_y"] if prev else ty,
                                 "action": str(msg.get("action") or "move"),
+                                "workspace": cws,
                                 "expires": now + ttl_s,
                             }
                             if msg.get("action") == "click":
-                                effects.append({"kind": "ripple", "x": tx, "y": ty, "color": str(msg.get("color") or "cyan"), "t0": now, "dur": 0.45})
+                                effects.append({"kind": "ripple", "x": tx, "y": ty, "color": str(msg.get("color") or "cyan"), "workspace": cws, "t0": now, "dur": 0.45})
                 elif kind == "cursor_hide":
                     cid = msg.get("agent_id")
                     with effects_lock:
@@ -1036,7 +1128,13 @@ def _run_hud_process() -> int:
                     box = msg.get("box")
                     if box and len(box) == 4:
                         with effects_lock:
-                            fences[fid] = {"id": fid, "box": box, "label": str(msg.get("label") or ""), "color": str(msg.get("color") or "cyan")}
+                            fences[fid] = {
+                                "id": fid,
+                                "box": box,
+                                "label": str(msg.get("label") or ""),
+                                "color": str(msg.get("color") or "cyan"),
+                                "workspace": _coerce_workspace(msg.get("workspace")),
+                            }
                 elif kind == "fence_clear":
                     fid = msg.get("id")
                     with effects_lock:
@@ -1044,6 +1142,14 @@ def _run_hud_process() -> int:
                             fences.pop(str(fid), None)
                         else:
                             fences.clear()
+                elif kind == "active_workspaces":
+                    mons = msg.get("monitors")
+                    if isinstance(mons, dict):
+                        with effects_lock:
+                            for k, v in mons.items():
+                                ws_id = _coerce_workspace(v)
+                                if ws_id is not None:
+                                    monitor_active_ws[str(k)] = ws_id
                 elif kind in ("ripple", "spotlight"):
                     msg["t0"] = now
                     msg["dur"] = 0.45 if kind == "ripple" else 0.75

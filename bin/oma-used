@@ -61,12 +61,14 @@ from oma_used_compositor import (  # noqa: E402
 )
 from oma_used_hud import AnnotationStore, CursorStore, FenceOverlayStore, HudController  # noqa: E402
 from oma_used_skydive import (  # noqa: E402
+    LeaseConflictError,
     LiveSeatArbiter,
     ScopeManager,
     dispatch_mpris,
     post_coloring_book_cursor,
     select_execution_lane,
 )
+from oma_use_telemetry import update_bar_status  # noqa: E402
 from oma_used_wayland import (  # noqa: E402
     WaylandCaptureRing,
     WaylandVirtualInput,
@@ -728,6 +730,56 @@ class OmaUsedServer:
                 ctx.mark_used()
                 return ctx
 
+    def _sync_hud_active_workspaces(self, hud_ctrl: HudController, live_st: dict | None = None) -> None:
+        st = live_st if isinstance(live_st, dict) else None
+        if st is None:
+            live_ctx = self._contexts.get("live")
+            if live_ctx is not None and live_ctx.compositor is not None:
+                try:
+                    st = live_ctx.compositor.state(fresh=False)
+                except Exception:
+                    st = None
+        if not isinstance(st, dict):
+            return
+        ws_map: dict[str, int] = {}
+        for m in st.get("monitors") or []:
+            if not isinstance(m, dict) or m.get("disabled"):
+                continue
+            name = str(m.get("name") or "")
+            aw = m.get("activeWorkspace") if m.get("activeWorkspace") is not None else m.get("active_workspace")
+            if isinstance(aw, dict):
+                aw = aw.get("id")
+            if name and aw is not None:
+                try:
+                    ws_id = int(aw)
+                    if ws_id > 0:
+                        ws_map[name] = ws_id
+                except (TypeError, ValueError):
+                    pass
+        if ws_map:
+            try:
+                hud_ctrl.set_active_workspaces(ws_map)
+            except Exception:
+                pass
+
+    def _publish_scope_bar_status(self) -> None:
+        if os.environ.get("OMA_USE_NO_LIVE_LAUNCH") == "1" and not os.environ.get("OMA_USE_BAR_STATUS_TEST"):
+            return
+        try:
+            leases = [l for l in self._scopes.list() if l.get("is_workspace_scoped")]
+            if not leases:
+                update_bar_status("skydive", None)
+                return
+            ws_all = sorted({int(w) for l in leases for w in (l.get("workspaces") or [])})
+            update_bar_status("skydive", {
+                "active": True,
+                "count": len(leases),
+                "workspaces": ws_all,
+                "agents": [{"agent_id": l["agent_id"], "label": l["label"], "workspaces": l.get("workspaces") or []} for l in leases],
+            })
+        except Exception:
+            pass
+
     def handle_request(self, req: dict, caller: dict | None = None) -> dict:
         looking = req.get("method") in ("ping", "status")  # asking whether it runs does not keep it running
         with self._lock:
@@ -867,6 +919,7 @@ class OmaUsedServer:
                     color=str(params.get("color") or "cyan"),
                     ttl=float(params.get("ttl") if params.get("ttl") is not None else 5.0),
                     ann_id=str(params.get("id") or ""),
+                    workspace=params.get("workspace"),
                 )
                 rendered = False
                 note = ""
@@ -908,6 +961,11 @@ class OmaUsedServer:
 
             # ---- Multi-monitor N-agent Skydive Cursor Stage RPCs ----
             if method == "cursor.update":
+                cur_ws = params.get("workspace")
+                if cur_ws is None:
+                    cur_lease = self._scopes.get(str(params.get("agent_id") or ""))
+                    if cur_lease is not None and cur_lease.workspaces:
+                        cur_ws = cur_lease.workspaces[0]
                 cur = self._cursors.update(
                     agent_id=str(params.get("agent_id") or ""),
                     x=params.get("x", 0),
@@ -916,15 +974,24 @@ class OmaUsedServer:
                     color=params.get("color"),
                     action=str(params.get("action") or "move"),
                     ttl_ms=float(params.get("ttl_ms") if params.get("ttl_ms") is not None else 8000.0),
+                    workspace=cur_ws,
                 )
                 rendered = False
                 hud_ctrl = self._get_live_annotate_hud(caller)
                 if hud_ctrl is not None:
+                    self._sync_hud_active_workspaces(hud_ctrl, params.get("state"))
                     if cur.get("hidden"):
                         rendered = hud_ctrl.hide_cursor(cur["agent_id"])
                     else:
                         rendered = hud_ctrl.update_cursor(cur, force_enable=True)
                 return {"ok": True, "cursor": cur, "rendered": rendered, "count": len(self._cursors.list())}
+
+            if method == "hud.active_workspaces":
+                mons = params.get("monitors")
+                ws_map = dict(mons) if isinstance(mons, dict) else {}
+                hud_ctrl = self._get_live_annotate_hud(caller)
+                pushed = bool(hud_ctrl.set_active_workspaces(ws_map)) if (hud_ctrl is not None and ws_map) else False
+                return {"ok": True, "monitors": ws_map, "pushed": pushed}
 
             if method == "cursor.hide":
                 aid = params.get("agent_id")
@@ -953,28 +1020,44 @@ class OmaUsedServer:
                         live_st = None
                 if live_st is None and isinstance(params.get("state"), dict):
                     live_st = params["state"]
-                lease_dict = self._scopes.parse_and_set(
-                    aid,
-                    spec,
-                    monitor=str(params.get("monitor") or ""),
-                    box=params.get("box"),
-                    label=str(params.get("label") or ""),
-                    color=str(params.get("color") or "cyan"),
-                    bg_session=str(params.get("bg_session") or "default"),
-                    state=live_st,
-                )
+                try:
+                    lease_dict = self._scopes.parse_and_set(
+                        aid,
+                        spec,
+                        monitor=str(params.get("monitor") or ""),
+                        box=params.get("box"),
+                        label=str(params.get("label") or ""),
+                        color=str(params.get("color") or "cyan"),
+                        bg_session=str(params.get("bg_session") or "default"),
+                        workspaces=params.get("workspaces"),
+                        allow_seat_borrow=bool(params.get("allow_seat_borrow", False)),
+                        ttl_s=float(params.get("ttl_s") or 0.0),
+                        state=live_st,
+                    )
+                except LeaseConflictError as exc:
+                    return exc.to_dict()
                 hud_ctrl = self._get_live_annotate_hud(caller)
+                ws_list = lease_dict.get("workspaces") or []
+                primary_ws = ws_list[0] if ws_list else None
                 if lease_dict["is_live"] and lease_dict.get("box"):
-                    self._fence_overlays.set(aid, lease_dict["box"], label=lease_dict["label"], color=lease_dict["color"])
+                    self._fence_overlays.set(aid, lease_dict["box"], label=lease_dict["label"], color=lease_dict["color"], workspace=primary_ws)
                     if hud_ctrl is not None:
-                        hud_ctrl.show_fence(aid, lease_dict["box"], label=lease_dict["label"], color=lease_dict["color"])
+                        self._sync_hud_active_workspaces(hud_ctrl, live_st)
+                        hud_ctrl.show_fence(aid, lease_dict["box"], label=lease_dict["label"], color=lease_dict["color"], workspace=primary_ws)
                 else:
                     self._fence_overlays.clear(aid)
                     self._cursors.hide(aid)
                     if hud_ctrl is not None:
                         hud_ctrl.clear_fence(aid)
                         hud_ctrl.hide_cursor(aid)
+                self._publish_scope_bar_status()
                 return {"ok": True, "lease": lease_dict}
+
+            if method == "scope.renew":
+                aid = str(params.get("agent_id") or "default").strip()
+                ttl_raw = params.get("ttl_s")
+                renewed = self._scopes.renew(aid, ttl_s=float(ttl_raw) if ttl_raw is not None else None)
+                return {"ok": renewed, "agent_id": aid, "renewed": renewed}
 
             if method in ("scope.clear", "scope.back_to_bg"):
                 aid = params.get("agent_id")
@@ -992,6 +1075,7 @@ class OmaUsedServer:
                 if hud_ctrl is not None:
                     hud_ctrl.clear_fence(aid_s)
                     hud_ctrl.hide_cursor(aid_s)
+                self._publish_scope_bar_status()
                 return {"ok": True, "agent_id": aid_s, "lease": lease_dict, "scopes": self._scopes.list()}
 
             if method == "scope.list":
@@ -1013,6 +1097,17 @@ class OmaUsedServer:
                 aid = str(params.get("agent_id") or "agent").strip()
                 lease = self._scopes.get(aid)
                 lane = select_execution_lane(params, lease)
+                act_ws = params.get("workspace")
+                if act_ws is None and lease is not None and lease.workspaces:
+                    act_ws = lease.workspaces[0]
+                if lane == "workspace_denied_seat":
+                    return {
+                        "ok": False,
+                        "error": "seat.denied",
+                        "lane": lane,
+                        "agent_id": aid,
+                        "reason": "workspace scope forbids physical seat0 borrow (use zero-seat CDP/AT-SPI2 or pass allow_seat_borrow=true)",
+                    }
                 # Always paint visual cursor on Stage when coordinates provided
                 if params.get("x") is not None and params.get("y") is not None and lane != "bg":
                     self.handle_request({
@@ -1025,6 +1120,7 @@ class OmaUsedServer:
                             "y": params["y"],
                             "action": str(params.get("cursor_action") or ("click" if params.get("kind") == "click" else "move")),
                             "ttl_ms": params.get("ttl_ms", 8000),
+                            "workspace": act_ws,
                         },
                     }, caller)
                 if lane == "mpris":
@@ -1043,7 +1139,11 @@ class OmaUsedServer:
                         )
                     return {"ok": True, "lane": "coloring_book", "agent_id": aid, "cursor_synced": True}
                 if lane == "cdp":
-                    return {"ok": True, "lane": "cdp", "agent_id": aid, "note": "zero-seat CDP lane selected (dispatch via oma-browser)"}
+                    return {"ok": True, "lane": "cdp", "agent_id": aid, "workspace": act_ws, "note": "zero-seat CDP lane selected"}
+                if lane == "atspi":
+                    return {"ok": True, "lane": "atspi", "agent_id": aid, "workspace": act_ws, "note": "zero-seat AT-SPI2 lane selected"}
+                if lane == "oma_seat":
+                    return {"ok": True, "lane": "oma_seat", "agent_id": aid, "workspace": act_ws, "note": "zero-seat compositor plugin lane selected"}
                 if lane == "bg":
                     bg_target = str(params.get("target") or f"bg:{lease.bg_session if lease else 'default'}")
                     sub_method = str(params.get("input_method") or "input.click")
