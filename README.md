@@ -117,6 +117,8 @@ oma-use bg clean
 oma-use bg stop                               # also removes its browser profile, logins included
 ```
 
+The `mpv` PiP viewer uses the dedicated Wayland app ID `oma-use-peek` so compositor rules can float the preview without stealing focus from your active window.
+
 **What goes away by itself**
 - A hidden display stops after 4 hours without use: no `oma-use` command, no agent request, no recording or peek. While a program outside it is still tied to it (a shell after `eval "$(oma-use bg env)"`), it waits 24 hours. Time asleep does not count. `oma-use bg start --keep` lets one run until you stop it, `--idle-stop 30m` changes the time, and `OMA_USE_BG_IDLE_STOP=never` (or `12h`) changes the default. `oma-use bg status` shows it.
 - Its browser profile goes when it stops, by hand or by itself. To stay logged in between uses: `oma-use bg start --keep-profile`, which holds for that session until `oma-use bg stop --delete-profile`. `OMA_USE_BG_KEEP_PROFILE=1` keeps all of them.
