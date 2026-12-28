@@ -148,6 +148,7 @@ _SCROLL_WORDS = ("up", "down", "end", "to_end", "bottom", "top", "little", "lot"
 _TAKES_NUMBERS = frozenset({"click", "double_click", "right_click", "scroll_click", "select", "scroll"})
 _TAKES_NAME = frozenset({"click_type", "type", "select"})  # a control's quoted name may follow the quoted text
 _NO_ARGS = frozenset({"back", "read_text", "scroll", "wait", "need_vision"})  # complete without any
+_STRAY_ENDS_MAX = 4  # this many `»` or `>` after a `»` may be a sloppy end of the command; typing must not wait for more
 _NAME_MAX = 120  # a longer quoted run after `",` is prose, and typing must not wait for it
 _QUOTED_NAME = re.compile(r'"(?:\\.|[^"\\\n])*"')
 _NUMBER_SO_FAR = re.compile(r"\(?\s*-?\d*\.?\d*\s*\)?")
@@ -161,6 +162,15 @@ def _command_follows(buf: str) -> bool | None:
     if bang:
         return word in names
     return None if any(n.startswith(word) for n in names) else False
+
+
+def _mark_closes(buf: str) -> bool | None:
+    """Whether the `»` that starts `buf` ends a string that lacks its closing quote: only stray `»` or `>` may come between it and
+    the next command or the end of the reply. None: more is needed to tell."""
+    rest = re.sub(r"^[»>\s]+", "", buf[1:])
+    if rest:  # text that goes on makes the marks part of it; a new command does not
+        return _command_follows(rest[1:]) if rest[0] == "«" else False
+    return None if sum(c in "»>" for c in buf[1:]) <= _STRAY_ENDS_MAX else False
 
 
 def _quote_closes(kind: str, buf: str) -> bool | None:
@@ -411,7 +421,8 @@ class CompactStreamReader:
 
     Models forget to escape quotes inside a string, so an unescaped `"` ends it only when the rest of the
     command follows (see _quote_closes). Until that is clear, it and what comes after it are held back.
-    They also forget the `"` before a `»`: that ends the string when the next command opens right after it.
+    They also forget the `"` before a `»`: that ends the string when the next command opens right after it, or the reply ends.
+    Stray `»` or `>` in between (`»>`) are dropped (see _mark_closes).
     And they forget the `«` after a note's `»`: the name of a command and its `!` right there open it too, as long as there is
     no action yet. Such a bare command may turn out to be prose ("Done! I clicked it"), and is then dropped (see _is_prose).
 
@@ -529,10 +540,8 @@ class CompactStreamReader:
                 closes = _quote_closes(kind, self._held)
                 if closes is not None:
                     self._release(closes)
-            elif rest := self._held[1:].lstrip():  # text that goes on after a `»` makes it part of the text; a new command does not
-                closes = _command_follows(rest[1:]) if rest[0] == "«" else False
-                if closes is not None:
-                    self._release(closes)
+            elif (closes := _mark_closes(self._held)) is not None:
+                self._release(closes)
         elif not self._escape and c in '"»':
             self._held = c
         else:
@@ -548,7 +557,7 @@ class CompactStreamReader:
             if truncated:
                 self._release(False)
             elif self._held[0] == "»":
-                self._release(not self._held[1:].strip())
+                self._release(_mark_closes(self._held) is None and "«" not in self._held)
             else:  # `"` or `",submit` closes the string; after `",` more was to come
                 kind = _ACTION_ALIASES.get(self._name.lower(), self._name.lower())
                 self._release(not self._held.rstrip().endswith(",") and _quote_closes(kind, self._held + "»") is True)

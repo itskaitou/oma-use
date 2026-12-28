@@ -870,26 +870,31 @@ class LiveCuaVlmClient:
             {"role": "user", "content": [{"type": "text", "text": prompt_text}, *([_picture(image_bytes)] if image_bytes else []), *([_picture(zoom_bytes)] if zoom_bytes else [])]},
         ]
         room = self.max_tokens if self.reasoning_effort == "none" else max(2400, self.max_tokens)
-        stream_state = {"active": False, "clicked": False, "chars": 0}
+        # What the callbacks have sent to the page so far; "over": the reply's action is complete, so whatever follows it is not carried out
+        stream_state: dict[str, Any] = {"active": False, "clicked": False, "chars": 0, "prefix": {}, "text": "", "over": False}
         reader = CompactStreamReader() if (self.compact and (self.stream or on_text_chunk is not None)) else None
 
         def _on_delta(tok: str) -> None:
             if reader is None or (on_type_start is None and on_text_chunk is None):
                 return
             for ev_kind, payload in reader.feed(tok):
-                if ev_kind == "type_start" and on_type_start is not None:
+                if ev_kind == "type_start" and on_type_start is not None and not stream_state["over"]:
                     scaled = _rescale_norm_action(dict(payload), scr_w, scr_h)
                     ok_start = not scaled.get("_bad_xy") and bool(on_type_start(scaled))
                     stream_state["active"] = ok_start
+                    stream_state["prefix"] = scaled
                     if ok_start and scaled.get("x") is not None:
                         stream_state["clicked"] = True
                 elif ev_kind == "text" and stream_state["active"] and on_text_chunk is not None:
                     if on_text_chunk(str(payload)):
                         stream_state["chars"] += len(str(payload))
+                        stream_state["text"] += str(payload)
                     else:
                         stream_state["active"] = False
                 elif ev_kind == "type_end":
                     stream_state["active"] = False
+                elif ev_kind == "event" and payload["action"] != "note":
+                    stream_state["over"] = True
 
         if self.stream:
             content, ended, ms, ttft_ms = self._ask_stream(messages, room, self.reasoning_effort, on_delta=_on_delta)
@@ -897,7 +902,17 @@ class LiveCuaVlmClient:
             content, ended, ms = self._ask(messages, room, self.reasoning_effort)
             ttft_ms = ms
         truncated = ended == "length"
-        parsed = (reader.result(truncated=truncated) if reader is not None else None) or _read_action(content, truncated=truncated)
+        parsed = reader.result(truncated=truncated) if reader is not None else None
+        if parsed is None and reader is not None and (stream_state["chars"] or stream_state["clicked"]):
+            # The page already has a part of this: asked again, with the picture from before that, the model would do it twice.
+            # So what was sent is the action, and the next turn looks at what is there now. Its x and y are scaled already.
+            _append_live_log(f"VLM_PARTIAL ended={ended} chars={stream_state['chars']} clicked={stream_state['clicked']} raw={_loggable_reply(content)[:180]!r}")
+            partial = {**stream_state["prefix"], "text": stream_state["text"], "enter": False, "submit": False,
+                       "_streamed_chars": stream_state["chars"], "_streamed_clicked": stream_state["clicked"], "_streamed_partial": True,
+                       "_vlm_ms": ms, "_ttft_ms": ttft_ms, "_model": self.model, "_raw_vlm": content[:400]}
+            note = reader.only_note(truncated=truncated)
+            return {**partial, "note": note} if note else partial
+        parsed = parsed or _read_action(content, truncated=truncated)
         cut_answer = parsed if parsed and parsed["action"] == "done" and ended == "length" else None
         saved_note = ""
         if not parsed or cut_answer:
@@ -987,6 +1002,12 @@ class LiveCuaVlmClient:
 
 
 _ORIG_POST_CHAT = LiveCuaVlmClient._post_chat
+
+
+def partly_typed(typed: str) -> str:
+    """What to tell the model after a reply that broke off while its text was typed live. `typed`: the text, or what stands for it."""
+    return (f"typed only a part, starting {typed[:60]!r}" if typed else "clicked the field, but typed nothing") + (
+        ": your reply broke off there. Look at what the field says now and finish it")
 
 
 # Shared page-side helpers. A field counts as secret by type, by autocomplete token, or because it was
@@ -3128,6 +3149,10 @@ def run_live_cdp_goal(
         """Do it. (what was done, whether an input went out)"""
         nonlocal tabs_before, win_rect, zoomed, zooms, fresh
         text, x, y = str(a.get("text") or ""), t["x"], t["y"]
+        if a.get("_streamed_partial"):  # all there is of it was sent while the model was still answering
+            t["pressed"] = True
+            did(kind, t["name"])
+            return partly_typed(str(shown.get("text") or "")), True
         if own_cdp and kind in ("click", "click_type", "scroll_click", "select", "key", "type") and not a.get("_click_sent"):
             tabs_before = cdp.opened_tabs()
         if kind == "click":
@@ -3617,7 +3642,10 @@ def run_live_cdp_goal(
                         last_turn = True
                 if step_count > 0 and t.get("already"):  # what was asked for is so
                     raise _End("no_change", t["already"], ok=True)
-                if step_count > 0 and (sent or kind == "scroll"):
+                if a.get("_streamed_partial"):  # not yet one of the asked-for number
+                    missed, text_only = None, False
+                    on_the_way = move if step_count > 0 else on_the_way
+                elif step_count > 0 and (sent or kind == "scroll"):
                     m = {"kind": kind, "name": t["name"], "why": why, "move": move, "did": outcome.replace(" -> NO_CHANGE", ""), "before": before,
                          "back": kind == "back" or kind == "key" and parse_key(a.get("combo") or "Return")[0] == "BrowserBack",
                          "picks": t["picks"], "error": NO_WAY_BACK if "back history" in outcome else f"Nothing changed: {outcome.split(' -> ')[0]}"}

@@ -47,6 +47,7 @@ from oma_use_cdp_live import (  # noqa: E402
     _resolve_live_vlm_endpoint,
     _screen_label_for_rect,
     _Stopped,
+    partly_typed,
     _take_note,
     _try,
     _window_rect_from_state,
@@ -858,6 +859,9 @@ def run_live_native_goal(
                     missed = f" at ({nx},{ny}) (not {meant!r})"
                 return f"{ {'double_click': 'double-clicked', 'right_click': 'right-clicked'}.get(kind, 'clicked') } {label or 'there'}{missed}"
             stop.wait(0.12)
+        if a.get("_streamed_partial"):  # all there is of it was sent while the model was still answering
+            did("type", label)
+            return partly_typed(scrub_secrets(a.get("text")))
         if kind == "type":
             text = str(a.get("text") or "")
             if a.get("clear") is True and not _TERMINAL.search(app) and not streamed_clicked and not streamed_chars:
@@ -926,7 +930,7 @@ def run_live_native_goal(
                 return a, kind, "say which key"
             if any(p in ("super", "win", "meta", "logo", "cmd", "mod4") for p in parts) or {"ctrl", "alt"} <= set(parts) or "alt" in parts and "tab" in parts:
                 return a, kind, "that combination is for the desktop, not for this app, so it was not pressed"
-        if kind == "type" and not str(a.get("text") or "") and not a.get("enter") and not a.get("clear"):
+        if kind == "type" and not str(a.get("text") or "") and not a.get("enter") and not a.get("clear") and not a.get("_streamed_clicked"):
             return a, kind, "there was no text to type"
         if kind not in ("click", "double_click", "right_click", "type", "key", "scroll", "drag", "wait", "done", "cannot"):
             return a, kind, f"there is no action {kind[:20]!r}"
@@ -1005,6 +1009,7 @@ def run_live_native_goal(
                 tell(getattr(vlm, "see", None), items, rect)
                 prompt = _prompt(goal, step, max_steps, win, items, rect, steps, notes, *hints)
                 tell(on_phase, "thinking")
+                before = sent  # typing may begin while the model is still answering
                 try:
                     stream_kw: dict[str, Any] = {}
                     if real_vlm and vlm.compact and vlm.stream and show_fn is None and second_fn is None and mode() != "read_only" and not _CHAT_APP.search(_app_name(win)):
@@ -1141,7 +1146,6 @@ def run_live_native_goal(
                 if on_status is not None:
                     tell(on_status, f"{title[:32]} — {why or kind}")
                 tell(on_phase, "acting")
-                before = sent
                 if wrong:
                     outcome = f"NO_CHANGE ({wrong})"
                 elif kind == "wait":
@@ -1175,7 +1179,9 @@ def run_live_native_goal(
                 record(outcome)
                 history.append({"step": step, "action": shown, "result": {"ok": True, "changed": bool(changed)}})
                 steps.append([f"{step}. {kind}{f' {label!r}' if label else ''}{f' ({why})' if why else ''}", outcome])
-                if step_count > 0 and out:
+                if a.get("_streamed_partial"):  # not yet one of the asked-for number
+                    on_the_way = step_count > 0
+                elif step_count > 0 and out:
                     plain = outcome.split(" changed: ")[0].split(" -> ")[0]
                     its_own = asked_for(plain, why)
                     if its_own and not changed:

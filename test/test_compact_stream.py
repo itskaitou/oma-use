@@ -511,6 +511,52 @@ class CompactParserTests(unittest.TestCase):
             self.assertEqual(r.result(), want)
         return events
 
+    def stream(self, raw, size, truncated=False):
+        """(action, text typed live, kinds of the other events)"""
+        r = compact.CompactStreamReader()
+        events = [e for i in range(0, len(raw), size) for e in r.feed(raw[i:i + size])]
+        return r.result(truncated), "".join(e[1] for e in events if e[0] == "text"), [e[0] for e in events if e[0] != "text"]
+
+    def test_stray_end_marks_after_a_text_without_its_quote_are_not_typed(self):
+        click = {"action": "click_type", "x": 725, "y": 573}
+        for head, want in (("click_type!725,573,", click), ("type!", {"action": "type"})):
+            for text in ("hello.", 'He said "go" and left » for > right.'):
+                for end in ("»>", "»»", "»", "»>>", "» >\n", "»>»>", "»>>>>"):
+                    raw = f'«{head}"{text}{end}'
+                    for size in (1, 2, 3, 7, len(raw)):
+                        with self.subTest(raw=raw, size=size):
+                            got, live, _ = self.stream(raw, size)
+                            self.assertEqual((got, live), ({**want, "text": text}, text))
+                            self.assertEqual(compact.parse_compact_action(raw), got)
+
+    def test_a_command_after_stray_end_marks_ends_the_text(self):
+        for end in ("»>", "»»", "» > "):
+            raw = f'«type!"hello.{end}«done!"ok"»'
+            for size in (1, 2, 3, 7):
+                with self.subTest(raw=raw, size=size):
+                    self.assertEqual(self.stream(raw, size), ({"action": "type", "text": "hello."}, "hello.", ["type_start", "type_end", "event", "event"]))
+            self.check(f'«note!"a fact{end}«click!1,2»', {"action": "click", "x": 1, "y": 2, "note": "a fact"})
+
+    def test_end_marks_inside_a_text_stay_there(self):
+        for text in ("a »> b", "a »» b", "a »>", "»>", "x »>« y", "a »>«b» c", "a »>>>>>>>> b"):
+            raw = f'«type!"{text}"»'
+            for size in (1, 2, 3, 7):
+                with self.subTest(raw=raw, size=size):
+                    self.assertEqual(self.stream(raw, size), ({"action": "type", "text": text}, text, ["type_start", "type_end", "event"]))
+
+    def test_a_run_of_end_marks_does_not_hold_typing_up(self):
+        r = compact.CompactStreamReader()
+        sent = "".join(e[1] for c in '«type!"a »' + ">" * 40 for e in r.feed(c) if e[0] == "text")
+        self.assertEqual(sent, "a »" + ">" * 40)
+
+    def test_stray_end_marks_of_a_truncated_reply_finish_nothing(self):
+        for raw in ('«type!"hello.»>', '«type!"hello.»»', '«click_type!725,573,"hello.»>'):
+            for size in (1, 2, 3, 7):
+                with self.subTest(raw=raw, size=size):
+                    got, live, kinds = self.stream(raw, size, truncated=True)
+                    self.assertEqual((got, live, kinds), (None, "hello.", ["type_start"]))
+            self.assertIsNone(compact.parse_compact_action(raw, truncated=True))
+
     def test_a_note_without_its_quote_ends_where_the_next_command_opens(self):
         fact = "Fact 4: QUIC version 1 standardized by IETF in May 2021 as RFC 9000 (supported by RFC 8999, 9001, 9002)"
         for gap in ("", "\n", " \n "):
@@ -788,7 +834,120 @@ class RetryTests(unittest.TestCase):
         self.assertEqual(cdp_live._loggable_reply('«note!"x"; scroll!down'), '«note!"x"; scroll!down')
 
 
+class PartlyTypedTests(unittest.TestCase):
+    """A reply that broke off after a part of it was typed live is never asked for again: that part is the action."""
+
+    def ask(self, chunks, end="length", start=True, take=lambda t: True):
+        """(action, prefixes given to on_type_start, texts given to on_text_chunk, requests made, lines logged)"""
+        starts, texts, logs = [], [], []
+        with _SseServer([chunks, ["«click!700,800»"]], chunk_delay=0, ends=(end,)) as srv, mock.patch.object(cdp_live, "_append_live_log", logs.append):
+            vlm = cdp_live.LiveCuaVlmClient(srv.url, "m", compact=True, stream=True)
+            self.addCleanup(vlm.close)
+            got = vlm.next_action("go", b"", 2000, 500, on_type_start=lambda p: starts.append(dict(p)) or start, on_text_chunk=lambda t: texts.append(t) or take(t))
+        return got, starts, texts, len(srv.bodies), logs
+
+    def test_what_was_typed_is_the_action(self):
+        for end, chunks in (
+            ("length", ['«click_type!725,573,"', "Hello ", "there"]),
+            ("length", ['«click_type!725,573,"', "Hello ", 'there"']),
+            ("length", ['«click_type!725,573,"', "Hello ", "there»>"]),  # the marks were never typed
+            ("length", ['«click_type!725,573,"', "Hello ", 'there",submit']),
+            ("stop", ['«click_type!725,573,"', "Hello ", "there"]),
+        ):
+            with self.subTest(end=end, chunks=chunks):
+                got, starts, texts, requests, logs = self.ask(chunks, end)
+                self.assertEqual(requests, 1)
+                self.assertEqual("".join(texts), "Hello there")
+                self.assertEqual(starts, [{"action": "click_type", "x": 1450, "y": 286}])  # scaled once, and the action has the same place
+                want = {"action": "click_type", "x": 1450, "y": 286, "text": "Hello there", "enter": False, "submit": False,
+                        "_streamed_chars": len("Hello there"), "_streamed_clicked": True, "_streamed_partial": True}
+                self.assertEqual({k: got.get(k) for k in want}, want)
+                self.assertEqual(len(logs), 1)
+                self.assertTrue(logs[0].startswith(f"VLM_PARTIAL ended={end} chars=11 clicked=True"), logs)
+                self.assertNotIn("Hello", logs[0])
+
+    def test_a_stray_end_is_a_whole_action(self):
+        got, _, texts, requests, logs = self.ask(['«click_type!725,573,"', "Hello", ".»", ">"], "stop")
+        self.assertEqual((got["text"], "".join(texts), requests, logs), ("Hello.", "Hello.", 1, []))
+        self.assertEqual((got["x"], got["y"], got["_streamed_chars"], got["_streamed_clicked"]), (1450, 286, 6, True))
+        self.assertNotIn("_streamed_partial", got)
+
+    def test_a_click_alone_counts_as_well(self):
+        got, _, _, requests, _ = self.ask(['«note!"a fact">click_type!725,573,"'])
+        self.assertEqual((requests, got["text"], got["_streamed_chars"], got["_streamed_clicked"], got["note"]), (1, "", 0, True, "a fact"))
+
+    def test_text_without_a_place(self):
+        got, _, _, requests, _ = self.ask(['«type!"', "Hello"])
+        self.assertEqual((requests, got["action"], got["text"], got["_streamed_chars"], got["_streamed_clicked"]), (1, "type", "Hello", 5, False))
+        self.assertNotIn("x", got)
+
+    def test_only_what_was_let_through_is_in_it(self):
+        got, _, _, requests, _ = self.ask(['«click_type!725,573,"', "Hello ", "there ", "you"], take=lambda t: t != "there ")
+        self.assertEqual((requests, got["text"], got["_streamed_chars"]), (1, "Hello ", 6))
+
+    def test_json_in_the_typed_text_is_not_the_action(self):
+        got, _, _, requests, _ = self.ask(['«click_type!725,573,"', '{"action":"click","x":1,"y":2} and'])
+        self.assertEqual((requests, got["action"], got["text"]), (1, "click_type", '{"action":"click","x":1,"y":2} and'))
+
+    def test_nothing_typed_live_is_asked_again(self):
+        got, _, _, requests, _ = self.ask(['«click_type!725,573,"', "Hello"], start=False)
+        self.assertEqual((requests, got["action"]), (2, "click"))
+        self.assertNotIn("_streamed_chars", got)
+
+    def test_a_second_command_is_not_typed_live(self):
+        for first, want in (("«click!1,2»", "click"), ('«done!"ok"»', "done")):
+            with self.subTest(first=first):
+                got, starts, texts, _, _ = self.ask([first, '«click_type!725,573,"', 'Hello"»'], "stop")
+                self.assertEqual((got["action"], starts, texts), (want, [], []))
+                self.assertNotIn("_streamed_clicked", got)
+
+
 class StreamingCdpTests(unittest.TestCase):
+    def test_a_reply_that_breaks_off_while_typing_is_not_typed_twice(self):
+        class Page(BlankPage):
+            typed, clicks, clears, submits = "", 0, 0, 0
+
+            def page_text(self):
+                return ["Compose", self.typed]
+
+            def quick_sig(self):
+                return (self.url, 0, len(self.typed), 0)
+
+            def page_map(self):
+                return {"url": self.url, "title": "Compose", "vw": 1000, "vh": 800, "visible": [{"name": "Body", "role": "input", "x": 500, "y": 320, "w": 400, "h": 40}], "offscreen": []}
+
+            def screenshot_jpeg(self, max_width=1024, quality=70):
+                return _jpeg(len(self.typed)), 1000, 800
+
+            def action_target(self, x=None, y=None, el_id=None):
+                return {"name": "Body", "role": "input"}
+
+            def takes_text(self):
+                return True
+
+            def clear_focused_input(self):
+                self.clears += 1
+
+            def dispatch_click(self, x, y, **k):
+                self.clicks += 1
+
+            def dispatch_text(self, text, submit=False, clear=False):
+                self.typed, self.clears, self.submits = self.typed + text, self.clears + clear, self.submits + submit
+
+        for end, tail in (("length", "world"), ("stop", "world"), ("length", 'world",submit')):
+            with self.subTest(end=end, tail=tail):
+                cdp = Page()
+                script = [['«click_type!500,400,"', "Hello ", tail], ['«done!"typed"»']]
+                with _SseServer(script, chunk_delay=0, ends=(end,)) as srv, mock.patch.multiple(cdp_live, EFFECT_S=0.2, LINK_WAIT_S=0.2, SLOW_EFFECT_S=0.2):
+                    cfg = runner.VLMConfig(base_url=srv.url, model="m", live_compact_actions=True, live_stream_actions=True, live_thinking="none", live_step_thinking="none")
+                    res = cdp_live.run_live_cdp_goal("type hello world", {"ws_url": "fake", "url": "https://example.com/", "title": "Compose"},
+                                                     cdp_client=cdp, vlm_config=cfg, max_steps=4, isolated=True)
+                self.assertTrue(res["ok"], res)
+                self.assertEqual((cdp.typed, cdp.clicks, cdp.clears, cdp.submits), ("Hello world", 1, 1, 0))
+                self.assertIs(res["steps"][0]["result"]["changed"], True)
+                self.assertIn("your reply broke off there", json.dumps(srv.bodies[1]))  # the next turn, not a retry
+                self.assertNotIn("Output ONLY one valid", json.dumps(srv.bodies[1]))
+
     def test_streams_click_type_live_before_sse_finishes_without_double_typing(self):
         script = [
             ['«click_type!500,400,"', "Hello ", "streaming ", "world", '",submit»'],
@@ -1037,6 +1196,58 @@ class NativePipeliningAndStreamingTests(unittest.TestCase):
         self.assertTrue(res["ok"], res)
         self.assertEqual("".join(typed_chunks), "Alpha Beta Gamma")
         self.assertEqual(typed_chunks, ["Alpha ", "Beta ", "Gamma"])
+
+    def run_editor(self, script, ends=(), **more):
+        """(result, input calls, request bodies) of a run in a text editor."""
+        win = {"address": "0x2", "class": "org.gnome.TextEditor", "title": "Notes", "rect": [100, 50, 1000, 800], "workspace": 1, "pid": 4000002, "focused": True}
+        st = {"ok": True, "windows": [win], "cursor": {"x": 500, "y": 400}, "layers": [], "monitors": [{"name": "A", "x": 0, "y": 0, "width": 2000, "height": 1000, "activeWorkspace": 1}]}
+        inputs = []
+
+        def rpc(method, p=None):
+            p = p or {}
+            if method == "state":
+                return {**st, "windows": [dict(win)]}
+            if method == "capture":
+                with open(p["out_path"], "wb") as fh:
+                    fh.write(_jpeg(len(inputs)))
+                return {"ok": True, "region": p["region"]}
+            if method == "ax.tree":
+                return {"ok": True, "items": []}
+            if method.startswith("input."):
+                inputs.append((method, p.get("text") or p.get("combo") or (p.get("x"), p.get("y"))))
+                if p.get("x") is not None:
+                    st["cursor"] = {"x": p["x"], "y": p["y"]}
+            return {"ok": True}
+
+        with _SseServer(script, chunk_delay=0, ends=ends) as srv:
+            vlm = native_live.NativeVlmClient(base_url=srv.url, model="m", compact=True, stream=True)
+            self.addCleanup(vlm.close)
+            res = native_live.run_live_native_goal("type alpha beta", native_live.window_match(win, st), rpc_fn=rpc, vlm_client=vlm, target="bg:t", prompt_fn=lambda pid: "", **more)
+        return res, inputs, srv.bodies
+
+    def test_native_does_not_repeat_a_reply_that_breaks_off_while_typing(self):
+        click = ("input.click", (600, 450))  # once scaled, once moved to where the window is
+        for chunks, want, said in (
+            (['«type!500,500,"', "Alpha ", "Beta"], [click, ("input.type", "Alpha "), ("input.type", "Beta")], "typed only a part, starting 'Alpha Beta'"),
+            (['«type!"', "Alpha ", "Beta"], [("input.type", "Alpha "), ("input.type", "Beta")], "typed only a part, starting 'Alpha Beta'"),
+            (['«type!500,500,"'], [click], "clicked the field, but typed nothing"),
+        ):
+            for end in ("length", "stop"):
+                with self.subTest(chunks=chunks, end=end):
+                    res, inputs, bodies = self.run_editor([chunks, ['«done!"typed"»']], ends=(end,))
+                    self.assertTrue(res["ok"], res)
+                    self.assertEqual(inputs, want)
+                    self.assertIs(res["steps"][0]["result"]["changed"], True)
+                    sent = json.dumps(bodies[1])
+                    self.assertIn(said, sent)
+                    self.assertIn("your reply broke off there", sent)
+
+    def test_native_counts_a_whole_live_typed_action_but_not_a_part(self):
+        with mock.patch.object(native_live.NativeVlmClient, "carried_out", lambda *a, **k: True):
+            res, inputs, bodies = self.run_editor([['«type!"', 'Alpha"»']], step_count=1)
+            self.assertEqual((res["status"], len(inputs), len(bodies)), ("done", 1, 1), res)
+            res, inputs, bodies = self.run_editor([['«type!"', "Alpha"], ['«type!"', ' Beta"»']], ends=("length",), step_count=1)
+            self.assertEqual((res["status"], inputs, len(bodies)), ("done", [("input.type", "Alpha"), ("input.type", " Beta")], 2), res)
 
 
 if __name__ == "__main__":
