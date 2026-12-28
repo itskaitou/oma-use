@@ -252,7 +252,12 @@ def execute_ws_action(
         target_ws = tab.get("workspace") or ws_tuple[0]
         win_rect = tab.get("window_rect")
         own_cdp = cdp_client is None
-        guard_focus = own_cdp and bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")) and os.environ.get("OMA_USE_NO_LIVE_LAUNCH") != "1"
+        live_allowed = (
+            os.environ.get("OMA_USE_NO_LIVE_LAUNCH") != "1"
+            or os.environ.get("OMA_ALLOW_LIVE_DISPLAY") == "1"
+            or os.environ.get("OMA_USE_ALLOW_LIVE_RUN") == "1"
+        )
+        guard_focus = own_cdp and bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")) and live_allowed
 
         if action == "open-tab":
             target_url = str(url or text or name or "").strip()
