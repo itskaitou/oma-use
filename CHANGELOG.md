@@ -4,6 +4,16 @@ All notable updates to `oma-use` are documented here so users and contributors c
 
 ## Unreleased
 
+## v0.6.1 (2026-12-28)
+
+### Hidden Display (`oma-use bg`)
+- **Pass isolated Sway displays to D-Bus-activated services ([#4](https://github.com/itskaitou/oma-use/pull/4), thanks @teo-ornn):** Updates the private D-Bus activation environment (`WAYLAND_DISPLAY` and optional `DISPLAY`) right after headless Sway starts, failing closed if the private bus or Wayland socket is missing so portals (e.g. Qt/GTK file choosers) launch cleanly inside the hidden display without leaking to the host bus.
+- **Dedicated Wayland app ID for PiP peek ([#3](https://github.com/itskaitou/oma-use/pull/3), thanks @teo-ornn):** `oma-use bg peek` now launches `mpv` with `--wayland-app-id=oma-use-peek` so Hyprland rules can float and unfocus the preview independently of normal `mpv` playback.
+
+**Full Changelog:** https://github.com/itskaitou/oma-use/compare/v0.6.0...v0.6.1
+
+---
+
 ## v0.6.0 (2026-12-28)
 
 ### Highlights
