@@ -654,8 +654,144 @@ def _query_hypr_monitor_rects() -> dict[str, tuple[int, int, int, int]]:
     return rects
 
 
-def _draw_cursor(cr, x: float, y: float, label: str, rgb: tuple[float, float, float], action: str, alpha: float, now: float) -> None:
-    """Render a crisp Figma-style multiplayer vector cursor + colored name pill."""
+def _resolve_cursor_pack_dir() -> str:
+    """Resolve optional local PNG cursor sprite pack directory from env, config.toml, or ~/.config/oma-use/cursors/active."""
+    cfg_root = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "oma-use")
+    cursors_root = os.path.join(cfg_root, "cursors")
+    spec = (os.environ.get("OMA_USE_CURSOR_PACK") or "").strip()
+    if not spec:
+        cfg_file = os.path.join(cfg_root, "config.toml")
+        if os.path.isfile(cfg_file):
+            try:
+                with open(cfg_file, encoding="utf-8", errors="replace") as fh:
+                    for raw in fh:
+                        line = raw.split("#", 1)[0].strip()
+                        m = re.match(r'^cursor_pack\s*=\s*["\']([^"\']*)["\']$', line)
+                        if m:
+                            spec = m.group(1).strip()
+                            break
+            except OSError:
+                pass
+    if spec.lower() in ("vector", "default", "none", "off"):
+        return ""
+    if spec:
+        cand = os.path.expanduser(spec) if (os.path.isabs(spec) or spec.startswith("~")) else os.path.join(cursors_root, spec)
+        if os.path.isdir(cand) and os.path.isfile(os.path.join(cand, "pack.json")):
+            return cand
+        return ""
+    active_dir = os.path.join(cursors_root, "active")
+    if os.path.isdir(active_dir) and os.path.isfile(os.path.join(active_dir, "pack.json")):
+        return os.path.realpath(active_dir)
+    return ""
+
+
+class _CursorSpritePack:
+    """Optional local PNG sprite pack loader for Skydive HUD cursors (pure pycairo, zero external deps)."""
+
+    def __init__(self) -> None:
+        self._dir: str = ""
+        self._mtime: float = 0.0
+        self._last_check: float = 0.0
+        self._meta: dict = {}
+        self._surfaces: dict[str, object] = {}
+
+    def _maybe_reload(self, now: float) -> None:
+        if now - self._last_check < 2.0:
+            return
+        self._last_check = now
+        pack_dir = _resolve_cursor_pack_dir()
+        if not pack_dir:
+            if self._dir:
+                self._dir = ""
+                self._mtime = 0.0
+                self._meta = {}
+                self._surfaces.clear()
+            return
+        manifest = os.path.join(pack_dir, "pack.json")
+        try:
+            mt = os.path.getmtime(manifest)
+        except OSError:
+            return
+        if pack_dir == self._dir and mt == self._mtime:
+            return
+        try:
+            with open(manifest, encoding="utf-8") as fh:
+                meta = json.load(fh)
+            if not isinstance(meta, dict):
+                return
+        except Exception:
+            return
+        self._dir = pack_dir
+        self._mtime = mt
+        self._meta = meta
+        self._surfaces.clear()
+
+    def _load_surface(self, rel_name: str):
+        if not rel_name or not self._dir:
+            return None
+        if rel_name in self._surfaces:
+            return self._surfaces[rel_name]
+        safe = os.path.realpath(os.path.join(self._dir, rel_name))
+        if not safe.startswith(os.path.realpath(self._dir) + os.sep) or not os.path.isfile(safe):
+            self._surfaces[rel_name] = None
+            return None
+        try:
+            import cairo
+            surf = cairo.ImageSurface.create_from_png(safe)
+            self._surfaces[rel_name] = surf
+            return surf
+        except Exception:
+            self._surfaces[rel_name] = None
+            return None
+
+    def get(self, color: str, action: str, agent_id: str, now: float):
+        """Return (cairo.ImageSurface, hotspot_x, hotspot_y, scale) or None to use vector fallback."""
+        self._maybe_reload(now)
+        if not self._meta:
+            return None
+        col = str(color or "cyan").strip().lower()
+        act = str(action or "move").strip().lower()
+        colors = self._meta.get("colors") if isinstance(self._meta.get("colors"), dict) else {}
+        entry = colors.get(col)
+        fname = ""
+        if isinstance(entry, str):
+            fname = entry
+        elif isinstance(entry, dict):
+            fname = str(entry.get(act) or entry.get("idle") or "")
+        if not fname:
+            slots = self._meta.get("slots") if isinstance(self._meta.get("slots"), list) else []
+            if slots:
+                idx = sum((i + 1) * ord(ch) for i, ch in enumerate(agent_id or "agent")) % len(slots)
+                fname = str(slots[idx] or "")
+        if not fname:
+            fname = str(self._meta.get("default") or "")
+        surf = self._load_surface(fname)
+        if surf is None:
+            return None
+        hs = self._meta.get("hotspot")
+        hx = float(hs[0]) if isinstance(hs, (list, tuple)) and len(hs) >= 2 else 0.0
+        hy = float(hs[1]) if isinstance(hs, (list, tuple)) and len(hs) >= 2 else 0.0
+        scale = float(self._meta.get("scale") or 1.0)
+        return (surf, hx, hy, max(0.2, min(4.0, scale)))
+
+
+_SPRITE_PACK = _CursorSpritePack()
+
+
+def _draw_cursor(
+    cr,
+    x: float,
+    y: float,
+    label: str,
+    rgb: tuple[float, float, float],
+    action: str,
+    alpha: float,
+    now: float,
+    *,
+    color_name: str = "cyan",
+    agent_id: str = "",
+) -> None:
+    """Render a local PNG sprite cursor (if configured) or crisp vector cursor + colored name pill."""
     # Point action: pulsing halo around cursor tip
     if action == "point":
         pulse = 0.5 + 0.5 * math.sin(now * 8.0)
@@ -669,44 +805,60 @@ def _draw_cursor(cr, x: float, y: float, label: str, rgb: tuple[float, float, fl
         cr.arc(x, y, 14.0 + 5.0 * pulse, 0, 2 * math.pi)
         cr.stroke()
 
-    # Drop shadow
-    cr.save()
-    cr.translate(x + 1.5, y + 2.0)
-    cr.move_to(0, 0)
-    cr.line_to(0, 20)
-    cr.line_to(5.5, 15.2)
-    cr.line_to(9.5, 23)
-    cr.line_to(12.2, 21.7)
-    cr.line_to(8.3, 14.0)
-    cr.line_to(14.5, 14.0)
-    cr.close_path()
-    cr.set_source_rgba(0.0, 0.0, 0.0, 0.35 * alpha)
-    cr.fill()
-    cr.restore()
+    sprite = _SPRITE_PACK.get(color_name, action, agent_id or label, now)
+    pill_dx, pill_dy = 15.0, 18.0
+    if sprite is not None:
+        surf, hx, hy, scale = sprite
+        eff_scale = scale * (0.90 if action == "click" else 1.0)
+        sw = surf.get_width() * eff_scale
+        sh = surf.get_height() * eff_scale
+        cr.save()
+        cr.translate(x - hx * eff_scale, y - hy * eff_scale)
+        cr.scale(eff_scale, eff_scale)
+        cr.set_source_surface(surf, 0, 0)
+        cr.paint_with_alpha(alpha)
+        cr.restore()
+        pill_dx = max(16.0, sw - hx * eff_scale + 4.0)
+        pill_dy = max(14.0, sh - hy * eff_scale - 14.0)
+    else:
+        # Drop shadow
+        cr.save()
+        cr.translate(x + 1.5, y + 2.0)
+        cr.move_to(0, 0)
+        cr.line_to(0, 20)
+        cr.line_to(5.5, 15.2)
+        cr.line_to(9.5, 23)
+        cr.line_to(12.2, 21.7)
+        cr.line_to(8.3, 14.0)
+        cr.line_to(14.5, 14.0)
+        cr.close_path()
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.35 * alpha)
+        cr.fill()
+        cr.restore()
 
-    # Main arrow
-    cr.save()
-    cr.translate(x, y)
-    cr.move_to(0, 0)
-    cr.line_to(0, 20)
-    cr.line_to(5.5, 15.2)
-    cr.line_to(9.5, 23)
-    cr.line_to(12.2, 21.7)
-    cr.line_to(8.3, 14.0)
-    cr.line_to(14.5, 14.0)
-    cr.close_path()
-    cr.set_source_rgba(rgb[0], rgb[1], rgb[2], 0.96 * alpha)
-    cr.fill_preserve()
-    cr.set_source_rgba(1.0, 1.0, 1.0, 0.96 * alpha)
-    cr.set_line_width(1.6)
-    cr.stroke()
-    cr.restore()
+        # Main arrow
+        cr.save()
+        cr.translate(x, y)
+        cr.move_to(0, 0)
+        cr.line_to(0, 20)
+        cr.line_to(5.5, 15.2)
+        cr.line_to(9.5, 23)
+        cr.line_to(12.2, 21.7)
+        cr.line_to(8.3, 14.0)
+        cr.line_to(14.5, 14.0)
+        cr.close_path()
+        cr.set_source_rgba(rgb[0], rgb[1], rgb[2], 0.96 * alpha)
+        cr.fill_preserve()
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.96 * alpha)
+        cr.set_line_width(1.6)
+        cr.stroke()
+        cr.restore()
 
     # Name pill tag
     tag = f"{label} · typing" if action == "type" else (f"{label} · drag" if action == "drag" else label)
     if tag:
-        px = x + 15.0
-        py = y + 18.0
+        px = x + pill_dx
+        py = y + pill_dy
         pw = max(32.0, text_width(tag, 11.5) + 14.0)
         ph = 20.0
         _rounded_rect(cr, px, py, pw, ph, 6.0)
@@ -1016,7 +1168,18 @@ def _run_hud_process() -> int:
                     rem = max(0.0, cur["expires"] - now)
                     alpha = min(1.0, rem / 0.6)
                     rgb = parse_color_rgb(cur.get("color"))
-                    _draw_cursor(cr, lx, ly, str(cur.get("label") or cur["agent_id"]), rgb, str(cur.get("action") or "move"), alpha, now)
+                    _draw_cursor(
+                        cr,
+                        lx,
+                        ly,
+                        str(cur.get("label") or cur["agent_id"]),
+                        rgb,
+                        str(cur.get("action") or "move"),
+                        alpha,
+                        now,
+                        color_name=str(cur.get("color") or "cyan"),
+                        agent_id=str(cur.get("agent_id") or ""),
+                    )
 
             area.set_draw_func(draw_cb)
 

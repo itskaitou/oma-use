@@ -236,6 +236,45 @@ class TestWorkspaceScopes(unittest.TestCase):
             # All leases cleaned up
             self.assertEqual(daemon._scopes.list(), [])
 
+    def test_cursor_sprite_pack_loader_and_vector_fallback(self) -> None:
+        import json as _json
+        import struct, zlib
+        import oma_used_hud as hud
+
+        def _tiny_png(path: str) -> None:
+            def chunk(tag: bytes, data: bytes) -> bytes:
+                return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+            raw = b"".join(b"\x00" + b"\xff\x00\x00\xff" * 4 for _ in range(4))
+            png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 4, 4, 8, 6, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+            with open(path, "wb") as fh:
+                fh.write(png)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            old_env = os.environ.get("OMA_USE_CURSOR_PACK")
+            try:
+                # 1. Explicitly disabled -> returns None (vector fallback)
+                os.environ["OMA_USE_CURSOR_PACK"] = "vector"
+                pack = hud._CursorSpritePack()
+                self.assertIsNone(pack.get("blue", "move", "a1", now=10.0))
+
+                # 2. Valid local sprite pack -> loads cairo ImageSurface with hotspot & scale
+                pdir = os.path.join(tmp, "demo-pack")
+                os.makedirs(pdir)
+                _tiny_png(os.path.join(pdir, "p1.png"))
+                with open(os.path.join(pdir, "pack.json"), "w", encoding="utf-8") as fh:
+                    _json.dump({"name": "Demo", "scale": 0.65, "hotspot": [2, 1], "colors": {"blue": {"idle": "p1.png"}}, "default": "p1.png"}, fh)
+                os.environ["OMA_USE_CURSOR_PACK"] = pdir
+                got = pack.get("blue", "move", "a1", now=15.0)
+                self.assertIsNotNone(got)
+                surf, hx, hy, sc = got
+                self.assertEqual((surf.get_width(), surf.get_height()), (4, 4))
+                self.assertEqual((hx, hy, sc), (2.0, 1.0, 0.65))
+            finally:
+                if old_env is None:
+                    os.environ.pop("OMA_USE_CURSOR_PACK", None)
+                else:
+                    os.environ["OMA_USE_CURSOR_PACK"] = old_env
+
 
 if __name__ == "__main__":
     unittest.main()
