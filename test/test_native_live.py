@@ -443,12 +443,43 @@ class Loop(unittest.TestCase):
         def key(name):  # under (500, 500) of APP
             return {"role": "button", "raw_role": "push button", "name": name, "cx": 600, "cy": 450, "box": [580, 440, 40, 20], "window_id": "0x1"}
         for kind, did in (("click", "clicked"), ("double_click", "double-clicked"), ("right_click", "right-clicked")):
-            for real, meant, want in (("8", "4", "8 (not '4')"), ("Save", " save ", "Save"), ("8", None, "8"), ("", "4", "4"), (None, "4", "4"), (None, None, "there")):
+            for real, meant, want in (("8", "4", "8 at (500,500) (not '4')"), ("Save", " save ", "Save"), ("8", None, "8"), ("", "4", "4"), (None, "4", "4"), (None, None, "there")):
                 with self.subTest(kind=kind, real=real, meant=meant):
                     d, vlm, seen = Desktop(desk(APP), items=[] if real is None else [key(real)]), Says({**click(meant), "action": kind}), []
                     self.assertTrue(go(d, vlm=vlm, on_action=lambda i: seen.append(i["label"]))["ok"])
                     self.assertIn(f"PrevResult: {did} {want} changed:", vlm.prompts[1])
-                    self.assertEqual(seen, [want.split(" (")[0] if want != "there" else ""])
+                    self.assertEqual(seen, [want.split(" at (")[0] if want != "there" else ""])
+
+    def test_a_missed_click_tells_the_place_as_the_model_gave_it(self):
+        for rect in ((100, 50, 1000, 900), (2300, 40, 1400, 900)):  # the second one on another screen
+            with self.subTest(rect=rect):
+                w = win("0x1", "org.gnome.Calculator", focused=True, rect=rect, ws=2 if rect[0] >= 2000 else 1)
+                x, y = rect[0] + round(rect[2] * .367), rect[1] + round(rect[3] * .627)
+                five = {"role": "button", "raw_role": "push button", "name": "5", "cx": x, "cy": y, "box": [x - 20, y - 10, 40, 20], "window_id": "0x1"}
+                d, vlm = Desktop(desk(w, mouse=(rect[0] + 500, 400)), items=[five]), Says(click("4", 367, 627), click("5", 367, 627))
+                self.assertTrue(go(d, vlm=vlm, goal="press 4")["ok"])
+                self.assertIn("PrevResult: clicked 5 at (367,627) (not '4') changed:", vlm.prompts[1])
+                self.assertEqual(vlm.prompts[2].count("clicked 5 at (367,627) (not '4')"), 1)  # among the last steps
+                self.assertIn("PrevResult: clicked 5 changed:", vlm.prompts[2])
+
+    def test_a_vague_button_is_judged_by_its_window_whatever_the_model_calls_it(self):
+        def button(name, *more):
+            return [{"role": "button", "raw_role": "push button", "name": name, "cx": 600, "cy": 450, "box": [580, 440, 40, 20], "window_id": "0x1"}, *more]
+        asks = {"role": "label", "raw_role": "label", "name": "Delete 3 files?", "cx": 600, "cy": 300, "box": [500, 290, 200, 20], "window_id": "0x1"}
+        risky = {**APP, "title": "Delete 3 files?"}
+        for w, items, kind in ((risky, button("OK"), "click"), (risky, button(" Yes "), "click"), (risky, button("OK"), "double_click"), (APP, button("OK", asks), "click")):
+            with self.subTest(title=w["title"], name=items[0]["name"], kind=kind):
+                d, asked = Desktop(desk(w), items=items), []
+                says = {**click("Photos"), "action": kind}
+                r = go(d, says)
+                self.assertEqual((r["status"], r["category"], d.inputs), ("blocked_safety", "destructive", []))
+                r = go(d, says, approval_fn=lambda info: asked.append((info["category"], info["label"].strip())) or "deny")
+                self.assertEqual((r["status"], d.inputs, asked), ("blocked_safety", [], [("destructive", items[0]["name"].strip())]))
+                self.assertTrue(go(d, says, approval_fn=lambda info: "once")["ok"] and d.inputs)
+        for w, name in ((APP, "OK"), (risky, "Photos"), (risky, "Cancel"), (risky, "")):  # nothing risky, or the control says what it does (or nothing at all)
+            with self.subTest(title=w["title"], name=name):
+                d = Desktop(desk(w), items=button(name))
+                self.assertTrue(go(d, click("Photos"))["ok"] and d.inputs)
 
     def test_the_person_is_asked_about_the_control_under_the_point(self):
         def ask(real, meant):

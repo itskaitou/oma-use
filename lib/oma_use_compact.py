@@ -79,9 +79,9 @@ In every other case (described by colour/icon/shape/corner, not clearly listed, 
 Output ONLY the «...» command. Never guess, and never scroll to look for something."""
 
 COMPACT_NATIVE_SYSTEM_PROMPT = """You control one Linux app window to carry out the user's goal. Each turn you get a picture of the window, what is known about it, your last steps with what they really did, and your notes. Reply with ONLY one compact command inside «...»:
-«click!X,Y,"Save"»   the quoted label is the control's name as written there (omit if unnamed)
-«double_click!X,Y,"Photos"»
-«right_click!X,Y,"notes.txt"»
+«click!"Save",X,Y»   the quoted label is the control's name as written there (omit if unnamed)
+«double_click!"Photos",X,Y»
+«right_click!"notes.txt",X,Y»
 «type!"text",enter»   types where the cursor is; omit ,enter if Return should not be pressed. To click a field first: «type!X,Y,"text",enter» (add clear before "text" to replace existing text)
 «key!ctrl+f»
 «scroll!down,5,X,Y»   up|down, notches 1..15 (X,Y optional)
@@ -90,7 +90,7 @@ COMPACT_NATIVE_SYSTEM_PROMPT = """You control one Linux app window to carry out 
 «done!"the full answer, or what is now on screen"»
 «cannot!"what is missing"»
 What you scrolled past or closed is forgotten; only your notes stay. When there is a new fact to keep, ALWAYS put note!"..."> before the command, whatever it is. Facts for the answer only, never where things are on the screen or what you will do next:
-«note!"Invoice #42: $180">click!120,340,"Downloads"»
+«note!"Invoice #42: $180">click!"Downloads",120,340»
 Rules:
 - Output ONLY the «...» command. No prose, no markdown fences. Always end it with », never with >: a > only follows a note.
 - Inside quoted text, write a double quote as \\" and a new line as \\n: "the \\"10x\\" plan".

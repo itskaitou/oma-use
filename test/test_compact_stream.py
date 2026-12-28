@@ -313,6 +313,28 @@ class CompactParserTests(unittest.TestCase):
                     self.assertEqual(events[0], ("type_start", {"action": "click_type", "x": 500, "y": 600}))
                     self.assertEqual("".join(e[1] for e in events if e[0] == "text"), "hello (you)")
 
+    def test_a_click_takes_the_name_before_or_after_the_place(self):
+        spots = ("120,340", "(120,340)", "( 120, 340 )")
+        names = (('"Save"', "Save"), ('"8"', "8"), ('"Next »"', "Next »"), ('"Say "Hi""', 'Say "Hi"'), ('"Say "Hi" now"', 'Say "Hi" now'), ('"Say "Hi"', 'Say "Hi'),
+                 ('"Say \\"Hi\\""', 'Say "Hi"'), ('"A "B", 2 of 3"', 'A "B", 2 of 3'), ('"Rows 2,3"', "Rows 2,3"))
+        for word, kind in (("click", "click"), ("double_click", "double_click"), ("right_click", "right_click"), ("double", "double_click"), ("right", "right_click")):
+            for quoted, name in names:
+                for spot in spots:
+                    for args in (f"{quoted},{spot}", f"{spot},{quoted}", f"{quoted}, {spot}"):
+                        want = {"action": kind, "x": 120, "y": 340, "control": name}
+                        with self.subTest(word=word, args=args):
+                            self.check(f"«{word}!{args}»", want)
+                            self.check(f'«note!"Invoice #42: $180">{word}!{args}»', {**want, "note": "Invoice #42: $180"})
+        for raw in ('«click!"Save",120»', '«click!"Save"»'):
+            self.check(raw, {"action": "click", "control": "Save", "_bad_xy": True})
+        self.assertIsNone(compact.parse_compact_action('«click!"Save",120,34', truncated=True))  # more digits may have been cut off
+
+    def test_the_native_prompt_names_the_control_before_its_place(self):
+        prompt = compact.COMPACT_NATIVE_SYSTEM_PROMPT
+        for example in ('«click!"Save",X,Y»', '«double_click!"Photos",X,Y»', '«right_click!"notes.txt",X,Y»', '«note!"Invoice #42: $180">click!"Downloads",120,340»'):
+            self.assertEqual(prompt.count(example), 1, example)
+        self.assertNotRegex(prompt, r"click!(X,Y|\d)")
+
     def test_select_takes_an_id_in_brackets(self):
         tokyo = {"action": "select", "option": "Tokyo", "text": "Tokyo", "control": "Region"}
         for raw, want in (

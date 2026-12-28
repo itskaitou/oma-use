@@ -734,10 +734,16 @@ def run_live_native_goal(
         """What the rules are asked about: the action itself, and what it amounts to in this kind of app."""
         said = str(a.get("control") or (el or {}).get("name") or "").strip()
         # "OK" does not say what it does; what the window asks and why the model presses it do
-        label = {"name": " ".join([said, str(a.get("why") or ""), title, *(str(it.get("name")) for it in items if it.get("role") in ("label", "heading", "alert"))]) if _VAGUE_BUTTON.match(said) else said}
+        def in_context(name: str) -> dict[str, Any]:
+            return {"name": " ".join([name, str(a.get("why") or ""), title, *(str(it.get("name")) for it in items if it.get("role") in ("label", "heading", "alert"))])}
+
+        label = in_context(said) if _VAGUE_BUTTON.match(said) else {"name": said}
+        real = str((el or {}).get("name") or "").strip()
         out: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
         if a.get("x") is not None and kind != "scroll":
             out += [({"action": "click"}, el), ({"action": "click"}, label)]
+            if real and _VAGUE_BUTTON.match(real) and not _VAGUE_BUTTON.match(said):  # the model took an "OK" for something else
+                out.append(({"action": "click"}, in_context(real)))
             if _FILE_APP.search(_app_name(win)) and re.search(r"\b(trash|bin|remove)\b", said, re.I):
                 out.append(({"action": "click"}, {"name": "delete"}))
         if kind == "type":
@@ -819,8 +825,12 @@ def run_live_native_goal(
         if fn is not None:
             _try(lambda: fn(*args))
 
+    def in_window(x: int, y: int) -> tuple[int, int]:
+        """A point of the desktop as the model gives it: 0..1000 across the window."""
+        return round((x - rect[0]) * 1000 / rect[2]), round((y - rect[1]) * 1000 / rect[3])
+
     def did(kind: str, label: str = "", a: dict[str, Any] | None = None, **more: Any) -> None:
-        at = {} if not a or a.get("x") is None else {"x": round((a["x"] - rect[0]) * 1000 / rect[2]), "y": round((a["y"] - rect[1]) * 1000 / rect[3])}
+        at = {} if not a or a.get("x") is None else dict(zip(("x", "y"), in_window(a["x"], a["y"])))
         tell(on_action, {"kind": kind, "label": label, "title": title, "url": "", **at, **more})
 
     def press(combo: str) -> None:
@@ -842,7 +852,10 @@ def run_live_native_goal(
             typed = ""
             if kind != "type":
                 meant = scrub_secrets(a.get("control"))[:60]
-                missed = f" (not {meant!r})" if meant and meant.casefold() != label.casefold() else ""  # the point is on another control
+                missed = ""
+                if meant and meant.casefold() != label.casefold():  # the point is on another control: say which point, so it is not tried again
+                    nx, ny = in_window(x, y)
+                    missed = f" at ({nx},{ny}) (not {meant!r})"
                 return f"{ {'double_click': 'double-clicked', 'right_click': 'right-clicked'}.get(kind, 'clicked') } {label or 'there'}{missed}"
             stop.wait(0.12)
         if kind == "type":
