@@ -116,6 +116,15 @@ class ScopeLease:
         }
 
 
+def _logical_mon_box(m: dict[str, Any]) -> list[int]:
+    scale = float(m.get("scale") or 1.0)
+    if scale <= 0:
+        scale = 1.0
+    w = max(1, int(round(int(m.get("width", 1920)) / scale)))
+    h = max(1, int(round(int(m.get("height", 1080)) / scale)))
+    return [int(m.get("x", 0)), int(m.get("y", 0)), w, h]
+
+
 def resolve_scope_box(lease: ScopeLease, state: dict[str, Any] | None) -> list[int] | None:
     """Resolve a ScopeLease into its current global desktop bounding box [x, y, w, h], or None for bg."""
     if not lease.is_live:
@@ -134,7 +143,7 @@ def resolve_scope_box(lease: ScopeLease, state: dict[str, Any] | None) -> list[i
             if isinstance(aw, dict):
                 aw = aw.get("id")
             if aw == primary_ws:
-                return [int(m.get("x", 0)), int(m.get("y", 0)), max(1, int(m.get("width", 1920))), max(1, int(m.get("height", 1080)))]
+                return _logical_mon_box(m)
         for w in windows:
             wws = w.get("workspace")
             if isinstance(wws, dict):
@@ -143,10 +152,9 @@ def resolve_scope_box(lease: ScopeLease, state: dict[str, Any] | None) -> list[i
                 wmon = w.get("monitor")
                 for m in monitors:
                     if m.get("id") == wmon or m.get("name") == wmon:
-                        return [int(m.get("x", 0)), int(m.get("y", 0)), max(1, int(m.get("width", 1920))), max(1, int(m.get("height", 1080)))]
+                        return _logical_mon_box(m)
         if monitors:
-            m = monitors[0]
-            return [int(m.get("x", 0)), int(m.get("y", 0)), max(1, int(m.get("width", 1920))), max(1, int(m.get("height", 1080)))]
+            return _logical_mon_box(monitors[0])
         return lease.explicit_box
 
     if lease.scope == "unfocused":

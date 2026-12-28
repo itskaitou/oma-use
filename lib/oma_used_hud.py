@@ -585,6 +585,7 @@ def draw_text(cr, text: str, x: float, y: float, size: float) -> None:
     layout = _text_layout(PangoCairo.create_context(cr), text, size)
     cr.move_to(x, y)
     PangoCairo.show_layout_line(cr, layout.get_line_readonly(0))
+    cr.new_path()
 
 
 def _rounded_rect(cr, x: float, y: float, w: float, h: float, r: float) -> None:
@@ -658,9 +659,11 @@ def _draw_cursor(cr, x: float, y: float, label: str, rgb: tuple[float, float, fl
     # Point action: pulsing halo around cursor tip
     if action == "point":
         pulse = 0.5 + 0.5 * math.sin(now * 8.0)
+        cr.new_sub_path()
         cr.set_source_rgba(rgb[0], rgb[1], rgb[2], (0.20 + 0.25 * pulse) * alpha)
         cr.arc(x, y, 16.0 + 6.0 * pulse, 0, 2 * math.pi)
         cr.fill()
+        cr.new_sub_path()
         cr.set_source_rgba(rgb[0], rgb[1], rgb[2], 0.90 * alpha)
         cr.set_line_width(2.0)
         cr.arc(x, y, 14.0 + 5.0 * pulse, 0, 2 * math.pi)
@@ -907,10 +910,12 @@ def _run_hud_process() -> int:
                         if not inside:
                             continue
                         radius = 10.0 + 36.0 * math.sin(prog * math.pi * 0.5)
+                        cr.new_sub_path()
                         cr.set_source_rgba(rgb[0], rgb[1], rgb[2], 0.85 * alpha)
                         cr.set_line_width(3.0)
                         cr.arc(lx, ly, radius, 0, 2 * math.pi)
                         cr.stroke()
+                        cr.new_sub_path()
                         cr.set_source_rgba(rgb[0], rgb[1], rgb[2], 0.25 * alpha)
                         cr.arc(lx, ly, radius * 0.45, 0, 2 * math.pi)
                         cr.fill()
@@ -961,9 +966,11 @@ def _run_hud_process() -> int:
                         lx, ly, inside = project_to_monitor(pt[0], pt[1], (mx, my, canvas_w, canvas_h))
                         if inside:
                             local_pt = (lx, ly)
+                            cr.new_sub_path()
                             cr.set_source_rgba(rgb[0], rgb[1], rgb[2], 0.28 * alpha)
                             cr.arc(lx, ly, 12.0, 0, 2 * math.pi)
                             cr.fill()
+                            cr.new_sub_path()
                             cr.set_source_rgba(rgb[0], rgb[1], rgb[2], 0.96 * alpha)
                             cr.arc(lx, ly, 4.5, 0, 2 * math.pi)
                             cr.fill()
@@ -993,6 +1000,7 @@ def _run_hud_process() -> int:
                         cr.set_source_rgba(rgb[0], rgb[1], rgb[2], 0.90 * alpha)
                         cr.set_line_width(1.6)
                         cr.stroke()
+                        cr.new_sub_path()
                         cr.set_source_rgba(rgb[0], rgb[1], rgb[2], 0.96 * alpha)
                         cr.arc(pill_x + 13.0, pill_y + 16.0, 4.0, 0, 2 * math.pi)
                         cr.fill()
