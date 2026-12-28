@@ -107,8 +107,9 @@ Window & Tiling (Hyprland 0.57+ Lua & legacy compatible, zero focus theft):
 Capture, Background Desktop, Daemon & Fast-Loop Runner:
   bg <start|stop|status|run|tree|click|type|shot|record|batch|...> ...
                                                  Isolated hidden desktop (own cursor/keyboard/clipboard + AT-SPI2 tree & --som)
-  run [--bg|--live] [-S NAME] [--hud] [--show-only] [--allow CATS] [--confirm-irreversible] [--json] "<goal>"
-                                                 Background-first fast-loop runner (Tier-0 grammar + OpenAI-compatible VLM)
+  run [--bg|--live|--workspaces N[,M]] [-S NAME] [--stop-before LABEL] [--hud] [--show-only] [--allow CATS] [--json] "<goal>"
+                                                 Background-first or zero-seat workspace Skydive fast-loop runner
+  ws-act -w N[,M] <read|tree|click|type|scroll>  Zero-seat 1-shot control on leased workspace(s) (never moves physical cursor)
   swarm [--tile] [--max-slots N] [submit|status|stop|config] ...
                                                  Multi-desktop parallel agent swarm (configurable concurrency + native Hyprland --tile)
   factory [...]                                  Backwards-compatible alias for `oma-use swarm`
@@ -1510,6 +1511,14 @@ case "$sub" in
   -v|--version|version) echo "oma-use $OMA_USE_VERSION"; exit 0 ;;
   bg)              exec "$(helper_bin oma-use-bg)" "$@" ;;
   run)             exec python3 "$(lib_file oma_use_runner.py)" "$@" ;;
+  ws-act)          exec python3 "$(lib_file oma_use_ws_act.py)" "$@" ;;
+  --workspace|--workspaces|-w)
+                   ws_arg="${1:-}"; shift || true
+                   ws_sub="${1:-}"; shift || true
+                   if [[ "$ws_sub" == "run" ]]; then
+                     exec python3 "$(lib_file oma_use_runner.py)" --workspaces "$ws_arg" "$@"
+                   fi
+                   exec python3 "$(lib_file oma_use_ws_act.py)" --workspaces "$ws_arg" "$ws_sub" "$@" ;;
   swarm)           exec python3 "$(lib_file oma_used_factory.py)" --prog "oma-use swarm" "$@" ;;
   factory)         exec python3 "$(lib_file oma_used_factory.py)" --prog "oma-use factory" "$@" ;;
   voice)           exec python3 "$(lib_file oma_use_voice.py)" "$@" ;;
