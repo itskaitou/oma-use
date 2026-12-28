@@ -105,7 +105,7 @@ class TestWorkspaceNotifications(unittest.TestCase):
             self.assertIn("--sticky", cmd)
             self.assertIn("--action", cmd)
             self.assertIn("Open WS 8", cmd)
-            self.assertIn("--exec", cmd)
+            self.assertNotIn("--exec", cmd)
             self.assertEqual(cmd[-4:], ["hyprctl", "dispatch", "workspace", "8"])
         finally:
             if old_allow is None:

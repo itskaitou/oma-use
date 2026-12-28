@@ -164,8 +164,8 @@ def build_notification_cmd(
             cmd.append(desc)
         if workspace is not None and int(workspace) > 0:
             ws_s = str(int(workspace))
+            # Card click automatically runs the first --action in Omarchy notifications.
             cmd.extend(["--action", f"Open WS {ws_s}", "hyprctl", "dispatch", "workspace", ws_s])
-            cmd.extend(["--exec", "hyprctl", "dispatch", "workspace", ws_s])
         return cmd
 
     ns_bin = notify_send_bin if notify_send_bin is not None else shutil.which("notify-send")
