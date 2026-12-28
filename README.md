@@ -122,6 +122,13 @@ oma-use bg stop                               # also removes its browser profile
 - Its browser profile goes when it stops, by hand or by itself. To stay logged in between uses: `oma-use bg start --keep-profile`, which holds for that session until `oma-use bg stop --delete-profile`. `OMA_USE_BG_KEEP_PROFILE=1` keeps all of them.
 - Screenshots without `--out`: the newest 30 stay in `/tmp`, for a day at most. An MCP server removes its own when it ends.
 
+**What it costs, and small machines**
+- An empty hidden display needs about 3 MB besides `sway`. Xwayland starts with the first X11 app and leaves after the last one.
+- A hidden browser starts without extensions and without an accessibility tree. `tree`, `read`, `--name` and `--som` switch the tree on while they read, over the browser's debugging port. To have them from the start: `OMA_USE_BG_EXTENSIONS=1` (or `--load-extension=...`) and `OMA_USE_BG_FORCE_A11Y=1` (or `--force-renderer-accessibility`).
+- With up to 6 GB of memory a display starts at 1280x720 and stops after 30 minutes without use, and its browser gets two renderer processes and a 32 MB disk cache. `--size`, `--idle-stop` and the browser's own flags still decide; `OMA_USE_LOW_MEM=1` or `0` turns this on or off on any machine.
+- `oma-use swarm` starts another browser only while about 1.5 GB stays free, else the job waits in the queue. `oma-use swarm submit --force` starts it anyway.
+- `install.sh` compiles a small helper from `src/oma-use-core.c` if there is a C compiler (`omarchy pkg add base-devel`). It answers `state` and `windows` in a few milliseconds, holds the hidden pointer and watches for layout changes in about 1 MB. Without it the scripts do the same, only slower; `OMA_USE_CORE=0` selects them.
+
 ## 2. Resident Daemon (`oma-used`) & Background-First Fast Runner (`oma-use run`)
 
 `oma-used` is an on-demand local `AF_UNIX` daemon supporting both hidden `oma-use bg` displays and live Hyprland:
@@ -450,6 +457,7 @@ All `bin/omarchy-hyprland-window-*` helpers follow Omarchy's native `# omarchy:s
 
 ```bash
 ./test/run.sh
+./test/stress_low_memory.py   # hidden displays held to 1.2 GB, about three minutes
 ```
 
 ## License

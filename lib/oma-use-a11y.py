@@ -394,8 +394,14 @@ def _with_pages(collect, swaysock: str | None, windows: list[dict] | None):
     if not fresh:
         return collect(wins)
     Atspi = _load_atspi()
-    end = time.monotonic() + 1.5
-    while not _page_ready(Atspi, set(fresh)) and time.monotonic() < end:
+    end, asked = time.monotonic() + 1.5, False
+    while not _page_ready(Atspi, set(fresh)):
+        if time.monotonic() > end:
+            if asked or not _waker().pages_to_come(fresh):
+                if asked:
+                    print("oma-use bg: the page is there but not readable yet, this machine is short of memory or busy; try again", file=sys.stderr)
+                break  # else an empty page
+            end, asked = time.monotonic() + 8.0, True  # a machine short of memory needs longer
         time.sleep(0.03)
     began = time.monotonic()
     got = collect(wins)

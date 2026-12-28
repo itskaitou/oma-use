@@ -145,6 +145,7 @@ Lifecycle & Parallel Sessions:
   start [--size WxH] [--keep | --idle-stop TIME] [--keep-profile] [--json]
                                     Start isolated headless compositor (default 1920x1080)
                                     It stops by itself after 4h without use (OMA_USE_BG_IDLE_STOP);
+                                    up to 6 GB of memory: 1280x720 and 30m (OMA_USE_LOW_MEM=1|0);
                                     --idle-stop 30m changes that, --keep lets it run
   stop [--keep-profile | --delete-profile]
                                     Stop hidden display and clean up its sockets/processes and
@@ -1104,6 +1105,7 @@ cmd_run() {
     --setenv=WAYLAND_DISPLAY="$BG_WAYLAND_DISPLAY"
     --setenv=SWAYSOCK="$BG_SWAYSOCK"
     --setenv=GDK_BACKEND=wayland
+    --setenv=GDK_SCALE=1  # the desktop's may be 2; X11 apps would draw twice as large as their buttons say they are
     --setenv=QT_QPA_PLATFORM=wayland
     --setenv=MOZ_ENABLE_WAYLAND=1
     --setenv=HYPRLAND_INSTANCE_SIGNATURE=""

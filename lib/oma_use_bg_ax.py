@@ -22,7 +22,8 @@ from typing import Any
 LIVE_PORT = 9222  # by custom the browser on the desktop; never driven from here
 AX_PAGE = "chrome://accessibility/"
 AX_FLAGS = ("native", "web", "text", "extendedProperties")
-WAKE_TIMEOUT_S = 3.0
+WAKE_TIMEOUT_S = 8.0  # it takes 0.04; this is for a machine that has to fetch the browser back into memory
+PAGE_HAS_CONTENT = "document.visibilityState==='visible'&&(document.readyState!=='complete'||!!document.body&&!!document.body.innerText.trim())"
 IDLE_S = 30.0  # a resident reader lets go after this long without a question
 
 
@@ -40,14 +41,14 @@ def http_json(port: int, path: str, timeout: float = 0.6) -> Any:
             return json.loads(fh.read(size).decode("utf-8", errors="replace"))
 
 
-def profile_port(profile: str) -> int:
+def profile_port(profile: str, timeout: float = 0.6) -> int:
     """The debugging port of the browser running on this profile, or 0. A file left by one that is gone does not count."""
     try:
         with open(os.path.join(profile, "DevToolsActivePort"), encoding="ascii") as fh:
             port, path = fh.read().split()[:2]
         if int(port) == LIVE_PORT:
             return 0
-        said = str(http_json(int(port), "/json/version").get("webSocketDebuggerUrl") or "")
+        said = str(http_json(int(port), "/json/version", timeout).get("webSocketDebuggerUrl") or "")
         return int(port) if path.startswith("/devtools/browser/") and said.endswith(path) else 0
     except (OSError, ValueError, AttributeError):
         return 0
@@ -81,7 +82,7 @@ def browser_args(pid: Any) -> list[str]:
     return line.split("\0") if "\0" in line else re.split(r" (?=--|\w+:)", line)
 
 
-def process_port(pid: Any, args: list[str] | None = None) -> int:
+def process_port(pid: Any, args: list[str] | None = None, timeout: float = 0.6) -> int:
     """The debugging port of the browser process that owns a window, or 0."""
     args = browser_args(pid) if args is None else args
 
@@ -90,7 +91,7 @@ def process_port(pid: Any, args: list[str] | None = None) -> int:
     asked = value("--remote-debugging-port")
     if asked.isdigit() and int(asked) not in (0, LIVE_PORT):
         return int(asked) if listens(int(pid), int(asked)) else 0
-    return profile_port(value("--user-data-dir")) if asked == "0" and value("--user-data-dir") else 0
+    return profile_port(value("--user-data-dir"), timeout) if asked == "0" and value("--user-data-dir") else 0
 
 
 class _Socket:
@@ -160,7 +161,7 @@ class _Socket:
 
 def switch_on(port: int, timeout: float = WAKE_TIMEOUT_S) -> _Socket:
     """Switch a browser's accessibility tree on. It is off again once the returned connection is closed."""
-    path = "/" + str(http_json(port, "/json/version")["webSocketDebuggerUrl"]).split("/", 3)[3]
+    path = "/" + str(http_json(port, "/json/version", timeout)["webSocketDebuggerUrl"]).split("/", 3)[3]
     ws = _Socket(port, path, timeout)
     try:
         tid = ws.call("Target.createTarget", {"url": AX_PAGE, "hidden": True, "background": True})["targetId"]
@@ -202,14 +203,34 @@ class Waker:
             if not any(a.startswith("--remote-debugging-port=") for a in args):
                 continue  # not a Chromium, or one that nobody can ask
             try:
-                port = process_port(pid, args)
+                port = process_port(pid, args, WAKE_TIMEOUT_S)
                 if port:
                     self._on[pid] = switch_on(port)
                     fresh.append(pid)
+            except TimeoutError:
+                continue  # busy, not unable: the next question tries again
             except (OSError, ValueError, KeyError, IndexError, AttributeError):
                 if os.path.exists(f"/proc/{pid}"):
                     self._cannot.add(pid)
         return fresh
+
+    def pages_to_come(self, pids: list[int]) -> bool:
+        """Whether a page in view has something on it, so that its tree is only late. Waits for a renderer that is busy."""
+        for ws in filter(None, map(self._on.get, pids)):
+            try:
+                for t in ws.call("Target.getTargets").get("targetInfos") or []:
+                    if t.get("type") != "page" or str(t.get("url") or "").startswith(AX_PAGE):
+                        continue
+                    sid = ws.call("Target.attachToTarget", {"targetId": t["targetId"], "flatten": True})["sessionId"]
+                    got = ws.call("Runtime.evaluate", {"expression": PAGE_HAS_CONTENT}, sid)
+                    ws.call("Target.detachFromTarget", {"sessionId": sid})
+                    if got.get("result", {}).get("value") is True:
+                        return True
+            except TimeoutError:
+                return True
+            except (OSError, ValueError, KeyError):
+                continue
+        return False
 
     @property
     def awake(self) -> bool:

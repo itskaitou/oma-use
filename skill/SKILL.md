@@ -19,9 +19,9 @@ Use `oma-use` instead of guessing raw `hyprctl dispatch` syntax or touching the 
 When launching/testing GUI apps, clicking, typing, or browsing in the background, use **`oma-use bg`** — it runs an isolated headless Wayland display with its **own Wayland socket, own cursor, own keyboard, own clipboard, own private D-Bus, and isolated Chromium profile**. The user's physical cursor, keyboard focus, and clipboard are NEVER touched.
 
 ```bash
-oma-use bg [--session NAME] start [--size 1920x1080]   # parallel agents use distinct --session names!
+oma-use bg [--session NAME] start [--size 1920x1080]   # parallel agents use distinct --session names! (up to 6 GB of memory: 1280x720 and 30m idle stop)
 oma-use bg sessions [--json]                           # list all active hidden desktop sessions
-oma-use bg run --wait -- foot -e btop                  # Chromium/Brave get an isolated profile + AT-SPI2 automatically
+oma-use bg run --wait -- foot -e btop                  # Chromium/Brave get an isolated profile, readable by tree/read/--name; no extensions unless OMA_USE_BG_EXTENSIONS=1
 oma-use bg windows [--json]
 oma-use bg batch "swap 5 6" "resize 200 0 5" "layout splitv 6"   # 1-frame atomic tiling inside bg
 oma-use bg split|move|swap|resize|float|fullscreen|layout ...

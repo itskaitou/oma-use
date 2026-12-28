@@ -190,7 +190,7 @@ class Waking(unittest.TestCase):
             if port == os.getpid():
                 raise OSError("too old")
             return mock.Mock(gone=lambda: False)
-        with mock.patch.multiple(AX, browser_args=cmd.get, process_port=lambda pid, args: pid, switch_on=switch):
+        with mock.patch.multiple(AX, browser_args=cmd.get, process_port=lambda pid, args, timeout: pid, switch_on=switch):
             self.assertEqual(w.wake([11, 12, 13, os.getpid()]), [11])
             self.assertEqual(w.wake([11, 12, 13, os.getpid()]), [])  # neither again nor in vain
             self.assertEqual(on, [11, os.getpid()])
