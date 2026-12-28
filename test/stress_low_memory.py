@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """A 4 GB machine at its worst: hidden displays held to 1.2 GB together, no swap. Needs sway, chromium, zenity and systemd --user.
 
-    test/stress_low_memory.py [--part one|swarm] [--high MB] [path of another checkout to compare with]
+    test/stress_low_memory.py [--part one|swarm] [--high MB] [--browser 'PATH FLAGS'] [path of another checkout to compare with]
 
 One display with a browser, a GTK, a Qt and an X11 app takes 100 shots, reads and clicks. Then the swarm is asked for six
 browsers at once. From --high on (900) the kernel slows every allocation down, which is harder than a real machine;
 --high 1200 leaves only the hard limit. The swarm is told that this much is all there is. The kernel must not kill anything, every click must land, and nothing may be left behind. Runs about
-two minutes, never on the real display.
+two minutes, never on the real display. A graphics driver that keeps 400 MB for each program (seen with Apple GPUs)
+does not fit: there the first part needs a higher limit.
 """
 from __future__ import annotations
 
@@ -15,6 +16,7 @@ import http.server
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -25,6 +27,7 @@ import time
 _p = argparse.ArgumentParser()
 _p.add_argument("--part", choices=("one", "swarm", "both"), default="both")
 _p.add_argument("--high", type=int, default=900)
+_p.add_argument("--browser", default="chromium")
 _p.add_argument("root", nargs="?", default=os.path.join(os.path.dirname(__file__), ".."))
 ARGS = _p.parse_args()
 ROOT = os.path.abspath(ARGS.root)
@@ -137,7 +140,7 @@ def main() -> int:
 
         def follow() -> None:
             while not done.is_set():
-                used = f.stat("memory.stat", "anon", "shmem", "slab_unreclaimable", "kernel_stack", "pagetables") // 2**20
+                used = f.num("memory.current") - (f.stat("memory.stat", "file") - f.stat("memory.stat", "shmem")) // 2**20  # with what drivers keep in the kernel
                 top[0], top[1] = max(top[0], used), max(top[1], used)
                 free = max(0, 4096 - REST_OF_THE_MACHINE_MB - used)
                 with open(meminfo + ".new", "w") as fh:
@@ -153,7 +156,7 @@ def main() -> int:
                 r = bg("one", "start")
                 check(r.returncode == 0, "the display starts")
                 print("      " + (bg("one", "status").stdout.strip().splitlines() or ["?"])[0], flush=True)
-                r = bg("one", "run", "--wait", "--timeout", "30", "--", "chromium", url(0), url(1))
+                r = bg("one", "run", "--wait", "--timeout", "30", "--", *shlex.split(ARGS.browser), url(0), url(1))
                 check(r.returncode == 0, "chromium opens " + r.stderr.strip()[-200:])
                 sock = f"{tmp}/used.sock"
                 daemon = subprocess.Popen(["systemd-run", "--user", "--scope", "-q", f"--slice={SLICE}", sys.executable, f"{ROOT}/bin/oma-used", "serve", "--socket", sock])
@@ -194,7 +197,7 @@ def main() -> int:
                     c = bg("one", "click", "--window", title, "--name", button)
                     time.sleep(1)
                     gone = title not in bg("one", "windows").stdout if name != "Qt" else "Qt pressed" in bg("one", "tree", "--window", title).stdout
-                    check(up and gone, f"{name} app opens and its button works {c.stderr.strip()[-160:]}")
+                    check(up and gone and c.returncode == 0, f"{name} app opens and its button works {c.stderr.strip()[-160:]}")
                 print(f"      held at most {top[0]} MB", flush=True)
                 bg("one", "stop")
             if ARGS.part != "one":
@@ -210,7 +213,7 @@ def main() -> int:
                         peak[1] = max(peak)
                     try:
                         a = bg(n, "start")
-                        b = bg(n, "run", "--wait", "--timeout", "30", "--", "chromium", url(len(opened) % 8))
+                        b = bg(n, "run", "--wait", "--timeout", "30", "--", *shlex.split(ARGS.browser), url(len(opened) % 8))
                         time.sleep(4)
                         for tries in range(1, 4):  # as an agent would that is told to try again
                             r = bg(n, "read")

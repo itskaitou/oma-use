@@ -47,7 +47,8 @@ MAX_FACTORY_SLOTS = 32
 DEFAULT_MAX_SLOTS = 8
 DEFAULT_SLOT_SIZE = "960x540"
 
-SLOT_MB = 450         # one hidden display with a browser
+SLOT_MB = 450          # one hidden display with a browser
+SLOT_PEAK_MB = 900     # and where the graphics driver keeps much for each browser; held back until /proc/meminfo shows the real cost
 MEMORY_KEEP_MB = 1500  # what stays free for the person's own work
 SLOT_WARMUP_S = 25.0  # a slot younger than this has not taken its memory yet, so /proc/meminfo does not show it
 
@@ -722,7 +723,7 @@ class FactoryManager:
         if free is None:
             return True
         young = sum(time.monotonic() - s.opened_at < SLOT_WARMUP_S for s in own)
-        return free - young * SLOT_MB - SLOT_MB >= MEMORY_KEEP_MB
+        return free - young * SLOT_PEAK_MB - SLOT_MB >= MEMORY_KEEP_MB
 
     def _next_free_slot_locked(self, preferred: int | None = None, job: FactoryJob | None = None) -> int | None:
         if len(self._slots) >= self.max_slots:

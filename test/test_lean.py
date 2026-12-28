@@ -133,7 +133,7 @@ class Swarm(unittest.TestCase):
         self.assertEqual((len(self.m._slots), len(self.m._queue)), (3, 0))
 
     def test_slots_that_just_opened_are_counted_before_they_take_their_memory(self) -> None:
-        self.free = F.MEMORY_KEEP_MB + 3 * F.SLOT_MB  # stays the same: the kernel does not see them yet
+        self.free = F.MEMORY_KEEP_MB + 2 * F.SLOT_PEAK_MB + F.SLOT_MB  # stays the same: the kernel does not see them yet
         got = [bool(self.ask().get("queued")) for _ in range(6)]
         self.assertEqual(got, [False, False, False, True, True, True])
         for s in self.m._slots.values():
