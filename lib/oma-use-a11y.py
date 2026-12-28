@@ -695,6 +695,126 @@ def format_table(items: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def do_atspi_action(
+    window_query: str,
+    name: str,
+    *,
+    action_kind: str = "click",
+    text: str = "",
+    role: str = "",
+    swaysock: str | None = None,
+    windows: list[dict] | None = None,
+) -> dict:
+    """Zero-seat AT-SPI2 action (Action.DoAction or EditableText.set_text_contents) without moving the mouse or stealing focus."""
+    q_name = " ".join(str(name or "").split()).casefold()
+    q_role = str(role or "").strip().casefold()
+    kind = str(action_kind or "click").strip().lower()
+    if not q_name:
+        return {"ok": False, "error": "control name is required"}
+    try:
+        _verify_atspi_bus_reachable()
+        Atspi = _load_atspi()
+    except Exception as exc:
+        return {"ok": False, "error": f"atspi_unavailable: {exc}"}
+
+    wins = resolve_compositor_windows(swaysock=swaysock, windows=windows)
+    desktop = Atspi.get_desktop(0)
+    if desktop is None:
+        return {"ok": False, "error": "atspi desktop unavailable"}
+    wq = str(window_query or "").strip().casefold()
+
+    def _walk(node, depth: int = 0):
+        if node is None or depth > 14:
+            return None
+        try:
+            n_name = " ".join(str(node.get_name() or "").split())
+            n_role = str(node.get_role_name() or "").casefold()
+        except Exception:
+            return None
+        if n_name and (n_name.casefold() == q_name or q_name in n_name.casefold()):
+            if not q_role or q_role in n_role:
+                return node, n_name, n_role
+        try:
+            cnt = min(node.get_child_count(), 120)
+        except Exception:
+            cnt = 0
+        for idx in range(cnt):
+            try:
+                ch = node.get_child_at_index(idx)
+            except Exception:
+                continue
+            found = _walk(ch, depth + 1)
+            if found is not None:
+                return found
+        return None
+
+    matched = None
+    matched_win = None
+    for i in range(desktop.get_child_count()):
+        try:
+            app = desktop.get_child_at_index(i)
+            app_name = str(app.get_name() or "")
+        except Exception:
+            continue
+        for j in range(app.get_child_count()):
+            try:
+                frame = app.get_child_at_index(j)
+                frame_name = str(frame.get_name() or "")
+            except Exception:
+                continue
+            if wq and wq not in app_name.casefold() and wq not in frame_name.casefold():
+                continue
+            hit = _walk(frame, 0)
+            if hit is not None:
+                matched = hit
+                matched_win = match_window_rect(app_name, frame_name, 0, 0, wins)
+                break
+        if matched is not None:
+            break
+
+    if matched is None:
+        return {"ok": False, "error": f"control {name!r} not found via AT-SPI2"}
+
+    node, n_name, n_role = matched
+    box = [0, 0, 0, 0]
+    try:
+        comp = node.get_component_iface()
+        if comp is not None:
+            ext = comp.get_extents(Atspi.CoordType.SCREEN)
+            box = [int(ext.x), int(ext.y), int(ext.width), int(ext.height)]
+    except Exception:
+        pass
+    if box[2] <= 0 and isinstance(matched_win, dict):
+        box = [int(matched_win.get("x", 0)), int(matched_win.get("y", 0)), int(matched_win.get("w", 0)), int(matched_win.get("h", 0))]
+    cx = box[0] + box[2] // 2
+    cy = box[1] + box[3] // 2
+
+    if kind == "type":
+        try:
+            ed = node.get_editable_text_iface()
+            if ed is None:
+                return {"ok": False, "error": f"control {n_name!r} does not expose AT-SPI2 EditableText"}
+            ok = bool(ed.set_text_contents(str(text)))
+            return {"ok": ok, "lane": "atspi", "action": "type", "name": n_name, "role": n_role, "box": box, "cx": cx, "cy": cy}
+        except Exception as exc:
+            return {"ok": False, "error": f"atspi_type_failed: {exc}"}
+
+    try:
+        act = node.get_action_iface()
+        if act is None or act.get_n_actions() <= 0:
+            return {"ok": False, "error": f"control {n_name!r} does not expose AT-SPI2 Action"}
+        chosen_idx = 0
+        for idx in range(act.get_n_actions()):
+            aname = str(act.get_action_name(idx) or "").casefold()
+            if aname in ("click", "press", "activate", "toggle"):
+                chosen_idx = idx
+                break
+        ok = bool(act.do_action(chosen_idx))
+        return {"ok": ok, "lane": "atspi", "action": "click", "name": n_name, "role": n_role, "box": box, "cx": cx, "cy": cy}
+    except Exception as exc:
+        return {"ok": False, "error": f"atspi_click_failed: {exc}"}
+
+
 def find_target(items: list[dict], ref: int | None, name: str | None, role: str | None) -> dict | None:
     if ref is not None:
         for it in items:
