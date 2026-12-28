@@ -214,6 +214,79 @@ class TestWorkspaceRunnerAndCli(unittest.TestCase):
                 except subprocess.TimeoutExpired:
                     proc.kill()
 
+    def test_open_tab_in_same_window_verifies_window_id_and_aborts_on_mismatch(self) -> None:
+        import oma_use_ws_act as ws_act
+
+        class _FakeClient:
+            def __init__(self, win_map: dict[str, int]):
+                self.win_map = win_map
+                self.calls: list[tuple[str, dict]] = []
+
+            def call(self, method: str, params=None, timeout=1.0):
+                self.calls.append((method, dict(params or {})))
+                if method == "Browser.getWindowForTarget":
+                    return {"windowId": self.win_map.get(params["targetId"])}
+                return {"result": {"type": "boolean", "value": True}}
+
+            def close(self):
+                pass
+
+        # 1. Happy path: new tab opens in exact same browser window as anchor tab
+        bc_ok = _FakeClient({"ANCHOR": 1001, "NEW1": 1001})
+        ac_ok = _FakeClient({})
+        nav_ok = _FakeClient({})
+        polls = [0]
+
+        def list_ok():
+            polls[0] += 1
+            if polls[0] == 1:
+                return [{"id": "ANCHOR", "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/ANCHOR"}]
+            return [
+                {"id": "ANCHOR", "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/ANCHOR"},
+                {"id": "NEW1", "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/NEW1"},
+            ]
+
+        res = ws_act._open_tab_in_same_window(
+            {"id": "ANCHOR", "ws_url": "ws://127.0.0.1:9222/devtools/page/ANCHOR"},
+            "file:///tmp/example.html",
+            cdp_client=ac_ok,
+            browser_client=bc_ok,
+            list_tabs_fn=list_ok,
+            connect_tab_fn=lambda _u: nav_ok,
+        )
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(res["same_window"])
+        self.assertEqual(res["window_id"], 1001)
+        self.assertTrue(any(m == "Runtime.evaluate" and p.get("userGesture") is True for m, p in ac_ok.calls))
+        self.assertFalse(any(m == "Target.createTarget" for m, _ in bc_ok.calls))
+        self.assertTrue(any(m == "Page.navigate" and p.get("url") == "file:///tmp/example.html" for m, p in nav_ok.calls))
+
+        # 2. Containment guard: if new tab lands in another browser window (2002 != 1001), close immediately!
+        bc_bad = _FakeClient({"ANCHOR": 1001, "STRAY": 2002})
+        ac_bad = _FakeClient({})
+        polls2 = [0]
+
+        def list_bad():
+            polls2[0] += 1
+            if polls2[0] == 1:
+                return [{"id": "ANCHOR", "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/ANCHOR"}]
+            return [
+                {"id": "ANCHOR", "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/ANCHOR"},
+                {"id": "STRAY", "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/STRAY"},
+            ]
+
+        res_bad = ws_act._open_tab_in_same_window(
+            {"id": "ANCHOR", "ws_url": "ws://127.0.0.1:9222/devtools/page/ANCHOR"},
+            "https://example.com/",
+            cdp_client=ac_bad,
+            browser_client=bc_bad,
+            list_tabs_fn=list_bad,
+            connect_tab_fn=lambda _u: _FakeClient({}),
+        )
+        self.assertFalse(res_bad["ok"])
+        self.assertEqual(res_bad["status"], "wrong_window_aborted")
+        self.assertTrue(any(m == "Target.closeTarget" and p.get("targetId") == "STRAY" for m, p in bc_bad.calls))
+
 
 if __name__ == "__main__":
     unittest.main()

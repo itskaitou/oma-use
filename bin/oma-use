@@ -109,7 +109,8 @@ Capture, Background Desktop, Daemon & Fast-Loop Runner:
                                                  Isolated hidden desktop (own cursor/keyboard/clipboard + AT-SPI2 tree & --som)
   run [--bg|--live|--workspaces N[,M]] [-S NAME] [--stop-before LABEL] [--hud] [--show-only] [--allow CATS] [--json] "<goal>"
                                                  Background-first or zero-seat workspace Skydive fast-loop runner
-  ws-act -w N[,M] <read|tree|click|type|scroll>  Zero-seat 1-shot control on leased workspace(s) (never moves physical cursor)
+  ws-act -w N[,M] <read|tree|click|type|scroll|open-tab|navigate>
+                                                 Zero-seat 1-shot control on leased workspace(s) (never steals focus or cursor)
   swarm [--tile] [--max-slots N] [submit|status|stop|config] ...
                                                  Multi-desktop parallel agent swarm (configurable concurrency + native Hyprland --tile)
   factory [...]                                  Backwards-compatible alias for `oma-use swarm`

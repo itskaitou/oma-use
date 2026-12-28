@@ -2463,9 +2463,21 @@ def _thumb_diff(a: bytes | None, b: bytes | None) -> float:
     return sum(abs(x - y) for x, y in zip(a, b)) / float(len(a))
 
 
+_NO_FOCUS_STEAL_LOCK = threading.Lock()
+_NO_FOCUS_STEAL_DEPTH = 0
+_NO_FOCUS_STEAL_WAS: tuple[str, str] = ("false", "true")
+
+
 @contextlib.contextmanager
-def _no_focus_steal(wanted: bool) -> Iterator[None]:
-    """While a run drives the page, Hyprland neither warps the mouse nor focuses a window that asks for it."""
+def _no_focus_steal(wanted: bool, settle_s: float = 0.0) -> Iterator[None]:
+    """While a run drives the page, Hyprland neither warps the mouse nor focuses a window that asks for it.
+
+    Refcounted so overlapping workspace runs never prematurely restore misc:focus_on_activate while
+    another workspace run is still active, and optionally holds the guard for `settle_s` seconds on exit
+    to absorb async xdg_activation_v1 requests after window.open / navigation.
+    """
+    global _NO_FOCUS_STEAL_DEPTH, _NO_FOCUS_STEAL_WAS
+
     def run(*cmd: str) -> str:
         try:
             r = subprocess.run(["hyprctl", *cmd], capture_output=True, text=True, timeout=1.0)
@@ -2485,14 +2497,27 @@ def _no_focus_steal(wanted: bool) -> Iterator[None]:
     if not wanted:
         yield
         return
-    was = (current("cursor:no_warps", "false"), current("misc:focus_on_activate", "true"))
-    on = put("true", "false")
-    _append_live_log(f"HYPR_GUARD enabled={on} prev=({was[0]},{was[1]})")
+    on = False
+    with _NO_FOCUS_STEAL_LOCK:
+        if _NO_FOCUS_STEAL_DEPTH == 0:
+            _NO_FOCUS_STEAL_WAS = (current("cursor:no_warps", "false"), current("misc:focus_on_activate", "true"))
+            on = put("true", "false")
+            _append_live_log(f"HYPR_GUARD enabled={on} prev=({_NO_FOCUS_STEAL_WAS[0]},{_NO_FOCUS_STEAL_WAS[1]})")
+            if on:
+                _NO_FOCUS_STEAL_DEPTH = 1
+        else:
+            on = True
+            _NO_FOCUS_STEAL_DEPTH += 1
     try:
         yield
     finally:
         if on:
-            put(*was)
+            if settle_s > 0:
+                time.sleep(min(1.0, float(settle_s)))
+            with _NO_FOCUS_STEAL_LOCK:
+                _NO_FOCUS_STEAL_DEPTH = max(0, _NO_FOCUS_STEAL_DEPTH - 1)
+                if _NO_FOCUS_STEAL_DEPTH == 0:
+                    put(*_NO_FOCUS_STEAL_WAS)
 
 
 @contextlib.contextmanager
@@ -3488,7 +3513,10 @@ def run_live_cdp_goal(
             cdp.set_focus_emulation(True)
         if real_vlm and vlm_client is None and cancel_event is not None:
             threading.Thread(target=hang_up, name="oma-live-hang-up", daemon=True).start()
-        with _no_focus_steal(own_cdp and not isolated and (rpc_fn is not None or bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")))), \
+        with _no_focus_steal(
+            own_cdp and not isolated and (rpc_fn is not None or bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"))),
+            settle_s=0.15 if bg_ws else 0.0,
+        ), \
                 _contain_browser_downloads(own_cdp and bg_ws and not isolated, page_ws_url=str(tab_match.get("ws_url") or "")):
             if not bg_ws:
                 to_front(cdp)
