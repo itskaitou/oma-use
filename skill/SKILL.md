@@ -14,7 +14,39 @@ description: >
 
 Use `oma-use` instead of guessing raw `hyprctl dispatch` syntax or touching the user's live seat when running background GUI work.
 
-## Golden Rule: Background Work Stays Hidden (`oma-use bg`)
+## Choosing the Right Mode (1-Question Intent Router)
+
+Ask one question: **does this task need something already open / logged-in on the user's live desktop, or is it isolated/testing/parallel work?**
+
+| User Intent | Mode | Command |
+| :--- | :--- | :--- |
+| Look, screenshot, tile, arrange, or point to a control | **Look & Arrange** | `oma-use shot`, `oma-use arrange`, `oma-use run --show-only` |
+| Act inside an already-open tab, logged-in app, or named workspace (`ws 8`) | **Live Workspace Skydive** | `oma-use run --workspaces 8 --stop-before "Add To Bag" "<goal>"` |
+| Test a newly built app, inspect a fresh URL, run cleanroom QA or parallel swarms | **Hidden Cleanroom** | `oma-use bg ...` / `oma-use swarm ...` |
+
+## Supervisor + Skydive Fast Hands (Zero-Hijack Live Workspaces)
+
+When the user asks you to work inside their already-open tabs or apps on a live workspace, **you act as the Supervisor** and delegate fast UI execution to Skydive (`--workspaces`) — **never hijack the user's physical mouse (`oma-use click <x> <y>`) or system clipboard (`wl-copy`)**:
+
+```bash
+# Multi-step fast loop (uses zero-seat CDP + workspace-filtered colored cursor + SafetyGuard):
+oma-use run --workspaces 8 --stop-before "Add To Bag" --json "Select Noctua fan, US cable, and report Est. Price"
+
+# Span multiple workspaces (e.g. pull reference from ws 6 into ws 8):
+oma-use run --workspaces 6,8 --agent-id "sup-1" --json "<goal>"
+
+# Deterministic 1-shot zero-seat overrides (zero mouse movement, zero clipboard):
+oma-use --workspace 8 read
+oma-use --workspace 8 click --name "Noctua NF-A12x25" --stop-before "Add To Bag"
+oma-use --workspace 8 type --name "Search" --text "query" --enter
+oma-use --workspace 8 scroll --notches 5
+```
+
+- **Always set `--stop-before`** before checkout, submit, delete, or send actions; verify the returned Supervisor Receipt JSON (`status`, `step_count`, `summary`, `stopped_before`, `windows_touched`) before reporting done.
+- **Per-window human yield:** Moving/typing in other workspaces or sibling panes never interrupts Skydive; if the user clicks into the *exact* window Skydive is driving, it yields cleanly (`status: "yielded_to_user"`).
+- **Exclusive workspace leases:** Two concurrent agents cannot fight over the same workspace (`status: "lease_busy"`).
+
+## Golden Rule: Background Cleanroom Work Stays Hidden (`oma-use bg`)
 
 When launching/testing GUI apps, clicking, typing, or browsing in the background, use **`oma-use bg`** — it runs an isolated headless Wayland display with its **own Wayland socket, own cursor, own keyboard, own clipboard, own private D-Bus, and isolated Chromium profile**. The user's physical cursor, keyboard focus, and clipboard are NEVER touched.
 
@@ -137,6 +169,7 @@ oma-use mcp --print-config --host claude       # MCP setup snippet (also codex, 
 ```
 
 ## Rules
+- **Never use raw `oma-use click <x> <y>` on live browser windows when zero-seat `--workspaces` is available** — raw virtual-pointer clicks move Hyprland's physical `seat0` cursor. Use `oma-use run --workspaces N` or `oma-use --workspace N <read|click|type|scroll>` for live workspace work, and `oma-use bg` for cleanroom/testing/QA work.
 - **Never use the user's live desktop or live browsers unless explicitly requested** — always run GUI apps, browser QA, and visual checks inside `oma-use bg` (which enforces an isolated hidden display and isolated browser profile so Chromium/Brave never leaks tabs via `SingletonSocket`), or mock openers in tests. Set `OMA_USE_NO_LIVE_LAUNCH=1` in agent environments to hard-block `oma-use launch` against the live desktop.
 - **Never pop any visual preview, image viewer, or QA window over the user's live desktop** — including `omarchy agent look plugin/app/theme` (which flashes a floating window on live Hyprland even with `no_initial_focus`), `imv`, `mpv`, `omaview`, or browser previews. Do all visual inspection, app/UI review, and screenshot QA inside `oma-use bg` (or by reading PNG files directly without opening a window on the user's workspace).
 - **Hyprland 0.57 uses Lua dispatchers** — never guess legacy `hyprctl dispatch closewindow|exec|focuswindow ...` syntax; use `oma-use window close|focus|...`, `oma-use launch`, `oma-use arrange`, or `oma-use batch` (and use `oma-use state --workspace all` / `oma-use layout show last` for 1-call workspace + TUI thread discovery).
