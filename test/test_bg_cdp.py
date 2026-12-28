@@ -89,10 +89,10 @@ class Find(Sandbox):
 
     def test_the_port_of_the_desktops_browser_is_never_used(self):
         prof = self.says(f"{self.port}\n/devtools/browser/abc")
-        with mock.patch.object(B, "LIVE_PORT", self.port):
+        with mock.patch("oma_use_bg_ax.LIVE_PORT", self.port):
             self.assertEqual(B.profile_port(prof), 0)
         pid = self.own(0)
-        with mock.patch.object(B, "LIVE_PORT", self.port_of(pid)):
+        with mock.patch("oma_use_bg_ax.LIVE_PORT", self.port_of(pid)):
             self.assertEqual(self.port_of(pid), 0)
 
     def spawn(self, *argv, **kw):

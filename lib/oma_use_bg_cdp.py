@@ -20,10 +20,10 @@ import urllib.request
 from typing import Any, Callable
 
 import oma_use_approval as approval
+from oma_use_bg_ax import AX_PAGE, LIVE_PORT, process_port, profile_port  # noqa: F401
 from oma_use_cdp_live import _front_tabs, _is_browser_window, _tab_visibility, run_live_cdp_goal
 from oma_use_telemetry import log_event
 
-LIVE_PORT = 9222  # by custom the browser on the desktop; never driven from here
 BG_MAX_STEPS = 24
 UNLIMITED_STEPS = 120  # what a swarm job without a cap gets
 
@@ -42,58 +42,8 @@ def _get(url: str, timeout: float = 0.6) -> Any:
         return json.loads(resp.read().decode("utf-8", errors="replace"))
 
 
-def profile_port(profile: str) -> int:
-    """The debugging port of the browser running on this profile, or 0. A file left by one that is gone does not count."""
-    try:
-        with open(os.path.join(profile, "DevToolsActivePort"), encoding="ascii") as fh:
-            port, path = fh.read().split()[:2]
-        if int(port) == LIVE_PORT:
-            return 0
-        said = str(_get(f"http://127.0.0.1:{int(port)}/json/version").get("webSocketDebuggerUrl") or "")
-        return int(port) if path.startswith("/devtools/browser/") and said.endswith(path) else 0
-    except (OSError, ValueError, AttributeError):
-        return 0
-
-
 def session_port(session: str) -> int:
     return profile_port(os.path.join(session_state_dir(session), "chromium-profile"))
-
-
-def _listens(pid: int, port: int) -> bool:
-    """Whether this process itself holds the loopback port."""
-    try:
-        with open("/proc/net/tcp", encoding="ascii") as fh:
-            held = {f"socket:[{r[9]}]" for r in map(str.split, fh) if r[3] == "0A" and r[1] == f"0100007F:{port:04X}"}
-        fds = f"/proc/{pid}/fd"
-        return bool(held) and any(_link(os.path.join(fds, fd)) in held for fd in os.listdir(fds))
-    except OSError:
-        return False
-
-
-def _link(path: str) -> str:
-    try:
-        return os.readlink(path)
-    except OSError:
-        return ""
-
-
-def process_port(pid: Any) -> int:
-    """The debugging port of the browser process that owns a window, or 0."""
-    try:
-        with open(f"/proc/{int(pid)}/cmdline", "rb") as fh:
-            line = fh.read().decode("utf-8", errors="replace").rstrip("\0 ")
-    except (OSError, TypeError, ValueError):
-        return 0
-
-    # Chromium writes its arguments over again as one line with spaces between them
-    args = line.split("\0") if "\0" in line else re.split(r" (?=--|\w+:)", line)
-
-    def value(flag: str) -> str:
-        return next((a.split("=", 1)[1] for a in reversed(args) if a.startswith(flag + "=")), "")
-    asked = value("--remote-debugging-port")
-    if asked.isdigit() and int(asked) not in (0, LIVE_PORT):
-        return int(asked) if _listens(int(pid), int(asked)) else 0
-    return profile_port(value("--user-data-dir")) if asked == "0" and value("--user-data-dir") else 0
 
 
 def find_bg_tab(state: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -110,7 +60,7 @@ def find_bg_tab(state: dict[str, Any] | None) -> dict[str, Any] | None:
     except (OSError, ValueError):
         return None
     tabs = [t for t in listed if t.get("type") == "page" and t.get("webSocketDebuggerUrl")
-            and not str(t.get("url") or "").startswith(("devtools://", "chrome-extension://"))]
+            and not str(t.get("url") or "").startswith(("devtools://", "chrome-extension://", AX_PAGE))]
     shown, _ = _front_tabs(tabs, [w for w in wins if w.get("pid") == front.get("pid")], _tab_visibility)
     tab = next((t for t, w in shown if w is front), None) or next((t for t, _ in shown), None) or next(iter(tabs), None)
     if tab is None:

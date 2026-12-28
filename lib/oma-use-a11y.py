@@ -10,6 +10,7 @@ Set-of-Mark (--som) or pixel ruler (--grid) overlays with PIL or stock ImageMagi
 import argparse
 import json
 import os
+import select
 import shutil
 import subprocess
 import sys
@@ -346,6 +347,69 @@ def _load_atspi():
         raise RuntimeError(f"AT-SPI2 Python bindings unavailable: {exc}")
 
 
+_WAKER = None
+
+
+def _waker():
+    global _WAKER
+    if _WAKER is None:
+        here = os.path.dirname(os.path.abspath(__file__))
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import oma_use_bg_ax
+        _WAKER = oma_use_bg_ax.Waker()
+    return _WAKER
+
+
+def _page_ready(Atspi, pids: set[int]) -> bool:
+    """Whether these browsers have built the tree of a page. A page without anything in it never says so."""
+    left = set(pids)
+    desktop = Atspi.get_desktop(0)
+
+    def has_page(node, depth: int = 0) -> bool:
+        if (node.get_role_name() or "") in ("document web", "document frame"):
+            return node.get_child_count() > 0 and not node.get_state_set().contains(Atspi.StateType.BUSY)
+        return depth < 14 and any(ch and has_page(ch, depth + 1)
+                                  for ch in (node.get_child_at_index(i) for i in range(min(node.get_child_count(), 40))))
+    for i in range(desktop.get_child_count()):
+        try:
+            app = desktop.get_child_at_index(i)
+            if app and app.get_process_id() in left and has_page(app):
+                left.discard(app.get_process_id())
+        except Exception:
+            continue
+    return not left
+
+
+def _with_pages(collect, swaysock: str | None, windows: list[dict] | None):
+    """collect(windows), with the browsers of a hidden display awake (see oma_use_bg_ax)."""
+    wins = resolve_compositor_windows(swaysock=swaysock, windows=windows)
+    if not swaysock:
+        return collect(wins)  # the desktop's own browser is not ours to switch
+    pids = sorted({int(w["pid"]) for w in wins if w.get("pid")})
+    fresh = _waker().wake(pids)
+    if _waker().unreadable(pids):
+        print("oma-use bg: a browser here cannot switch its accessibility tree on; start it with --force-renderer-accessibility "
+              "to read its pages", file=sys.stderr)
+    if not fresh:
+        return collect(wins)
+    Atspi = _load_atspi()
+    end = time.monotonic() + 1.5
+    while not _page_ready(Atspi, set(fresh)) and time.monotonic() < end:
+        time.sleep(0.03)
+    began = time.monotonic()
+    got = collect(wins)
+    for _ in range(8):  # a page can come in pieces: until two looks agree, or one took long enough by itself
+        if got and time.monotonic() - began > 0.2:
+            break
+        time.sleep(0.05)
+        more = collect(wins)
+        if len(more) == len(got):
+            return more
+        got = more
+    return got
+
+
 def collect_tree(
     window_query: str = "",
     include_all: bool = False,
@@ -354,8 +418,11 @@ def collect_tree(
     windows: list[dict] | None = None,
 ) -> list[dict]:
     _verify_atspi_bus_reachable()
+    return _with_pages(lambda wins: _collect_tree(window_query, include_all, limit, wins), swaysock, windows)
+
+
+def _collect_tree(window_query: str, include_all: bool, limit: int, wins: list[dict]) -> list[dict]:
     Atspi = _load_atspi()
-    wins = resolve_compositor_windows(swaysock=swaysock, windows=windows)
     wq = window_query.lower().strip()
     desktop = Atspi.get_desktop(0)
     n_apps = desktop.get_child_count()
@@ -504,8 +571,11 @@ def collect_text(
 ) -> list[dict]:
     """Read visible text directly from AT-SPI2 without taking screenshots."""
     _verify_atspi_bus_reachable()
+    return _with_pages(lambda wins: _collect_text(window_query, limit, wins), swaysock, windows)
+
+
+def _collect_text(window_query: str, limit: int, wins: list[dict]) -> list[dict]:
     Atspi = _load_atspi()
-    wins = resolve_compositor_windows(swaysock=swaysock, windows=windows)
     wq = window_query.lower().strip()
     desktop = Atspi.get_desktop(0)
     n_apps = desktop.get_child_count()
@@ -833,8 +903,16 @@ def main():
         # Persistent resident AT-SPI2 worker bound to one session's AT_SPI_BUS_ADDRESS.
         # Eliminates ~95ms Python + PyGObject startup overhead on every ax.tree / ax.text turn.
         _load_atspi()
-        for line in sys.stdin:
-            line = line.strip()
+        asked = open(sys.stdin.fileno(), "rb", buffering=0, closefd=False)  # unbuffered, or select() would miss a line already read
+        while True:
+            if _WAKER is not None and _WAKER.awake:  # nobody asked for a while: let the browsers rest
+                if not select.select([asked], [], [], max(0.0, _WAKER.used + 30.0 - time.monotonic()))[0]:
+                    _WAKER.rest()
+                    continue
+            line = asked.readline()
+            if not line:
+                break
+            line = line.decode("utf-8", errors="replace").strip()
             if not line:
                 continue
             try:

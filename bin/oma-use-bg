@@ -24,6 +24,16 @@ for candidate in \
     break
   fi
 done
+OMA_CORE=""  # the compiled core, when install.sh could build it
+if [[ ${OMA_USE_CORE:-1} != 0 ]]; then
+  for candidate in "$OMA_USE_BIN_DIR/../lib/oma-use/oma-use-core" "$OMA_USE_BIN_DIR/../lib/oma-use-core"; do
+    [[ -x $candidate ]] && { OMA_CORE="$candidate"; break; }
+  done
+fi
+bg_pointer() {
+  if [[ -n $OMA_CORE ]]; then set -- "$OMA_CORE" pointer "$@"; else set -- python3 "$POINTER_HELPER" "$@"; fi
+  XDG_RUNTIME_DIR="$BG_RT_DIR" WAYLAND_DISPLAY="$BG_WAYLAND_DISPLAY" "$@"
+}
 [[ -n $POINTER_HELPER ]] || { echo "oma-use bg: missing oma-use-bg-pointer.py" >&2; exit 1; }
 
 A11Y_HELPER=""
@@ -312,7 +322,7 @@ load_bg_env() {
 
 bg_write_status_file() {
   mkdir -p "$BG_BASE_STATE_DIR" 2>/dev/null || return 0
-  local rows=() name envf pair sname ef
+  local rows=() name envf pair sname ef key val
   local pairs=("default:$BG_BASE_STATE_DIR/env")
   if [[ -d "$BG_BASE_STATE_DIR/sessions" ]]; then
     for envf in "$BG_BASE_STATE_DIR"/sessions/*/env; do
@@ -326,18 +336,18 @@ bg_write_status_file() {
     ef="${pair#*:}"
     [[ -r $ef ]] || continue
     local s_sock="" s_ren=""
-    s_sock=$(awk -F= '/^BG_SWAYSOCK=/{print $2}' "$ef" 2>/dev/null | tr -d "'\"")
-    s_ren=$(awk -F= '/^BG_RENDERER=/{print $2}' "$ef" 2>/dev/null | tr -d "'\"")
-    if [[ -n $s_sock && -S $s_sock ]] && SWAYSOCK="$s_sock" swaymsg -t get_outputs >/dev/null 2>&1; then
-      local dims w h tree wins titles
-      dims=$(SWAYSOCK="$s_sock" swaymsg -t get_outputs 2>/dev/null | jq -r '.[0].current_mode | "\(.width) \(.height)"' || echo "1920 1080")
-      read -r w h <<<"${dims:-1920 1080}"
-      tree=$(SWAYSOCK="$s_sock" swaymsg -t get_tree 2>/dev/null || echo '{}')
-      wins=$(jq '[.. | objects | select((.type == "con" or .type == "floating_con") and .pid != null)] | length' <<<"$tree" 2>/dev/null || echo 0)
-      titles=$(jq -c '[.. | objects | select((.type == "con" or .type == "floating_con") and .pid != null) | ((.name // .app_id // "window") | .[0:64])][:5]' <<<"$tree" 2>/dev/null || echo '[]')
-      rows+=("$(jq -n --arg session "$sname" --argjson width "${w:-1920}" --argjson height "${h:-1080}" --argjson windows "${wins:-0}" --arg renderer "${s_ren:-gles2}" --argjson titles "$titles" \
-        '{session: $session, width: $width, height: $height, windows: $windows, renderer: $renderer, titles: $titles}')")
-    fi
+    while IFS='=' read -r key val; do
+      case "$key" in BG_SWAYSOCK) s_sock="${val//[\'\"]/}" ;; BG_RENDERER) s_ren="${val//[\'\"]/}" ;; esac
+    done <"$ef"
+    [[ -n $s_sock && -S $s_sock ]] || continue
+    local outs tree row
+    outs=$(SWAYSOCK="$s_sock" swaymsg -r -t get_outputs 2>/dev/null) || continue
+    tree=$(SWAYSOCK="$s_sock" swaymsg -r -t get_tree 2>/dev/null || echo '{}')
+    row=$(printf '%s\n%s\n' "$outs" "$tree" | jq -sc --arg session "$sname" --arg renderer "${s_ren:-gles2}" '
+      (.[0][0].current_mode // {}) as $m
+      | [.[1] | .. | objects | select((.type == "con" or .type == "floating_con") and .pid != null)] as $w
+      | {session: $session, width: ($m.width // 1920), height: ($m.height // 1080), windows: ($w | length), renderer: $renderer,
+         titles: ($w | map((.name // .app_id // "window") | .[0:64])[:5])}' 2>/dev/null) && rows+=("$row")
   done
   local sessions_json="[]"
   if (( ${#rows[@]} > 0 )); then
@@ -346,6 +356,38 @@ bg_write_status_file() {
   local tmp="${BG_STATUS_FILE}.$$.tmp"
   jq -n --argjson sessions "$sessions_json" --argjson updatedAt "$(date +%s)" \
     '{active: (($sessions | length) > 0), totalWindows: ($sessions | map(.windows) | add // 0), sessions: $sessions, updatedAt: $updatedAt}' >"$tmp" 2>/dev/null && mv -f "$tmp" "$BG_STATUS_FILE" 2>/dev/null || rm -f "$tmp" 2>/dev/null || true
+}
+
+# Up to 6 GB of memory: smaller display, sooner idle stop, fewer browser processes. OMA_USE_LOW_MEM=1 or 0 decides instead.
+bg_low_mem() {
+  case "${OMA_USE_LOW_MEM:-}" in 1) return 0 ;; 0) return 1 ;; esac
+  local key kb rest
+  while read -r key kb rest; do
+    [[ $key != MemTotal: ]] || { (( kb <= 6 * 1024 * 1024 )); return; }
+  done 2>/dev/null <"${OMA_USE_MEMINFO:-/proc/meminfo}"
+  return 1
+}
+
+# What a hidden Chromium starts with besides its isolation, one flag a line; the arguments are those the caller gave.
+# Extensions: a profile that is thrown away still loads all that the user's flags file or a policy names, 30 to 250 MB.
+# Accessibility: oma_use_bg_ax.py switches it on while somebody reads the page, which needs the debugging port.
+bg_lean_flags() {
+  local a a11y=0 cdp="${OMA_USE_BG_CDP:-1}" ext="${OMA_USE_BG_EXTENSIONS:-0}" procs=0 cache=0
+  for a; do
+    case "$a" in
+      --force-renderer-accessibility*|--disable-renderer-accessibility) a11y=1 ;;
+      --remote-debugging-pipe*) cdp=0 ;;
+      --load-extension*|--disable-extensions*|--disable-component-extensions-with-background-pages) ext=1 ;;
+      --renderer-process-limit=*) procs=1 ;;
+      --disk-cache-size=*) cache=1 ;;
+    esac
+  done
+  if [[ $a11y == 0 && ( $cdp == 0 || ${OMA_USE_BG_FORCE_A11Y:-0} == 1 ) ]]; then echo --force-renderer-accessibility; fi
+  if [[ $ext == 0 ]]; then printf '%s\n' --disable-extensions --disable-component-extensions-with-background-pages; fi
+  if bg_low_mem; then
+    if [[ $procs == 0 ]]; then echo --renderer-process-limit=2; fi
+    if [[ $cache == 0 ]]; then echo --disk-cache-size=33554432; fi
+  fi
 }
 
 bg_dims() {
@@ -371,10 +413,11 @@ bg_stop_session_units() {
 }
 
 cmd_start() {
-  local size="1920x1080" json=false idle="" keep_profile=false
+  local size="1920x1080" json=false idle="" keep_profile=false idle_default=4h
+  if bg_low_mem; then size="1280x720"; idle_default=30m; fi
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --size)   size="${2:-1920x1080}"; shift 2 ;;
+      --size)   size="${2:-$size}"; shift 2 ;;
       --size=*) size="${1#*=}"; shift ;;
       -j|--json) json=true; shift ;;
       --keep)   idle=never; shift ;;
@@ -387,7 +430,7 @@ cmd_start() {
   done
   [[ $size =~ ^([0-9]+)x([0-9]+)$ ]] || { echo "Invalid --size: $size (expected WxH)" >&2; exit 1; }
   local width="${BASH_REMATCH[1]}" height="${BASH_REMATCH[2]}" idle_s
-  idle_s=$(bg_parse_duration "${idle:-${OMA_USE_BG_IDLE_STOP:-4h}}") || {
+  idle_s=$(bg_parse_duration "${idle:-${OMA_USE_BG_IDLE_STOP:-$idle_default}}") || {
     echo "Invalid idle stop: ${idle:-$OMA_USE_BG_IDLE_STOP} (expected a time such as 90s, 30m, 4h or 2d, or never)" >&2; exit 1; }
   [[ $keep_profile == false ]] || { mkdir -p "$BG_STATE_DIR"; : >"$BG_STATE_DIR/keep-profile"; }
 
@@ -422,7 +465,7 @@ default_border pixel 2
 gaps inner 6
 gaps outer 8
 seat seat0 hide_cursor 0
-xwayland force
+xwayland enable
 exec sh -c 'printf "BG_DISPLAY=%s\n" "\${DISPLAY:-}" > "$BG_STATE_DIR/xdisplay.env"'
 EOF
 
@@ -517,7 +560,7 @@ BOOT
     source "$BG_STATE_DIR/dbus.env"; dbus_addr="${BG_DBUS:-}"; atspi_addr="${BG_ATSPI:-}"; }
 
   # Detect Xwayland DISPLAY owned by this sway instance:
-  # 1) Sway writes its exact DISPLAY via xwayland force + exec into xdisplay.env (immune to wlroots double-fork reparenting).
+  # 1) Sway writes its exact DISPLAY into xdisplay.env (immune to wlroots double-fork reparenting).
   # 2) Fallback: scan PIDs in this systemd unit's cgroup for Xwayland :<N>.
   bg_detect_xdisplay_cgroup() {
     local cg
@@ -564,10 +607,12 @@ BG_RENDERER=$(printf '%q' "$renderer")
 EOF
 
   # Keep one virtual pointer bound on the hidden display's own seat
+  local keepalive=(python3 "$POINTER_HELPER" keepalive)
+  [[ -z $OMA_CORE ]] || keepalive=("$OMA_CORE" pointer keepalive)
   bg_systemd_run --quiet --collect --unit="$BG_POINTER_UNIT" \
     --setenv=XDG_RUNTIME_DIR="$BG_RT_DIR" \
     --setenv=WAYLAND_DISPLAY="$wdisp" \
-    -- python3 "$POINTER_HELPER" keepalive
+    -- "${keepalive[@]}"
 
   bg_write_status_file
   if [[ $json == true ]]; then cmd_status --json; else cmd_status; fi
@@ -788,6 +833,9 @@ fi
 real=$(PATH="$clean_path" command -v "$cmd" || true)
 [[ -n $real ]] || { echo "$cmd: command not found" >&2; exit 127; }
 
+EOF
+  declare -f bg_low_mem bg_lean_flags >>"$wrap.tmp"
+  cat >>"$wrap.tmp" <<'EOF'
 is_live_prof() {
   local raw="${1:-}"
   [[ -n $raw ]] || return 0
@@ -812,7 +860,6 @@ case "$cmd" in
     out=()
     has_udd=false
     has_ozone=false
-    has_a11y=false
     has_cdp=false
     while (( $# > 0 )); do
       case "$1" in
@@ -826,8 +873,6 @@ case "$cmd" in
           has_udd=true; shift $(( $# >= 2 ? 2 : 1 )) ;;
         --ozone-platform|--ozone-platform=*)
           has_ozone=true; out+=("$1"); shift ;;
-        --force-renderer-accessibility)
-          has_a11y=true; out+=("$1"); shift ;;
         --remote-debugging-port=9222)  # the custom port of the desktop's own browser
           has_cdp=true; out+=("--remote-debugging-port=0"); shift ;;
         --remote-debugging-port=*|--remote-debugging-pipe|--remote-debugging-pipe=*)
@@ -839,7 +884,7 @@ case "$cmd" in
     extra=()
     [[ $has_udd == false ]] && extra+=("--user-data-dir=$prof" "--no-first-run" "--no-default-browser-check")
     [[ $has_ozone == false ]] && extra+=("--ozone-platform=wayland")
-    [[ $has_a11y == false ]] && extra+=("--force-renderer-accessibility")
+    mapfile -t -O "${#extra[@]}" extra < <(bg_lean_flags "${out[@]}")
     # A free loopback port, written to DevToolsActivePort in the profile
     [[ $has_cdp == false && ${OMA_USE_BG_CDP:-1} != 0 ]] && extra+=("--remote-debugging-port=0")
     exec "$real" "${extra[@]}" "${out[@]}" ;;
@@ -942,7 +987,7 @@ cmd_run() {
     local has_safe_profile=false arg
     case "$base" in
       chromium|chromium-browser|google-chrome|google-chrome-stable|brave|brave-browser|brave-origin|vivaldi|microsoft-edge|microsoft-edge-stable|helium)
-        local cleaned=() i=$((bin_idx + 1)) has_ozone=false has_a11y=false has_cdp=false
+        local cleaned=() i=$((bin_idx + 1)) has_ozone=false has_cdp=false
         while (( i < ${#cmd[@]} )); do
           arg="${cmd[$i]}"
           if [[ $arg == --user-data-dir=* ]]; then
@@ -965,9 +1010,6 @@ cmd_run() {
           elif [[ $arg == "--ozone-platform" || $arg == --ozone-platform=* ]]; then
             has_ozone=true
             cleaned+=("$arg")
-          elif [[ $arg == "--force-renderer-accessibility" ]]; then
-            has_a11y=true
-            cleaned+=("$arg")
           elif [[ $arg == "--remote-debugging-port=9222" ]]; then  # the custom port of the desktop's own browser
             has_cdp=true
             cleaned+=("--remote-debugging-port=0")
@@ -984,7 +1026,7 @@ cmd_run() {
           extra_flags+=("--user-data-dir=$BG_CHROME_PROFILE" "--no-first-run" "--no-default-browser-check")
         fi
         [[ $has_ozone == false ]] && extra_flags+=("--ozone-platform=wayland")
-        [[ $has_a11y == false ]] && extra_flags+=("--force-renderer-accessibility")
+        mapfile -t -O "${#extra_flags[@]}" extra_flags < <(bg_lean_flags "${cleaned[@]}")
         # A free loopback port, written to DevToolsActivePort in the profile: no two sessions can share one
         [[ $has_cdp == false && ${OMA_USE_BG_CDP:-1} != 0 ]] && extra_flags+=("--remote-debugging-port=0")
         cmd=(
@@ -1055,6 +1097,9 @@ cmd_run() {
     --setenv=OMA_USE_BG_STATE_DIR="$BG_STATE_DIR"
     --setenv=OMA_USE_BG_CHROME_PROFILE="$BG_CHROME_PROFILE"
     --setenv=OMA_USE_BG_CDP="${OMA_USE_BG_CDP:-1}"
+    --setenv=OMA_USE_BG_EXTENSIONS="${OMA_USE_BG_EXTENSIONS:-0}"
+    --setenv=OMA_USE_BG_FORCE_A11Y="${OMA_USE_BG_FORCE_A11Y:-0}"
+    --setenv=OMA_USE_LOW_MEM="${OMA_USE_LOW_MEM:-}"
     --setenv=XDG_RUNTIME_DIR="$BG_RT_DIR"
     --setenv=WAYLAND_DISPLAY="$BG_WAYLAND_DISPLAY"
     --setenv=SWAYSOCK="$BG_SWAYSOCK"
@@ -1341,8 +1386,7 @@ cmd_move() {
   [[ $x =~ ^[0-9]+$ && $y =~ ^[0-9]+$ ]] || { echo "Usage: oma-use bg move <x> <y>" >&2; exit 1; }
   local w h
   read -r w h < <(bg_dims)
-  XDG_RUNTIME_DIR="$BG_RT_DIR" WAYLAND_DISPLAY="$BG_WAYLAND_DISPLAY" \
-    python3 "$POINTER_HELPER" move "$x" "$y" --width "$w" --height "$h"
+  bg_pointer move "$x" "$y" --width "$w" --height "$h"
 }
 
 bg_run_a11y() {
@@ -1431,8 +1475,7 @@ cmd_click() {
   read -r w h < <(bg_dims)
   local args=(click "$x" "$y" --width "$w" --height "$h" --button "$button")
   [[ $dbl == true ]] && args+=(--double)
-  XDG_RUNTIME_DIR="$BG_RT_DIR" WAYLAND_DISPLAY="$BG_WAYLAND_DISPLAY" \
-    python3 "$POINTER_HELPER" "${args[@]}"
+  bg_pointer "${args[@]}"
 }
 
 cmd_scroll() {
@@ -1443,8 +1486,7 @@ cmd_scroll() {
   read -r w h < <(bg_dims)
   local args=(scroll "$notches" --width "$w" --height "$h")
   [[ -n $x && -n $y ]] && args+=(--x "$x" --y "$y")
-  XDG_RUNTIME_DIR="$BG_RT_DIR" WAYLAND_DISPLAY="$BG_WAYLAND_DISPLAY" \
-    python3 "$POINTER_HELPER" "${args[@]}"
+  bg_pointer "${args[@]}"
 }
 
 cmd_drag() {
@@ -1467,8 +1509,7 @@ cmd_drag() {
     echo "Usage: oma-use bg drag <x1> <y1> <x2> <y2> [--steps 12] [--button left]" >&2; exit 1; }
   local w h
   read -r w h < <(bg_dims)
-  XDG_RUNTIME_DIR="$BG_RT_DIR" WAYLAND_DISPLAY="$BG_WAYLAND_DISPLAY" \
-    python3 "$POINTER_HELPER" drag "$x1" "$y1" "$x2" "$y2" --width "$w" --height "$h" --steps "$steps" --button "$button"
+  bg_pointer drag "$x1" "$y1" "$x2" "$y2" --width "$w" --height "$h" --steps "$steps" --button "$button"
 }
 
 cmd_type() {

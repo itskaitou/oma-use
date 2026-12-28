@@ -372,13 +372,14 @@ chmod +x "$BG_WRAP_DIR/real/chromium" "$BG_WRAP_DIR/real/brave" "$BG_WRAP_DIR/re
 (
   export BG_STATE_DIR="$BG_WRAP_DIR/state"
   # shellcheck disable=SC1090
-  source <(awk '/^bg_ensure_browser_shims\(\)/{f=1} f && /^cmd_run\(\)/{exit} f{print}' "$REPO_DIR/bin/oma-use-bg")
+  source <(awk '/^bg_low_mem\(\)/{f=1} /^bg_dims\(\)/{f=0} /^bg_ensure_browser_shims\(\)/{f=1} f && /^cmd_run\(\)/{exit} f{print}' "$REPO_DIR/bin/oma-use-bg")
   bg_ensure_browser_shims
 )
 wrap_out1=$(HOME="$TMP/fakehome" OMA_USE_BG_STATE_DIR="$BG_WRAP_DIR/state" OMA_USE_BG_CHROME_PROFILE="$BG_WRAP_DIR/state/chromium-profile" \
   PATH="$BG_WRAP_DIR/state/bin:$BG_WRAP_DIR/real:$PATH" brave https://example.com)
 grep -q -- "--user-data-dir=$BG_WRAP_DIR/state/chromium-profile" <<<"$wrap_out1" || { echo "FAIL: wrapper did not inject isolated profile: $wrap_out1" >&2; exit 1; }
-grep -q -- "--force-renderer-accessibility" <<<"$wrap_out1" || { echo "FAIL: wrapper did not inject a11y flag: $wrap_out1" >&2; exit 1; }
+if grep -q -- "--force-renderer-accessibility" <<<"$wrap_out1"; then echo "FAIL: accessibility is switched on when read, not at the start: $wrap_out1" >&2; exit 1; fi
+grep -q -- "--disable-extensions" <<<"$wrap_out1" || { echo "FAIL: wrapper did not leave extensions out: $wrap_out1" >&2; exit 1; }
 wrap_out2=$(HOME="$TMP/fakehome" OMA_USE_BG_STATE_DIR="$BG_WRAP_DIR/state" OMA_USE_BG_CHROME_PROFILE="$BG_WRAP_DIR/state/chromium-profile" \
   PATH="$BG_WRAP_DIR/state/bin:$BG_WRAP_DIR/real:$PATH" brave "--user-data-dir=$TMP/fakehome/.config/BraveSoftware/Brave-Browser" https://example.com)
 grep -q -- "--user-data-dir=$BG_WRAP_DIR/state/chromium-profile" <<<"$wrap_out2" || { echo "FAIL: wrapper did not rewrite live profile: $wrap_out2" >&2; exit 1; }
@@ -396,6 +397,7 @@ bg_run_brave() (
   BG_STATE_DIR="$BG_WRAP_DIR/state" BG_SESSION=t BG_CHROME_PROFILE="$BG_WRAP_DIR/state/chromium-profile" BG_HOST_RT_DIR=/x BG_RT_DIR=/x BG_WAYLAND_DISPLAY=w BG_SWAYSOCK=/x
   # shellcheck disable=SC1090
   source <(awk '/^cmd_run\(\)/{f=1} f{print} f && /^}/{exit}' "$REPO_DIR/bin/oma-use-bg")
+  bg_lean_flags() { :; }
   load_bg_env() { :; }
   bg_ensure_browser_shims() { :; }
   bg_is_live_browser_profile() { return 1; }
@@ -763,10 +765,10 @@ if grep -q "oma-use-bg-tear/oma-use-bg" "$BG_ENV_LOG"; then
 fi
 (( ++PASS ))
 
-# 20. Xwayland force + fail-closed DISPLAY isolation in oma-use-bg + OMA_HOST_WAYLAND_DISPLAY for read-only shot
-echo "--- Test: oma-use bg xwayland force + fail-closed DISPLAY + shot host fallback ---"
-if ! grep -q '^xwayland force$' "$REPO_DIR/bin/oma-use-bg"; then
-  echo "FAIL: bin/oma-use-bg must configure 'xwayland force' (not lazy 'xwayland enable')" >&2
+# 20. Xwayland on demand + fail-closed DISPLAY isolation in oma-use-bg + OMA_HOST_WAYLAND_DISPLAY for read-only shot
+echo "--- Test: oma-use bg xwayland on demand + fail-closed DISPLAY + shot host fallback ---"
+if ! grep -q '^xwayland enable$' "$REPO_DIR/bin/oma-use-bg"; then  # its DISPLAY exists from the start, Xwayland (26 MB) with the first X11 app
+  echo "FAIL: bin/oma-use-bg must configure 'xwayland enable'" >&2
   exit 1
 fi
 (( ++PASS ))
