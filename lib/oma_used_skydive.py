@@ -661,8 +661,15 @@ def post_coloring_book_cursor(
 
 _AUTH_OR_PICKER_RE = __import__("re").compile(
     r"polkit|policykit|pinentry|keyring|askpass|1password|bitwarden|keepass|"
-    r"xdg-desktop-portal|file\s*picker|open\s+file|save\s+as|choose\s+file|"
+    r"xdg-desktop-portal|file\s*picker|filechooser|open\s+files?|save\s+(as|file)|choose\s+files?|"
+    r"select\s+(a\s+)?files?|wants\s+to\s+(save|open)|zenity|kdialog|"
     r"sign\s+in|log\s+in|oauth|authorize\s+application|two-?factor|2fa",
+    __import__("re").I,
+)
+
+_CONTAINABLE_POPUP_RE = __import__("re").compile(
+    r"xdg-desktop-portal|file\s*picker|filechooser|open\s+files?|save\s+(as|file)|choose\s+files?|"
+    r"select\s+(a\s+)?files?|wants\s+to\s+(save|open)|zenity|kdialog|print\s+preview",
     __import__("re").I,
 )
 
@@ -826,3 +833,272 @@ class WindowYieldMonitor:
         if box is not None and point_in_box(cur[0], cur[1], box):
             return True
         return False
+
+
+class WorkspaceContainmentGuard:
+    """Real-time Hyprland socket2 containment guard for workspace-scoped Skydive runs.
+
+    Watches `openwindow>>`, `windowtitlev2>>`, and `activewindowv2>>` events while a workspace
+    lease is active. If a browser download Save dialog, xdg-desktop-portal file picker, or child
+    window of a leased process opens on a DIFFERENT workspace (e.g. the user's active workspace),
+    this guard immediately moves it silently onto the leased workspace and restores the user's
+    previously focused window.
+    """
+
+    def __init__(
+        self,
+        leased_workspaces: set[int] | tuple[int, ...] | list[int],
+        *,
+        target_workspace: int | None = None,
+        leased_pids: set[int] | None = None,
+        initial_state: dict[str, Any] | None = None,
+        socket2_path: str | None = None,
+        dispatch_fn: Callable[[list[str]], Any] | None = None,
+        lookup_pid_fn: Callable[[str], int | None] | None = None,
+    ) -> None:
+        self.leased_workspaces: set[int] = {int(w) for w in leased_workspaces if int(w) > 0}
+        self.target_workspace: int = int(target_workspace) if target_workspace is not None else (
+            min(self.leased_workspaces) if self.leased_workspaces else 1
+        )
+        self.leased_pids: set[int] = {int(p) for p in (leased_pids or set()) if int(p) > 0}
+        self._socket2_path = socket2_path
+        self._dispatch_fn = dispatch_fn
+        self._lookup_pid_fn = lookup_pid_fn
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._known_addrs: set[str] = set()
+        self._recent_windows: dict[str, dict[str, Any]] = {}
+        self._contained_addrs: set[str] = set()
+        self._contained_events: list[dict[str, Any]] = []
+        self._last_human_active: str = ""
+        self._init_from_state(initial_state)
+
+    @staticmethod
+    def _norm_addr(addr: str) -> str:
+        s = str(addr or "").strip().lower()
+        if not s:
+            return ""
+        return s if s.startswith("0x") else f"0x{s}"
+
+    def _init_from_state(self, st: dict[str, Any] | None) -> None:
+        if not isinstance(st, dict):
+            return
+        for w in st.get("windows") or []:
+            if not isinstance(w, dict):
+                continue
+            addr = self._norm_addr(str(w.get("address") or ""))
+            if addr:
+                self._known_addrs.add(addr)
+            ws = w.get("workspace")
+            if isinstance(ws, dict):
+                ws = ws.get("id")
+            try:
+                ws_id = int(ws) if ws is not None else None
+            except (TypeError, ValueError):
+                ws_id = None
+            if ws_id in self.leased_workspaces and w.get("pid"):
+                try:
+                    self.leased_pids.add(int(w["pid"]))
+                except (TypeError, ValueError):
+                    pass
+            if w.get("focused") and addr and (ws_id not in self.leased_workspaces):
+                self._last_human_active = addr
+        aw = st.get("active_window")
+        if isinstance(aw, dict) and aw.get("address"):
+            aw_addr = self._norm_addr(str(aw["address"]))
+            if aw_addr and not self._last_human_active:
+                self._last_human_active = aw_addr
+
+    @property
+    def contained_windows(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(e) for e in self._contained_events]
+
+    def _resolve_socket2_path(self) -> str:
+        if self._socket2_path:
+            return self._socket2_path
+        rt = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+        sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") or ""
+        if not sig:
+            hypr_dir = os.path.join(rt, "hypr")
+            if os.path.isdir(hypr_dir):
+                for entry in sorted(os.listdir(hypr_dir)):
+                    cand = os.path.join(hypr_dir, entry, ".socket2.sock")
+                    if os.path.exists(cand):
+                        return cand
+            return ""
+        return os.path.join(rt, "hypr", sig, ".socket2.sock")
+
+    def _default_lookup_pid(self, addr: str) -> int | None:
+        try:
+            out = subprocess.check_output(["hyprctl", "clients", "-j"], text=True, timeout=0.6)
+            for cl in json.loads(out):
+                if self._norm_addr(str(cl.get("address") or "")) == addr:
+                    return int(cl.get("pid") or 0) or None
+        except Exception:
+            pass
+        return None
+
+    def _default_dispatch(self, batch_cmds: list[str]) -> None:
+        if not batch_cmds:
+            return
+        try:
+            if len(batch_cmds) == 1:
+                subprocess.run(["hyprctl", "dispatch", *batch_cmds[0].split(" ", 1)], capture_output=True, timeout=0.8)
+            else:
+                batch = " ; ".join(f"dispatch {c}" for c in batch_cmds)
+                subprocess.run(["hyprctl", "--batch", batch], capture_output=True, timeout=0.8)
+        except Exception:
+            pass
+
+    def _contain_window(self, addr: str, ws_id: int | None, cls: str, title: str, reason: str) -> None:
+        with self._lock:
+            if addr in self._contained_addrs:
+                return
+            self._contained_addrs.add(addr)
+            restore_addr = self._last_human_active if (self._last_human_active and self._last_human_active != addr) else ""
+        cmds = [f"movetoworkspacesilent {self.target_workspace},address:{addr}"]
+        if restore_addr:
+            cmds.append(f"focuswindow address:{restore_addr}")
+        disp = self._dispatch_fn or self._default_dispatch
+        try:
+            disp(cmds)
+        except Exception:
+            pass
+        rec = {
+            "address": addr,
+            "class": cls,
+            "title": title[:120],
+            "from_workspace": ws_id,
+            "to_workspace": self.target_workspace,
+            "restored_focus": restore_addr,
+            "reason": reason,
+            "ts": round(time.time(), 3),
+        }
+        with self._lock:
+            self._contained_events.append(rec)
+
+    def handle_event_line(self, line: str) -> dict[str, Any] | None:
+        """Process one Hyprland socket2 event line (public for deterministic unit testing)."""
+        if ">>" not in line:
+            return None
+        ev, payload = line.split(">>", 1)
+        now = time.monotonic()
+
+        if ev == "activewindowv2":
+            addr = self._norm_addr(payload.strip())
+            if addr:
+                with self._lock:
+                    if addr not in self._recent_windows and addr not in self._contained_addrs:
+                        self._last_human_active = addr
+            return None
+
+        if ev == "openwindow":
+            parts = payload.split(",", 3)
+            if len(parts) < 4:
+                return None
+            addr = self._norm_addr(parts[0])
+            try:
+                ws_id = int(parts[1].strip())
+            except ValueError:
+                ws_id = None
+            cls = parts[2].strip()
+            title = parts[3].strip()
+            with self._lock:
+                if not addr or addr in self._known_addrs:
+                    return None
+                if ws_id is not None and ws_id in self.leased_workspaces:
+                    self._known_addrs.add(addr)
+                    return None
+                self._recent_windows[addr] = {"ws": ws_id, "class": cls, "title": title, "ts": now}
+            reason = self._match_containment(addr, cls, title)
+            if reason:
+                self._contain_window(addr, ws_id, cls, title, reason)
+                return self.contained_windows[-1]
+            return None
+
+        if ev == "windowtitlev2":
+            parts = payload.split(",", 1)
+            if len(parts) < 2:
+                return None
+            addr = self._norm_addr(parts[0])
+            title = parts[1].strip()
+            with self._lock:
+                info = self._recent_windows.get(addr)
+                if not info or addr in self._contained_addrs:
+                    return None
+                if now - info["ts"] > 4.0:
+                    self._recent_windows.pop(addr, None)
+                    return None
+                info["title"] = title
+                ws_id = info["ws"]
+                cls = info["class"]
+            reason = self._match_containment(addr, cls, title)
+            if reason:
+                self._contain_window(addr, ws_id, cls, title, reason)
+                return self.contained_windows[-1]
+            return None
+
+        if ev == "closewindow":
+            addr = self._norm_addr(payload.strip())
+            with self._lock:
+                self._recent_windows.pop(addr, None)
+            return None
+
+        return None
+
+    def _match_containment(self, addr: str, cls: str, title: str) -> str:
+        text = f"{cls} {title}"
+        if _CONTAINABLE_POPUP_RE.search(text):
+            return "portal_or_dialog_popup"
+        if self.leased_pids:
+            lookup = self._lookup_pid_fn or self._default_lookup_pid
+            pid = lookup(addr)
+            if pid is not None and pid in self.leased_pids:
+                return f"leased_pid:{pid}"
+        return ""
+
+    def start(self) -> bool:
+        s2_path = self._resolve_socket2_path()
+        if not s2_path or not os.path.exists(s2_path):
+            return False
+        self._stop.clear()
+
+        def _loop() -> None:
+            import socket as _sock
+            s = None
+            try:
+                s = _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM)
+                s.connect(s2_path)
+                s.settimeout(0.25)
+                buf = ""
+                while not self._stop.is_set():
+                    try:
+                        chunk = s.recv(4096)
+                        if not chunk:
+                            break
+                        buf += chunk.decode("utf-8", errors="replace")
+                        while "\n" in buf:
+                            line, buf = buf.split("\n", 1)
+                            self.handle_event_line(line)
+                    except _sock.timeout:
+                        continue
+            except Exception:
+                pass
+            finally:
+                if s is not None:
+                    try:
+                        s.close()
+                    except Exception:
+                        pass
+
+        self._thread = threading.Thread(target=_loop, name="oma-ws-contain", daemon=True)
+        self._thread.start()
+        return True
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=0.8)
+        self._thread = None

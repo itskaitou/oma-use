@@ -17,6 +17,7 @@ import isolate  # noqa: F401, E402
 import oma_use_runner as runner  # noqa: E402
 from oma_used_skydive import (  # noqa: E402
     WindowYieldMonitor,
+    WorkspaceContainmentGuard,
     build_silent_launch_cmd,
     build_silent_move_cmd,
     classify_spawned_window,
@@ -115,6 +116,77 @@ class TestWorkspaceHygieneAndYield(unittest.TestCase):
             ),
             "ignore",
         )
+
+    def test_workspace_containment_guard_catches_save_dialog_and_restores_focus(self) -> None:
+        dispatched: list[list[str]] = []
+        pids = {"0xbad1": 777, "0xbad2": 100, "0xuser": 999}
+        init_st = _state(active_ws=6, cursor_xy=(200, 200), focused_addr="0x6A")
+        guard = WorkspaceContainmentGuard(
+            {8},
+            target_workspace=8,
+            initial_state=init_st,
+            dispatch_fn=lambda cmds: dispatched.append(list(cmds)),
+            lookup_pid_fn=lambda addr: pids.get(addr),
+        )
+        # 1. Unrelated user terminal opens on workspace 6 -> MUST be ignored!
+        self.assertIsNone(guard.handle_event_line("openwindow>>user,6,foot,My Notes"))
+        self.assertEqual(dispatched, [])
+
+        # 2. Portal Save dialog opens on workspace 6 with generic title, then updates title 60ms later!
+        self.assertIsNone(guard.handle_event_line("openwindow>>bad1,6,chrome-127.0.0.1__-Default,127.0.0.1_/"))
+        self.assertEqual(dispatched, [])
+        res = guard.handle_event_line("windowtitlev2>>bad1,example.com wants to save — File Picker")
+        self.assertIsNotNone(res)
+        self.assertEqual(res["to_workspace"], 8)
+        self.assertEqual(res["restored_focus"], "0x6a")
+        self.assertEqual(dispatched[-1], [
+            "movetoworkspacesilent 8,address:0xbad1",
+            "focuswindow address:0x6a",
+        ])
+
+        # 3. Child popup from leased browser PID (100) opens on workspace 6 -> pinned back to 8 immediately!
+        res2 = guard.handle_event_line("openwindow>>bad2,6,brave-browser,Download Popup")
+        self.assertIsNotNone(res2)
+        self.assertEqual(res2["to_workspace"], 8)
+        self.assertIn("leased_pid:100", res2["reason"])
+        self.assertEqual(len(guard.contained_windows), 2)
+
+    def test_cursor_bar_status_publishes_and_clears_by_workspace(self) -> None:
+        import json, time as _time
+        oma_used_mod = _load_oma_used()
+        os.environ["OMA_USE_BAR_STATUS_TEST"] = "1"
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                old_xdg = os.environ.get("XDG_STATE_HOME")
+                os.environ["XDG_STATE_HOME"] = td
+                try:
+                    daemon = oma_used_mod.OmaUsedServer(sock_path=os.path.join(td, "oma-used.sock"))
+                    daemon.handle_request({
+                        "method": "cursor.update",
+                        "params": {"agent_id": "Qwen4", "x": 900, "y": 400, "workspace": 8, "color": "cyan", "ttl_ms": 400},
+                    })
+                    bs_path = os.path.join(td, "oma-use", "bar-status.json")
+                    with open(bs_path, encoding="utf-8") as fh:
+                        data = json.load(fh)
+                    sd = data.get("skydive") or {}
+                    self.assertTrue(sd.get("active"))
+                    self.assertEqual(sd.get("cursorWorkspaces"), [8])
+                    self.assertIn("8", sd.get("byWorkspace") or {})
+                    self.assertEqual(sd["byWorkspace"]["8"]["agents"], ["Qwen4"])
+                    self.assertEqual(sd["byWorkspace"]["8"]["color"], "cyan")
+                    # Wait past 400ms TTL + 150ms timer margin -> auto-clears without manual hide!
+                    _time.sleep(0.75)
+                    with open(bs_path, encoding="utf-8") as fh:
+                        data2 = json.load(fh)
+                    self.assertNotIn("skydive", data2)
+                    daemon.shutdown()
+                finally:
+                    if old_xdg is None:
+                        os.environ.pop("XDG_STATE_HOME", None)
+                    else:
+                        os.environ["XDG_STATE_HOME"] = old_xdg
+        finally:
+            os.environ.pop("OMA_USE_BAR_STATUS_TEST", None)
 
     def test_end_to_end_default_yield_monitor_in_run_goal(self) -> None:
         os.environ["OMA_USE_NO_LIVE_LAUNCH"] = "1"

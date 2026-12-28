@@ -602,6 +602,7 @@ class OmaUsedServer:
         self._scopes = ScopeManager()
         self._arbiter = LiveSeatArbiter(self._scopes, human_guard_ms=500.0)
         self._live_annotate_hud: HudController | None = None
+        self._cursor_expiry_timer: threading.Timer | None = None
         self.factory = FactoryManager(
             rpc_fn=lambda m, p=None: self.handle_request({"method": m, "params": p or {}}),
             close_ctx_fn=self._close_ctx,
@@ -762,19 +763,75 @@ class OmaUsedServer:
             except Exception:
                 pass
 
+    def _schedule_cursor_expiry_publish(self, soonest_ms: int | None) -> None:
+        with self._lock:
+            if self._cursor_expiry_timer is not None:
+                try:
+                    self._cursor_expiry_timer.cancel()
+                except Exception:
+                    pass
+                self._cursor_expiry_timer = None
+            if soonest_ms is not None:
+                delay_s = max(0.15, (float(soonest_ms) / 1000.0) + 0.15)
+                t = threading.Timer(delay_s, self._publish_scope_bar_status)
+                t.daemon = True
+                self._cursor_expiry_timer = t
+                t.start()
+
     def _publish_scope_bar_status(self) -> None:
         if os.environ.get("OMA_USE_NO_LIVE_LAUNCH") == "1" and not os.environ.get("OMA_USE_BAR_STATUS_TEST"):
             return
         try:
             leases = [l for l in self._scopes.list() if l.get("is_workspace_scoped")]
-            if not leases:
+            active_cursors = self._cursors.list()
+            now_wall = time.time()
+            by_ws: dict[str, dict] = {}
+            soonest_ms: int | None = None
+            for cur in active_cursors:
+                ws = cur.get("workspace")
+                rem_ms = int(cur.get("remaining_ms") or 0)
+                if rem_ms > 0 and (soonest_ms is None or rem_ms < soonest_ms):
+                    soonest_ms = rem_ms
+                if ws is None:
+                    continue
+                try:
+                    ws_i = int(ws)
+                except (TypeError, ValueError):
+                    continue
+                if ws_i <= 0:
+                    continue
+                key = str(ws_i)
+                exp_at = round(now_wall + max(0.0, rem_ms / 1000.0), 3)
+                slot = by_ws.get(key)
+                lbl = str(cur.get("label") or cur.get("agent_id") or "Agent")[:32]
+                col = str(cur.get("color") or "cyan")
+                if slot is None:
+                    by_ws[key] = {
+                        "workspace": ws_i,
+                        "color": col,
+                        "agents": [lbl],
+                        "count": 1,
+                        "expiresAt": exp_at,
+                    }
+                else:
+                    if lbl not in slot["agents"]:
+                        slot["agents"].append(lbl)
+                    slot["count"] += 1
+                    slot["expiresAt"] = max(slot["expiresAt"], exp_at)
+            self._schedule_cursor_expiry_publish(soonest_ms)
+            cursor_ws = sorted(int(k) for k in by_ws.keys())
+            lease_ws = sorted({int(w) for l in leases for w in (l.get("workspaces") or [])})
+            if not cursor_ws and not leases:
                 update_bar_status("skydive", None)
                 return
-            ws_all = sorted({int(w) for l in leases for w in (l.get("workspaces") or [])})
             update_bar_status("skydive", {
-                "active": True,
+                "active": bool(cursor_ws or leases),
                 "count": len(leases),
-                "workspaces": ws_all,
+                "cursorCount": sum(int(v["count"]) for v in by_ws.values()),
+                "workspaces": cursor_ws,
+                "cursorWorkspaces": cursor_ws,
+                "leaseWorkspaces": lease_ws,
+                "byWorkspace": by_ws,
                 "agents": [{"agent_id": l["agent_id"], "label": l["label"], "workspaces": l.get("workspaces") or []} for l in leases],
             })
         except Exception:
@@ -984,6 +1041,7 @@ class OmaUsedServer:
                         rendered = hud_ctrl.hide_cursor(cur["agent_id"])
                     else:
                         rendered = hud_ctrl.update_cursor(cur, force_enable=True)
+                self._publish_scope_bar_status()
                 return {"ok": True, "cursor": cur, "rendered": rendered, "count": len(self._cursors.list())}
 
             if method == "hud.active_workspaces":
@@ -1001,6 +1059,7 @@ class OmaUsedServer:
                     hud_ctrl = (live_ctx.hud if live_ctx is not None else None) or self._live_annotate_hud
                 if hud_ctrl is not None:
                     hud_ctrl.hide_cursor(str(aid) if aid else None)
+                self._publish_scope_bar_status()
                 return {"ok": True, "cleared": cleared, "count": len(self._cursors.list())}
 
             if method == "cursor.list":
@@ -1552,6 +1611,12 @@ class OmaUsedServer:
         except Exception:
             pass
         with self._lock:
+            if self._cursor_expiry_timer is not None:
+                try:
+                    self._cursor_expiry_timer.cancel()
+                except Exception:
+                    pass
+                self._cursor_expiry_timer = None
             if self._live_annotate_hud is not None:
                 self._live_annotate_hud.close()
                 self._live_annotate_hud = None

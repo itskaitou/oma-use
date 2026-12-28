@@ -2495,6 +2495,66 @@ def _no_focus_steal(wanted: bool) -> Iterator[None]:
             put(*was)
 
 
+@contextlib.contextmanager
+def _contain_browser_downloads(wanted: bool, page_ws_url: str = "", download_dir: str = "") -> Iterator[None]:
+    """During an unfocused workspace run, prevent the browser from popping an OS Save-As dialog onto another workspace.
+
+    Temporarily sets CDP Browser.setDownloadBehavior to 'allow' (saving into download_dir or ~/Downloads)
+    and restores 'default' on exit so the user's normal browser preference is untouched.
+    """
+    if not wanted:
+        yield
+        return
+    bases: list[str] = []
+    if page_ws_url:
+        try:
+            u = urllib.parse.urlparse(page_ws_url)
+            if u.hostname and u.port:
+                host = f"[{u.hostname}]" if ":" in u.hostname else u.hostname
+                bases.append(f"http://{host}:{u.port}")
+        except Exception:
+            pass
+    for b in _cdp_base_urls():
+        if b not in bases:
+            bases.append(b)
+    browser_ws = ""
+    for base in bases:
+        try:
+            with urllib.request.urlopen(f"{base}/json/version", timeout=0.4) as resp:
+                info = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if isinstance(info, dict) and info.get("webSocketDebuggerUrl"):
+                browser_ws = str(info["webSocketDebuggerUrl"])
+                break
+        except Exception:
+            continue
+    if not browser_ws:
+        yield
+        return
+    dl_dir = os.path.expanduser(download_dir or "~/Downloads")
+    os.makedirs(dl_dir, exist_ok=True)
+    client: CdpPageClient | None = None
+    applied = False
+    try:
+        client = CdpPageClient(browser_ws)
+        client.connect()
+        client.call(
+            "Browser.setDownloadBehavior",
+            {"behavior": "allow", "downloadPath": dl_dir, "eventsEnabled": True},
+            timeout=1.0,
+        )
+        applied = True
+        _append_live_log(f"DOWNLOAD_CONTAIN enabled=True dir={dl_dir}")
+    except Exception as exc:
+        _append_live_log(f"DOWNLOAD_CONTAIN err={exc}")
+    try:
+        yield
+    finally:
+        if client is not None:
+            if applied:
+                _try(lambda: client.call("Browser.setDownloadBehavior", {"behavior": "default"}, timeout=1.0))
+            _try(client.close)
+
+
 class _End(Exception):
     """The run is over: its status, the text that goes with it, and anything more for the result."""
 
@@ -3428,7 +3488,8 @@ def run_live_cdp_goal(
             cdp.set_focus_emulation(True)
         if real_vlm and vlm_client is None and cancel_event is not None:
             threading.Thread(target=hang_up, name="oma-live-hang-up", daemon=True).start()
-        with _no_focus_steal(own_cdp and not isolated and (rpc_fn is not None or bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")))):
+        with _no_focus_steal(own_cdp and not isolated and (rpc_fn is not None or bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")))), \
+                _contain_browser_downloads(own_cdp and bg_ws and not isolated, page_ws_url=str(tab_match.get("ws_url") or "")):
             if not bg_ws:
                 to_front(cdp)
             _append_live_log(f"RUN_START model={model} thinking={effort} url={here[:80]} goal={goal!r}")

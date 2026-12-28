@@ -2844,6 +2844,25 @@ def run_goal(
                 agent_id=aid,
                 stop_before=stop_before,
             )
+        containment_guard = None
+        try:
+            from oma_used_skydive import WorkspaceContainmentGuard
+            containment_guard = WorkspaceContainmentGuard(
+                ws_tuple,
+                target_workspace=ws_tuple[0],
+                initial_state=live_st if isinstance(live_st, dict) else None,
+            )
+            containment_guard.start()
+        except Exception:
+            containment_guard = None
+
+        def _attach_contained(receipt: dict[str, Any]) -> dict[str, Any]:
+            if containment_guard is not None:
+                popups = containment_guard.contained_windows
+                if popups:
+                    receipt["contained_popups"] = popups
+            return receipt
+
         try:
             import oma_use_cdp_live as cdp_live  # imports this module
 
@@ -2888,13 +2907,13 @@ def run_goal(
                     agent_id=aid,
                     window_yield_fn=eff_yield_fn,
                 )
-                return build_supervisor_receipt(
+                return _attach_contained(build_supervisor_receipt(
                     res,
                     workspaces=ws_tuple,
                     agent_id=aid,
                     windows_touched=[win_addr] if win_addr else [],
                     stop_before=stop_before,
-                )
+                ))
             # Zero-seat native unfocused lane (Slice 6a hook)
             try:
                 import oma_use_native_live as native_live  # imports this module
@@ -2912,17 +2931,17 @@ def run_goal(
                         window_yield_fn=window_yield_fn,
                     )
                     if nat_res is not None:
-                        return build_supervisor_receipt(
+                        return _attach_contained(build_supervisor_receipt(
                             nat_res,
                             workspaces=ws_tuple,
                             agent_id=aid,
                             windows_touched=nat_res.get("windows_touched") or [],
                             stop_before=stop_before,
-                        )
+                        ))
             except ImportError:
                 pass
             if not allow_seat_borrow:
-                return build_supervisor_receipt(
+                return _attach_contained(build_supervisor_receipt(
                     {
                         "ok": False,
                         "status": "no_zero_seat_target",
@@ -2932,8 +2951,13 @@ def run_goal(
                     workspaces=ws_tuple,
                     agent_id=aid,
                     stop_before=stop_before,
-                )
+                ))
         finally:
+            if containment_guard is not None:
+                try:
+                    containment_guard.stop()
+                except Exception:
+                    pass
             try:
                 rpc_fn("scope.clear", {"agent_id": aid})
             except Exception:
