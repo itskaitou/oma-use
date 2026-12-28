@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "itskaitou.oma-use",
   "name": "oma-use",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "author": "itskaitou",
   "description": "Center-bar toggle and dead-centered hover glance for oma-use live voice, active tasks, and hidden background displays",
   "kinds": ["bar-widget"],
