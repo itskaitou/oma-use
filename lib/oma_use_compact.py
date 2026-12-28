@@ -13,6 +13,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+MAX_COMPACT_BATCH = 6  # commands of one reply that are carried out at most
+
 # Aliases accepted so compact prompts and RIL-style replies both normalize cleanly
 _ACTION_ALIASES = {
     "double": "double_click",
@@ -32,10 +34,10 @@ _KNOWN_ACTIONS = frozenset({
     "switch_tab", "wait", "need_vision", "done", "cannot", "note",
 })
 
-COMPACT_CDP_SYSTEM_PROMPT = """You control one live browser tab to carry out the user's goal. Each turn you get the page (a picture, its controls, your last steps with what they really did, your notes) and reply with ONLY one compact command inside «...»:
+COMPACT_CDP_SYSTEM_PROMPT = """You control one live browser tab to carry out the user's goal. Each turn you get the page (a picture, its controls, your last steps with what they really did, your notes) and reply with ONLY one compact command inside «...» (only to fill in a form, a chain of them: see Rules):
 «click!X,Y»
 «scroll_click!ID»   a control listed under Offscreen
-«click_type!X,Y,"text",submit»   clicks the field, replaces its text and presses Return: use it for a search box. Leave out ,submit when Return should not be pressed
+«click_type!X,Y,"text",submit»   clicks the field, replaces its text and presses Return: only for a search box that is the one field to fill in. NEVER ,submit in a form with several fields: fill them all, then press the form's own button
 «select!ID,"option"»   picks a choice of a [list] (or «select!X,Y,"option"»). If the wanted choice is not there, never pick another: use «cannot!"..."»
 «scroll!down,5»   up|down and notches 1..12; add ,X,Y for an inner panel; «scroll!down,end» goes all the way; «scroll!"Reviews"» jumps to a listed heading
 «read_text!»   the exact page text from here down, ~3500 chars (again goes on): for code, commands, tables or long details; «read_text!"Ingredients"» starts at that heading
@@ -52,6 +54,8 @@ You forget a page once you scroll or leave it; only your notes stay. So whenever
 «note!"Oak Cabin: built 1967">click_type!400,50,"Pine Lodge",submit»
 Rules:
 - Output ONLY the «...» command. No prose, no markdown fences. Always end it with », never with >: a > only follows a note.
+- To fill in several fields, lists, checkboxes or radios that are all clearly visible now, chain up to 6 commands in one reply, each in its own «...»: «click_type!300,200,"Ann"»«click_type!300,260,"Oslo"»«click!120,330»
+- NEVER chain anything after an action that navigates, switches tabs, scrolls, submits or changes the view. If a chain stopped early, your last steps say after which action: go on from there.
 - Inside quoted text, write a double quote as \\" and a new line as \\n: "the \\"10x\\" plan".
 - x and y run from 0 to 1000 across the picture. Take them from UI when listed there, as plain numbers without parentheses: «click!500,300».
 - Do exactly what was asked and no more. A single-step request is done after one step that worked.
@@ -446,6 +450,8 @@ class CompactStreamReader:
         self._typed_run: list[str] = []
         self._type_started = False
         self._events: list[dict[str, Any]] = []
+        self._chain: list[dict[str, Any]] = []  # the actions among them, up to the first command that could not be read
+        self._chain_over = False
         self._out: list[tuple[str, Any]] = []
 
     def feed(self, chunk: str) -> list[tuple[str, Any]]:
@@ -470,6 +476,10 @@ class CompactStreamReader:
         if act is not None:
             self._events.append(act)
             self._out.append(("event", act))
+            if act["action"] != "note" and not self._chain_over:
+                self._chain.append(act)
+        elif self._chain and self._name.strip():  # what was to be done in between is not known, so nothing after it is either
+            self._chain_over = True
         self._bare = False
         self._name = ""
         self._args = []
@@ -617,11 +627,13 @@ class CompactStreamReader:
                 self._name = self._name.strip()
                 self._state = "args"
             elif c == "»":
+                self._chain_over = self._chain_over or bool(self._chain and self._name.strip())
                 self._name = ""
                 self._state = "outside"
             elif c.isalpha() or c == "_" or c.isspace():
                 self._name += c
             else:
+                self._chain_over = self._chain_over or bool(self._chain) and c not in ">«"
                 self._name = ""
                 self._state = "outside"
             return
@@ -682,6 +694,12 @@ class CompactStreamReader:
             primary["note"] = note
         return primary
 
+    def results(self, truncated: bool = False) -> list[dict[str, Any]]:
+        """Every action of a finished reply in order, the first as result() gives it. One that was cut off, or that comes after a
+        command that could not be read, is left out, and so is all beyond MAX_COMPACT_BATCH."""
+        first = self.result(truncated)
+        return [first, *map(dict, self._chain[1:MAX_COMPACT_BATCH])] if first is not None else []
+
     def only_note(self, truncated: bool = False) -> str:
         """The note of a finished reply that has no action to go with it, else "". A note that was cut off does not count."""
         self._end_of_reply(truncated)
@@ -718,6 +736,13 @@ def parse_compact_action(txt: str, truncated: bool = False) -> dict[str, Any] | 
     """Parse a compact `«...»` (or `<<...>>` fallback) reply into an action dict. `truncated`: it hit the token limit."""
     reader = _read_reply(txt)
     return reader.result(truncated) if reader is not None else None
+
+
+def parse_compact_actions(txt: str, truncated: bool = False) -> list[dict[str, Any]]:
+    """All actions of a compact reply in order (`«click!1,2»«click!3,4»`), at most MAX_COMPACT_BATCH; [] when there is none.
+    The first is what parse_compact_action() gives, with the reply's note."""
+    reader = _read_reply(txt)
+    return reader.results(truncated) if reader is not None else []
 
 
 def extract_compact_note(txt: str, truncated: bool = False) -> str:

@@ -545,7 +545,7 @@ class TestCountedStepsAndPace(unittest.TestCase):
                 raise RuntimeError("seen")
 
         env = {"OMA_USE_CONFIG": "/nonexistent", "OMA_USE_LIVE_VLM_URL": "http://127.0.0.1:9", "OMA_USE_LIVE_VLM_MODEL": "m"}
-        for extra, want in (({}, 224), ({"OMA_USE_LIVE_MAX_TOKENS": "400"}, 400)):
+        for extra, want in (({}, 384), ({"OMA_USE_LIVE_MAX_TOKENS": "400"}, 400)):  # compact replies may chain actions, so 224 is too little there
             with mock.patch.dict(os.environ, {**env, **extra}), mock.patch.object(live, "LiveCuaVlmClient", Client), self.assertRaises(RuntimeError):
                 live.run_live_cdp_goal("x", TAB, cdp_client=FakeCdp())
             self.assertEqual(made["max_tokens"], want)

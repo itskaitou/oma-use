@@ -46,6 +46,7 @@ from oma_use_compact import (  # noqa: E402
     CompactStreamReader,
     extract_compact_note,
     parse_compact_action,
+    parse_compact_actions,
 )
 import oma_use_endpoint as endpoint  # noqa: E402
 from oma_use_recorder import get_active_recorder  # noqa: E402
@@ -76,7 +77,7 @@ _LAST_DRIVEN_TAB: dict[str, Any] = {"ws_url": "", "window": "", "ts": 0.0}
 _LIVE_CUA_SYSTEM_PROMPT = """You control one live browser tab to carry out the user's goal. Each turn you get the page (a picture, its controls, your last steps with what they really did, your notes) and reply with ONLY one JSON action object:
 {"action":"click","x":X,"y":Y,"why":"short"}
 {"action":"scroll_click","id":ID,"why":"short"}   a control listed under Offscreen
-{"action":"click_type","x":X,"y":Y,"text":"...","submit":true,"why":"short"}   clicks the field, replaces its text; submit presses Return.
+{"action":"click_type","x":X,"y":Y,"text":"...","submit":true,"why":"short"}   clicks the field, replaces its text; submit presses Return: only for a search box that is the one field to fill in. In a form with several fields NEVER submit: fill them all, then press the form's own button
 {"action":"select","id":ID,"option":"...","why":"short"}   picks a choice of a [list]. What it says now is after =, its choices (the first ones) in {}; a click on it tells more. When the wanted one is not there, never pick another in its place: use cannot
 {"action":"scroll","direction":"down|up","x":X,"y":Y,"notches":5,"why":"short"}   a notch is 120 px, at most 12; x,y only to scroll inside a panel; "to_end":true goes all the way
 {"action":"scroll","to":"Reviews","why":"short"}   straight to a heading listed under Headings off the picture; quicker than notches
@@ -139,6 +140,8 @@ READ_KEPT = 14000  # and of all that was read on, kept in view while the page st
 READ_REF = 6000  # and of that, once the page shows something else: its latest part
 FIELDS_MAX = 200  # fields whose values are compared to tell what an action did
 ZOOMS_MAX = 3  # looks at full size at a page that stays the same
+CHAIN_TOKENS = 384  # room for a reply that chains as many compact actions as are carried out
+_CHAINED = ("click", "click_type", "type", "select", "scroll", "scroll_click")  # what may come after another action of the same reply; the rest needs a new look
 CHOICES_MAX = 900  # characters of a list's choices that are told when it was clicked, or a choice was not found
 CHOICES_SHOWN = 90  # and beside the list on every turn
 VALUE_MAX = 500  # characters shown of what a field holds
@@ -865,8 +868,9 @@ class LiveCuaVlmClient:
     def next_action(
         self, prompt_text: str, image_bytes: bytes, scr_w: int, scr_h: int, zoom_bytes: bytes = b"",
         on_type_start: Callable[[dict[str, Any]], bool] | None = None,
-        on_text_chunk: Callable[[str], bool] | None = None,
+        on_text_chunk: Callable[[str], bool] | None = None, chain: bool = False,
     ) -> dict[str, Any]:
+        """chain: when a compact reply has more actions after the first, they come along as "_batch", each scaled as the first is."""
         sys_prompt = (self.compact_system_prompt if image_bytes else self.compact_text_prompt) if self.compact else (self.system_prompt if image_bytes else self.text_prompt)
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": sys_prompt},
@@ -916,6 +920,7 @@ class LiveCuaVlmClient:
             note = reader.only_note(truncated=truncated)
             return {**partial, "note": note} if note else partial
         parsed = parsed or _read_action(content, truncated=truncated)
+        batch = _read_chain(content, parsed, truncated) if chain and self.compact else []
         cut_answer = parsed if parsed and parsed["action"] == "done" and ended == "length" else None
         saved_note = ""
         if not parsed or cut_answer:
@@ -944,7 +949,9 @@ class LiveCuaVlmClient:
                         raise
                     content, ended, ms2 = self._ask(messages, room)  # a server without JSON mode
             ms = round(ms + ms2, 2)
-            parsed = _read_action(content, truncated=ended == "length") or cut_answer
+            again = _read_action(content, truncated=ended == "length")
+            batch = _read_chain(content, again, ended == "length") if chain and self.compact else []
+            parsed = again or cut_answer
         if not parsed:
             raise NoAction(f"LiveCuaVLM returned non-JSON: {_loggable_reply(content)[:180]!r}")  # this gets logged too
         if saved_note:
@@ -956,6 +963,8 @@ class LiveCuaVlmClient:
         if stream_state["chars"] or stream_state["clicked"]:
             out["_streamed_chars"] = stream_state["chars"]
             out["_streamed_clicked"] = stream_state["clicked"]
+        if batch:  # one of them may type a password, so what this action is logged with has none of the texts
+            out.update(_batch=[_rescale_norm_action(b, scr_w, scr_h) for b in batch], _raw_vlm=_loggable_reply(content)[:400])
         return out
 
     def carried_out(self, goal: str, did: str, times: int = 1) -> bool:
@@ -1214,6 +1223,26 @@ _FACTS_JS = r"""
       || /(^|[^a-z])(q|query|search|keywords?)([^a-z]|$)/.test(words([attrLabel(fields[0]), fields[0].name, fields[0].id].join(' '))));
     return search ? {} : { submit: true, pays: pays() };
   };
+"""
+
+# For actions chained in one reply: which control is at a point, and whether using it leaves the page as it is.
+_CONTROLS_JS = r"""
+  const CONTROL = 'input:not([type=hidden]), textarea, select, button, a[href], label, summary, [contenteditable=""], [contenteditable="true"], '
+    + ['button', 'link', 'checkbox', 'radio', 'switch', 'option', 'menuitem', 'tab', 'textbox', 'searchbox', 'combobox', 'listbox', 'slider', 'spinbutton'].map((r) => `[role="${r}"]`).join(', ');
+  const ownerOf = (c) => c && c.tagName === 'LABEL' ? c.control || c : c;
+  const controlAt = (x, y) => {
+    let hit = document.elementFromPoint(x, y);
+    for (let more = hit; more && more.shadowRoot; ) { more = more.shadowRoot.elementFromPoint(x, y); if (!more || more === hit) break; hit = more; }
+    return hit && ownerOf(hit.closest(CONTROL));
+  };
+  const focusedControl = () => { let e = document.activeElement; while (e && e.shadowRoot && e.shadowRoot.activeElement) e = e.shadowRoot.activeElement; return e && ownerOf(e.closest(CONTROL)); };
+  // What it is and what it is called, never what it holds
+  const signOf = (el) => [el.tagName, el.type || '', el.getAttribute('role') || '', el.getAttribute('name') || '', el.id, attrLabel(el),
+    el.labels ? labelText(el) : isWritten(el) || el.isContentEditable ? '' : (el.innerText || '').slice(0, 200)].join('|').replace(/\s+/g, ' ');
+  // A field, a list or a tick box: nothing else is pressed in the middle of a chain
+  const isEdit = (el) => el.matches('textarea, select, [role="textbox"], [role="searchbox"]') || el.matches('[role="checkbox"], [role="radio"], [role="switch"]') && !el.closest('a[href]')
+    || el.tagName === 'INPUT' && !/^(submit|button|reset|image|file|color|hidden)$/.test(el.type);
+  const secretsNow = () => { const all = secretFields(); return [...all, ...opaque].filter((f) => f.el.getClientRects().length).map((f) => f.el); };
 """
 
 # The text of the page as a person sees it, from the top of the picture or from a heading on: one line per block, table cells
@@ -1577,6 +1606,10 @@ class _Stopped(RuntimeError):
     """The run was cancelled right before an input event would have gone out."""
 
 
+class _Moved(RuntimeError):
+    """The page is no longer as it was when this chained action was decided on. Nothing of it was sent."""
+
+
 class _FrameGone(RuntimeError):
     """A frame navigated or went away while it was being looked into."""
 
@@ -1688,6 +1721,7 @@ class CdpPageClient:
         self._lock = threading.Lock()
         self._frame_sessions: dict[str, tuple[str, str]] = {}  # session of an out-of-process frame: (parent session, frame id)
         self._auto_attached: set[str] = set()
+        self._loads = 0  # how often the page itself, not a frame in it, began to load
 
     def connect(self, watch: bool = True) -> None:
         """watch=False: only to look once, without following what the page loads next."""
@@ -1805,6 +1839,8 @@ class CdpPageClient:
         elif msg.get("method") == "Target.detachedFromTarget":
             self._frame_sessions.pop(str(params.get("sessionId")), None)
             self._auto_attached.discard(str(params.get("sessionId")))
+        elif msg.get("method") in ("Page.frameStartedLoading", "Page.frameRequestedNavigation") and params.get("frameId") == self.tab_id():
+            self._loads += 1
 
     def call(
         self, method: str, params: dict[str, Any] | None = None, timeout: float | None = None, session: str = "",
@@ -1885,7 +1921,11 @@ class CdpPageClient:
         res = self.eval_js(
             "(() => ({u: location.href, s: Math.round(window.scrollY||0), "
             "n: (document.body&&document.body.innerText||'').length, "
-            "c: document.querySelectorAll('input:checked,[aria-checked=\"true\"],[aria-selected=\"true\"],[aria-expanded=\"true\"],[aria-pressed=\"true\"]').length}))()",
+            "c: document.querySelectorAll('input:checked,[aria-checked=\"true\"],[aria-selected=\"true\"],[aria-expanded=\"true\"],[aria-pressed=\"true\"]').length "
+            # and which boxes are on: another radio of a group leaves their number as it was
+            "+ 1000 * [...document.querySelectorAll('input:checked,[role=checkbox][aria-checked=\"true\"],[role=radio][aria-checked=\"true\"]')].reduce((all, el) => { let h = 5381; "
+            "for (const c of [el.name, el.id, el.value, el.getAttribute('aria-label'), ((el.labels && el.labels[0]) || el).textContent.slice(0, 80)].join('|')) h = (h * 33 ^ c.charCodeAt(0)) >>> 0; "
+            "return (all + h) % 2147483647; }, 0)}))()",
             timeout=0.6,
         )
         if isinstance(res, dict):
@@ -2191,6 +2231,51 @@ class CdpPageClient:
         res["pwRects"] = list(res.get("pwRects") or []) + self._frame_rects(
             res.pop("opaqueRects", None) or [], [res["vw"], res["vh"]] if res.get("vw") and res.get("vh") else None)
         return res
+
+    def mark_controls(self) -> dict[str, Any] | None:
+        """Remember in the browser, where the page can not see it, which control is where right now, for still_there(). None when that is not possible."""
+        self.call("Runtime.releaseObjectGroup", {"objectGroup": "oma-chain"}, timeout=0.5)
+        loads = self._loads
+        res = self.call("Runtime.evaluate", {"objectGroup": "oma-chain", "expression": "(() => {" + _SECRET_FIELDS_JS + _CONTROLS_JS + r"""
+          const all = [];
+          const walk = (root) => { for (const n of root.querySelectorAll('*')) {
+            if (n.shadowRoot) walk(n.shadowRoot);
+            if (!n.matches(CONTROL)) continue;
+            const r = n.getBoundingClientRect(), el = ownerOf(n), x = r.left + r.width / 2, y = r.top + r.height / 2;
+            const inside = r.width > 0 && r.height > 0 && x >= 0 && y >= 0 && x < innerWidth && y < innerHeight;
+            all.push({ el, sign: signOf(el), l: r.left, t: r.top, r: r.right, b: r.bottom, open: inside && controlAt(x, y) === el });
+          } };
+          walk(document);
+          return { all, href: location.href, y: Math.round(scrollY), w: innerWidth, h: innerHeight, secrets: secretsNow() };
+        })()"""}, timeout=1.5)
+        obj = (res.get("result") or {}).get("objectId")
+        return {"id": obj, "loads": loads} if obj and not res.get("exceptionDetails") else None
+
+    def still_there(self, mark: dict[str, Any], x: float | None = None, y: float | None = None, el_id: int = 0) -> dict[str, Any]:
+        """Whether the control at a point (or with this page_map id, or the focused one) is the one that was there when mark was made, on a page that did not
+        move: {"why": what is different or "", "edit": it is a field, a list or a tick box}."""
+        res = self.call("Runtime.callFunctionOn", {"objectId": mark["id"], "returnByValue": True, "arguments": [{"value": x}, {"value": y}, {"value": el_id}],
+                        "functionDeclaration": "function (x, y, id) {" + _SECRET_FIELDS_JS + _CONTROLS_JS + r"""
+          const el = id ? document.querySelector(`[data-oma-id="${id}"]`) : x === null ? focusedControl() : controlAt(x, y);
+          const say = (why) => ({ why, edit: !!el && isEdit(el) });
+          if (location.href !== this.href) return say('the page changed its address');
+          if (Math.round(scrollY) !== this.y || innerWidth !== this.w || innerHeight !== this.h) return say('the page scrolled or changed its size');
+          if (secretsNow().some((n) => !this.secrets.includes(n))) return say('a password or payment field came up');
+          if (!el) return say(id ? 'that control is gone' : 'there is no control at that place now');
+          const own = ownerOf(el), sign = signOf(own), now = own.getBoundingClientRect();
+          const near = (a, b) => Math.abs(a - b) <= 4;
+          const same = this.all.some((c) => c.sign === sign && (id || x === null ? c.el === own
+            : c.open && x >= c.l - 2 && x <= c.r + 2 && y >= c.t - 2 && y <= c.b + 2
+              // drawn anew by a framework, the same one in the same place counts
+              && (c.el === own || (!c.el.isConnected && near(c.l, now.left) && near(c.t, now.top) && near(c.r, now.right) && near(c.b, now.bottom)))));
+          if (!same) return say('another control is at that place now');
+          if (id && !el.checkVisibility({ visibilityProperty: true })) return say('that control is hidden now');
+          return say('');
+        }"""}, timeout=1.0)
+        got = (res.get("result") or {}).get("value")
+        if not isinstance(got, dict):
+            return {"why": "another page is there now", "edit": False}
+        return {**got, "why": "another page is loading"} if self._loads != mark["loads"] else got
 
     def read_text(self, heading: str = "") -> dict[str, Any]:
         """{"text": lines} from the top of the picture or from a heading on; {"secret": True} or {"heading": False} when there is none to give."""
@@ -2611,6 +2696,14 @@ def _read_action(txt: str, truncated: bool = False) -> dict[str, Any] | None:
     return obj if isinstance(obj, dict) and isinstance(obj.get("action"), str) else None
 
 
+def _read_chain(txt: str, first: dict[str, Any] | None, truncated: bool = False) -> list[dict[str, Any]]:
+    """The actions of a compact reply after the first one, which was read as `first`."""
+    if not first or "{" in txt.split("«", 1)[0]:
+        return []
+    got = parse_compact_actions(txt, truncated)
+    return got[1:] if got and got[0] == first else []
+
+
 def _line_kind(line: str) -> str:
     """A line with its numbers blanked: a clock or countdown keeps its kind while it ticks."""
     return "\0" if line.startswith("\0") else re.sub(r"\d+", "#", line)
@@ -2851,6 +2944,8 @@ def run_live_cdp_goal(
     clocks (oma_use_telemetry.LatencyClocks) gets the first answer, pointer and action marks.
     approval_fn is asked, and may block, when SafetyGuard stops an action; it returns once, always, deny,
     timeout or cancel. Without it a stopped action ends the run. safety_mode_fn returns ask, auto or read_only.
+    A compact reply may chain several edits of a form. They count as one of max_steps, but each goes through every check, is told and is recorded on its
+    own, and the rest is dropped as soon as one did something else than fill in a field or the page is not as the model saw it. Never with step_count or show_fn.
     step_count N > 0 means the goal is one action done N times: the run ends right after the Nth that worked, and
     the model answers without thinking first ([live] step_thinking). Anything else is a task ([live] thinking).
     step_delay_fn gives the pause in ms before each further action; it is read again while waiting, so a spoken
@@ -2881,10 +2976,11 @@ def run_live_cdp_goal(
     if not url and vlm_client is None:
         return {"ok": False, "status": "no_vlm_configured", "error": "No VLM endpoint configured"}
     vlm = vlm_client or LiveCuaVlmClient(
-        base_url=url, model=model, api_key=key, max_tokens=cfg.live_max_tokens,
+        base_url=url, model=model, api_key=key, max_tokens=max(CHAIN_TOKENS, cfg.live_max_tokens) if cfg.live_compact_actions else cfg.live_max_tokens,
         timeout_s=min(float(cfg.timeout_s or 45.0), 30.0) if effort == "none" else 60.0,
         reasoning_effort=effort, compact=cfg.live_compact_actions, stream=cfg.live_stream_actions, fallback=endpoint.live_fallback(cfg, url),
     )
+    may_chain = step_count <= 0 and show_fn is None and bool(getattr(vlm, "compact", False))  # several actions of one reply
     real_vlm, own_cdp = isinstance(vlm, LiveCuaVlmClient), cdp_client is None
     cdp: Any = cdp_client or CdpPageClient(tab_match["ws_url"])
     stop = cancel_event or threading.Event()
@@ -2921,6 +3017,8 @@ def run_live_cdp_goal(
     on_the_way: tuple[Any, ...] | None = None  # counted steps: the last press worked but was not the one asked for
     text_only = cfg.live_text_fast_lane and step_count > 0 and effort == "none" and getattr(vlm, "text_only", False)  # until the text was not enough once
     diff: float | None = None  # how much the last picture differs from the one before
+    mark: dict[str, Any] | None = None  # which control was where when this turn's picture was taken
+    recheck: Callable[[], str] | None = None  # for a chained action: why it must not go out now, or ""; asked right before its first input
 
     def go_on() -> None:
         if stop.is_set():
@@ -2928,12 +3026,16 @@ def run_live_cdp_goal(
 
     def act_now() -> None:
         """Last look before an input goes out: after a stop, or on a tab that went behind another, nothing more reaches the page."""
+        nonlocal recheck
         go_on()
         if cdp.is_hidden() and isolated:  # nobody chose the other tab: the page opened it by itself
             to_front(cdp)
             stop.wait(0.1)
         if cdp.is_hidden():
             raise _TabHidden(BEHIND)
+        look_again, recheck = recheck, None
+        if look_again is not None and (moved := look_again()):
+            raise _Moved(moved)
         go_on()
         if clocks is not None:
             clocks.mark("action")
@@ -3015,12 +3117,13 @@ def run_live_cdp_goal(
         return said or ("the page scrolled" if new[0] and new[1] != old[1] else "a selection changed" if new[0] and new[3] != old[3]
                         else "its text changed" if new[0] and unknown and new[2] != old[2] else "")
 
-    def settle(before: dict[str, Any] | None, longest: float, blank: bool = False, fields: bool = True) -> None:
+    def settle(before: dict[str, Any] | None, longest: float, blank: bool = False, fields: bool = True, brief: bool = False) -> None:
         """Wait until the page stands still (address, loading flag, text length) and, given before, shows something else than that.
-        fields: whether another value in a field is enough. It is not when what was typed was also sent."""
+        fields: whether another value in a field is enough. It is not when what was typed was also sent.
+        brief: another action follows, and looks for itself whether the page is still as it was."""
         end, last, at, still, moved = time.monotonic() + longest, None, None, 0, before is None
         latest = end + FILL_S
-        stop.wait(0.08)
+        stop.wait(0.03 if brief else 0.08)
         while time.monotonic() < end and not stop.is_set():
             now = cdp.load_state()
             if now and before and not moved and change(before, fields=fields):
@@ -3031,10 +3134,10 @@ def run_live_cdp_goal(
             if at is not None and y != at:  # a jump to another part of the page glides there
                 end = min(latest, max(end, time.monotonic() + 0.3))
             still = still + 1 if now and now == last and y == at and not now[1] and not (blank and (now[0] == "about:blank" or not now[2])) else 0
-            if moved and still >= 2:
+            if moved and still >= (1 if brief else 2):
                 return
             last, at = now, y
-            stop.wait(0.05)
+            stop.wait(0.02 if brief else 0.05)
 
     def pace(since: float) -> None:
         while step_delay_fn is not None and not stop.is_set():
@@ -3561,6 +3664,27 @@ def run_live_cdp_goal(
             return "waited", False
         return f"NO_CHANGE (there is no action {kind[:20]!r})", False
 
+    def not_as_seen(a: dict[str, Any], tabs_then: set[str] | None) -> str:
+        """Why a chained action must not be carried out on what the page shows now, or ""."""
+        kind = a["action"]
+        if mark is None:
+            return "the page could not be compared with the picture"
+        if kind == "scroll":
+            x, y, el_id = None, None, 0
+        elif kind == "scroll_click" or kind == "select" and a.get("id"):
+            x, y, el_id = None, None, int(a.get("id") or 0)
+            if el_id <= 0:
+                return "that control is gone"
+        else:
+            x, y, el_id = (None, None, 0) if kind == "type" else (a.get("x"), a.get("y"), 0)
+            if kind != "type" and (a.get("_bad_xy") or x is None or y is None):
+                return ""  # refused for that, and told so
+        opened = _quiet(cdp.opened_tabs) if own_cdp else set()
+        if opened is None or tabs_then is not None and opened - tabs_then:
+            return "a new tab opened"
+        got = _quiet(lambda: cdp.still_there(mark, x, y, el_id), {"why": "the page did not answer"})
+        return "" if kind == "scroll" and "control" in got["why"] else str(got["why"])
+
     def second_look(a: dict[str, Any], kind: str, t: dict[str, Any], shown: dict[str, Any]) -> bool:
         """What second_fn says about an action that the rules let pass. False when the page changed in the meantime."""
         def target() -> Any:
@@ -3668,6 +3792,7 @@ def run_live_cdp_goal(
                 if text_only:
                     vw, vh = int(page["vw"]), int(page["vh"])
                 else:
+                    mark = _quiet(cdp.mark_controls) if may_chain and callable(getattr(cdp, "mark_controls", None)) else None
                     take_picture()
                 here, title = str(page.get("url") or here), str(page.get("title") or title)
                 if here != arrived[0]:
@@ -3727,6 +3852,8 @@ def run_live_cdp_goal(
                             _append_live_log(f"NEED_VISION action={a.get('action')} why={scrub_secrets(a.get('why'))[:80]!r} vlm_ms={a.get('_vlm_ms')}")
                         text_only, blind_ms = False, float(a.get("_vlm_ms") or 0)
                         stream_kw: dict[str, Any] = {}
+                        if real_vlm and mark is not None:
+                            stream_kw["chain"] = True
                         if real_vlm and vlm.compact and vlm.stream and show_fn is None and second_fn is None and mode() != "read_only" and not page.get("pwRects"):
                             _st_els: list[Any] = []
                             _st_buf = ""
@@ -3784,7 +3911,7 @@ def run_live_cdp_goal(
                                 cdp.dispatch_text(chunk, submit=False, clear=False)
                                 return True
 
-                            stream_kw = {"on_type_start": _stream_type_start, "on_text_chunk": _stream_text_chunk}
+                            stream_kw.update(on_type_start=_stream_type_start, on_text_chunk=_stream_text_chunk)
                         a = vlm.next_action(prompt_text=prompt, image_bytes=image, scr_w=vw, scr_h=vh, **more, **stream_kw)
                         a["_vlm_ms"] = round(blind_ms + float(a.get("_vlm_ms") or 0), 2)
                 except Exception as exc:
@@ -3799,178 +3926,217 @@ def run_live_cdp_goal(
                 if clocks is not None:
                     clocks.mark("answer")
                 go_on()
-                a = {**a, "action": str(a.get("action") or "").strip().lower()}
-                kind = a["action"] = "click_type" if a["action"] == "type" and a.get("x") is not None else a["action"]
-                if stream_press and kind == "click_type" and (a.get("x"), a.get("y")) == stream_press:
-                    a["_click_sent"] = True
-                why = str(a.get("why") or by_text and a.get("control") or "")[:90]
-                if kind == "scroll":
-                    a["direction"] = "up" if str(a.get("direction") or "down").lower() == "up" else "down"
-                if kind == "select":
-                    a["text"] = str(next((a[k] for k in ("option", "text", "value") if a.get(k) is not None), ""))
-                no_point = kind in ("click", "click_type", "select") and not (kind == "select" and a.get("id")) and (a.get("_bad_xy") or a.get("x") is None or a.get("y") is None)  # never guess where to click
-                t = aim(a, "" if no_point else kind)
-                shown = a
-                if a.get("text") and any("password" in str(el.get("role") or "") for el in t["els"]):
-                    shown = {**a, "text": "[hidden]", "_raw_vlm": "[hidden]", "why": "", "note": ""}
-                    why = ""
-                if _take_note(notes, shown.get("note")) and "n" in scrolls:
-                    scrolls["n"] = scrolls["turns"] = 0  # it is finding things
-                _append_live_log(f"STEP {step}/{max_steps} action={kind} x={a.get('x')} y={a.get('y')} id={a.get('id')} text={str(shown.get('text') or '')[:32]!r} "
-                                 f"why={why!r} vlm_ms={a.get('_vlm_ms')}{' by_text' if by_text else ''} url={here[:80]}")
-                log_event("live_cdp.step", step=step, action=kind, x=a.get("x"), y=a.get("y"), id=a.get("id"), text=str(shown.get("text") or "")[:40] or None,
-                          why=why or None, vlm_ms=a.get("_vlm_ms"), model=a.get("_model") or model, by_text=by_text or None, url=here[:100])
+                todo = [a]  # what this reply asks for, one after another
+                chained = a.pop("_batch", None)
+                if chained and may_chain and mark is not None and not by_text:
+                    todo += [{**b, "action": "click_type" if b["action"] == "type" and b.get("x") is not None else b["action"]} for b in chained]
+                    if any(b.get("text") and b["action"] != "select" and "password" in str((_quiet(lambda: cdp.action_target(b.get("x"), b.get("y"))) or {}).get("role") or "") for b in todo[1:]):
+                        a["note"] = a["why"] = ""  # they may repeat it
+                tabs_then: set[str] | None = None  # tabs opened from this one before the first of them
+                give_up = False
+                for nth, a in enumerate(todo, 1):
+                    a = {**a, "action": str(a.get("action") or "").strip().lower()}
+                    kind = a["action"] = "click_type" if a["action"] == "type" and a.get("x") is not None else a["action"]
+                    if stream_press and nth == 1 and kind == "click_type" and (a.get("x"), a.get("y")) == stream_press:
+                        a["_click_sent"] = True
+                    why = str(a.get("why") or by_text and a.get("control") or "")[:90]
+                    if kind == "scroll":
+                        a["direction"] = "up" if str(a.get("direction") or "down").lower() == "up" else "down"
+                    if kind == "select":
+                        a["text"] = str(next((a[k] for k in ("option", "text", "value") if a.get(k) is not None), ""))
+                    no_point = kind in ("click", "click_type", "select") and not (kind == "select" and a.get("id")) and (a.get("_bad_xy") or a.get("x") is None or a.get("y") is None)  # never guess where to click
+                    if nth == 1 and len(todo) > 1:
+                        tabs_then = tabs_before if stream_press else _quiet(cdp.opened_tabs, set()) if own_cdp else None
+                    recheck = (lambda a=a: not_as_seen(a, tabs_then)) if nth > 1 else None
+                    edits = kind == "click" and nth < len(todo) and not no_point and bool(_quiet(lambda: cdp.still_there(mark, a["x"], a["y"]), {}).get("edit"))
+                    t = aim(a, "" if no_point else kind)
+                    shown = a
+                    if a.get("text") and any("password" in str(el.get("role") or "") for el in t["els"]):
+                        shown = {**a, "text": "[hidden]", "_raw_vlm": "[hidden]", "why": "", "note": ""}
+                        why = ""
+                    if _take_note(notes, shown.get("note")) and "n" in scrolls:
+                        scrolls["n"] = scrolls["turns"] = 0  # it is finding things
+                    _append_live_log(f"STEP {step}/{max_steps}{f' ({nth} of {len(todo)})' if len(todo) > 1 else ''} action={kind} x={a.get('x')} y={a.get('y')} id={a.get('id')} text={str(shown.get('text') or '')[:32]!r} "
+                                     f"why={why!r} vlm_ms={a.get('_vlm_ms')}{' by_text' if by_text else ''} url={here[:80]}")
+                    log_event("live_cdp.step", step=step, action=kind, x=a.get("x"), y=a.get("y"), id=a.get("id"), text=str(shown.get("text") or "")[:40] or None,
+                              why=why or None, vlm_ms=a.get("_vlm_ms"), model=a.get("_model") or model, by_text=by_text or None, url=here[:100],
+                              chain=f"{nth}/{len(todo)}" if len(todo) > 1 else None)
 
-                def record(outcome: str) -> None:
-                    if rec is not None and run_id:
-                        _try(lambda: rec.record_step(run_id=run_id, step=step, url=here, vw=vw, vh=vh, prompt_text=prompt, raw_vlm=str(shown.get("_raw_vlm") or ""),
-                                                     action=shown, img_bytes=image, visual_diff=diff, outcome=outcome))
+                    def record(outcome: str) -> None:  # the picture is from before the whole chain, and kept once
+                        if rec is not None and run_id:
+                            _try(lambda: rec.record_step(run_id=run_id, step=step, url=here, vw=vw, vh=vh, prompt_text=prompt, raw_vlm=str(shown.get("_raw_vlm") or ""),
+                                                         action=shown, img_bytes=image if nth == 1 else None, visual_diff=diff if nth == 1 else None, outcome=outcome))
 
-                # ---- end? ----
-                if kind in ("cannot", "refuse"):
-                    said = str(a.get("why") or a.get("reason") or a.get("summary") or "it is not on this page").strip()
-                    record(f"cannot: {said}")
-                    raise _End("cannot", f"Can't do that here: {said}")
-                if show_fn is not None:
-                    record("shown, nothing pressed")
-                    raise show(t)
-                if kind == "done":
-                    said = str(a.get("summary") or a.get("answer") or f"Completed on {title}")[:ANSWER_MAX]
-                    if missed:
-                        record("not done: nothing changed")
+                    # ---- end? ----
+                    if kind in ("cannot", "refuse"):
+                        said = str(a.get("why") or a.get("reason") or a.get("summary") or "it is not on this page").strip()
+                        record(f"cannot: {said}")
+                        raise _End("cannot", f"Can't do that here: {said}")
+                    if show_fn is not None:
+                        record("shown, nothing pressed")
+                        raise show(t)
+                    if kind == "done":
+                        said = str(a.get("summary") or a.get("answer") or f"Completed on {title}")[:ANSWER_MAX]
+                        if missed:
+                            record("not done: nothing changed")
+                            raise _End("no_change", missed["error"])
+                        if step_count > 0 and not told_early:  # asked for a number of actions, and they have not all been done
+                            verdict, what = "missing", ""
+                            told_early = True
+                        else:
+                            verdict, what = check_answer(said) if step_count <= 0 and real_vlm else ("ok", "")
+                            go_on()
+                        if verdict == "ok" or verdict == "look" and step >= max_steps:
+                            record(f"done: {said[:80]}")
+                            raise _End("done", said)
+                        record(f"not done yet: {what or 'the page was still filling in'}")
+                        if step_count <= 0:
+                            lacks, report = what, said if what else ""
+                            looks, sent_back, scrolls_refused = looks + (verdict == "look"), sent_back + (verdict == "missing"), 0
+                            last_turn = False
+                            scrolls.clear()  # there is something new to look for
+                            if sent_back > NOT_DONE_MAX:
+                                give_up = True
+                                break
+                        history.append({"step": step, "action": shown, "result": {"ok": False, "changed": False}})
+                        steps.append([f"{step}. done", "not accepted, " + (f"still missing: {what}" if what else "the page was still filling in" if verdict == "look" else "see below")])
+                        break
+
+                    if last_turn:
+                        record("not done: it was the last turn")
+                        raise _End("stuck", "Scrolled this page without finding it, so I stopped")
+
+                    # ---- allowed? ----
+                    if mode() == "read_only" and kind not in _READ_ONLY_ACTIONS:
+                        refuse(SafetyVerdict(False, "read_only", f"Read-only mode: did not {kind.replace('_', ' ') or 'act'}"))
+                    stale = False
+                    if not no_point and (v := blocked(a, t["els"] or [None]) or (blocked({"action": "click"}, [t["enter"]]) if t["enter"] else None)):
+                        label = next((str(el["name"]) for el in reversed([*t["els"], t["enter"]]) if el and el.get("name")), "")
+                        stale = not ask_person(v, a, f"{t['picks']} ({label})" if t["picks"] and label != t["picks"] else label, lambda: cdp.action_target(t["x"], t["y"], t["id"] or None))
+                        t["approved"] = label
+                        t["loc"] = cdp.locate_offscreen(t["id"]) if t["id"] else None
+                    elif not no_point and second_fn is not None and not confirm_irreversible and kind not in ("wait", "read_text", "zoom"):
+                        stale = not second_look(a, kind, t, shown)
+                    if not no_point and (t["x"] is not None or kind == "type" or _presses_return(kind, a)) and cdp.answers_human_check(t["x"], t["y"]) or any(
+                            el and _HUMAN_LABEL.search(str(el.get("name") or "")) and str(el.get("role") or "") not in ("link", "a")
+                            for el in [t["enter"], *(t["els"] if kind == "scroll_click" else [])]):
+                        record("not pressed: a human check")
+                        raise _End("human_check", HUMAN_CHECK)
+
+                    # ---- act ----
+                    if on_status is not None:
+                        on_status(f"{title[:32]} — {why or kind}")
+                    tell(on_phase, "acting")
+                    acted_at, sent, told, new_tab = time.monotonic(), False, "", False
+                    move = (kind, t["name"] or t["id"] or (int(a.get("x") or 0) // 28, int(a.get("y") or 0) // 28), a.get("text"), a.get("combo"), a.get("direction"))
+                    if missed and missed["move"] == move and not stale:  # the same again would not help
+                        record("not done: the same again")
                         raise _End("no_change", missed["error"])
-                    if step_count > 0 and not told_early:  # asked for a number of actions, and they have not all been done
-                        verdict, what = "missing", ""
-                        told_early = True
+                    if on_the_way == move and kind in ("click", "scroll_click"):  # it stands by that press, so that was one of them
+                        steps_done, on_the_way = steps_done + 1, None
+                        if steps_done >= step_count:
+                            raise _End("done", f"clicked {t['name']}", ended_by="step_count")
+                    if no_point:
+                        outcome = "NO_CHANGE (give the id of a [list], so nothing was picked)" if kind == "select" else "NO_CHANGE (x and y must be plain numbers, so nothing was clicked)"
+                    elif stale:
+                        outcome = "NO_CHANGE (the page changed while waiting for approval, so nothing was done; look again)"
+                    elif follow_own_tab():  # it came while the model was thinking about the page before
+                        if missed:
+                            count(missed)
+                            missed = None
+                        outcome = f"NO_CHANGE (not done: {kind}. Your press before it had just opened a new tab, and you are in it now)"
                     else:
-                        verdict, what = check_answer(said) if step_count <= 0 and real_vlm else ("ok", "")
-                        go_on()
-                    if verdict == "ok" or verdict == "look" and step >= max_steps:
-                        record(f"done: {said[:80]}")
-                        raise _End("done", said)
-                    record(f"not done yet: {what or 'the page was still filling in'}")
-                    if step_count <= 0:
-                        lacks, report = what, said if what else ""
-                        looks, sent_back, scrolls_refused = looks + (verdict == "look"), sent_back + (verdict == "missing"), 0
-                        last_turn = False
-                        scrolls.clear()  # there is something new to look for
-                        if sent_back > NOT_DONE_MAX:
-                            break
-                    history.append({"step": step, "action": shown, "result": {"ok": False, "changed": False}})
-                    steps.append([f"{step}. done", "not accepted, " + (f"still missing: {what}" if what else "the page was still filling in" if verdict == "look" else "see below")])
-                    continue
-
-                if last_turn:
-                    record("not done: it was the last turn")
-                    raise _End("stuck", "Scrolled this page without finding it, so I stopped")
-
-                # ---- allowed? ----
-                if mode() == "read_only" and kind not in _READ_ONLY_ACTIONS:
-                    refuse(SafetyVerdict(False, "read_only", f"Read-only mode: did not {kind.replace('_', ' ') or 'act'}"))
-                stale = False
-                if not no_point and (v := blocked(a, t["els"] or [None]) or (blocked({"action": "click"}, [t["enter"]]) if t["enter"] else None)):
-                    label = next((str(el["name"]) for el in reversed([*t["els"], t["enter"]]) if el and el.get("name")), "")
-                    stale = not ask_person(v, a, f"{t['picks']} ({label})" if t["picks"] and label != t["picks"] else label, lambda: cdp.action_target(t["x"], t["y"], t["id"] or None))
-                    t["approved"] = label
-                    t["loc"] = cdp.locate_offscreen(t["id"]) if t["id"] else None
-                elif not no_point and second_fn is not None and not confirm_irreversible and kind not in ("wait", "read_text", "zoom"):
-                    stale = not second_look(a, kind, t, shown)
-                if not no_point and (t["x"] is not None or kind == "type" or _presses_return(kind, a)) and cdp.answers_human_check(t["x"], t["y"]) or any(
-                        el and _HUMAN_LABEL.search(str(el.get("name") or "")) and str(el.get("role") or "") not in ("link", "a")
-                        for el in [t["enter"], *(t["els"] if kind == "scroll_click" else [])]):
-                    record("not pressed: a human check")
-                    raise _End("human_check", HUMAN_CHECK)
-
-                # ---- act ----
-                if on_status is not None:
-                    on_status(f"{title[:32]} — {why or kind}")
-                tell(on_phase, "acting")
-                acted_at, sent, told, new_tab = time.monotonic(), False, "", False
-                move = (kind, t["name"] or t["id"] or (int(a.get("x") or 0) // 28, int(a.get("y") or 0) // 28), a.get("text"), a.get("combo"), a.get("direction"))
-                if missed and missed["move"] == move and not stale:  # the same again would not help
-                    record("not done: the same again")
-                    raise _End("no_change", missed["error"])
-                if on_the_way == move and kind in ("click", "scroll_click"):  # it stands by that press, so that was one of them
-                    steps_done, on_the_way = steps_done + 1, None
-                    if steps_done >= step_count:
-                        raise _End("done", f"clicked {t['name']}", ended_by="step_count")
-                if no_point:
-                    outcome = "NO_CHANGE (give the id of a [list], so nothing was picked)" if kind == "select" else "NO_CHANGE (x and y must be plain numbers, so nothing was clicked)"
-                elif stale:
-                    outcome = "NO_CHANGE (the page changed while waiting for approval, so nothing was done; look again)"
-                elif follow_own_tab():  # it came while the model was thinking about the page before
-                    if missed:
-                        count(missed)
-                        missed = None
-                    outcome = f"NO_CHANGE (not done: {kind}. Your press before it had just opened a new tab, and you are in it now)"
-                else:
-                    # What was typed while the model was still answering is on the page already: compare with how it was before that
-                    before = stream_before if stream_before and (stream_press or a.get("_streamed_chars")) else look()
-                    # Nothing was done between these two looks, so whatever differs moves on its own
-                    # (or came late from the last action, so once is not enough to ignore it for good)
-                    alone = {_line_kind(x) for pair in _changed_lines(seen_text, before["text"], clocks_seen) for x in pair if x}
-                    alone |= {k for k, _ in _changed_fields(seen_fields, before.get("fields"), clocks_seen)}
-                    clocks_seen |= alone & moved_alone
-                    moved_alone = alone
-                    ticking = clocks_seen | moved_alone
-                    world.acted(kind, str(((t["els"] or [None])[-1 if kind == "scroll_click" or t["picks"] else 0] or {}).get("name") or ""))
-                    try:
-                        outcome, sent = scroll(a) if kind == "scroll" else carry_out(a, kind, t, shown)
-                    except OSError as exc:  # a TimeoutError is one
+                        # What was typed while the model was still answering is on the page already: compare with how it was before that
+                        before = stream_before if stream_before and (stream_press or a.get("_streamed_chars")) else look()
+                        # Nothing was done between these two looks, so whatever differs moves on its own
+                        # (or came late from the last action, so once is not enough to ignore it for good)
+                        if nth == 1:
+                            alone = {_line_kind(x) for pair in _changed_lines(seen_text, before["text"], clocks_seen) for x in pair if x}
+                            alone |= {k for k, _ in _changed_fields(seen_fields, before.get("fields"), clocks_seen)}
+                            clocks_seen |= alone & moved_alone
+                            moved_alone = alone
+                        ticking = clocks_seen | moved_alone
+                        world.acted(kind, str(((t["els"] or [None])[-1 if kind == "scroll_click" or t["picks"] else 0] or {}).get("name") or ""))
                         try:
-                            outcome, sent = no_answer(exc, kind, t)
-                        except (_End, _TabHidden) as over_now:
-                            record(f"no answer: {over_now}")
-                            raise
-                changed = sent and "NO_CHANGE" not in outcome
-                if changed and kind != "scroll":
-                    leads_away = t.get("away") or kind in ("back", "navigate") or bool(a.get("submit") or t["enter"])
-                    settle(before, SLOW_EFFECT_S if step_count > 0 else LINK_WAIT_S if leads_away else EFFECT_S, fields=not leads_away)
-                    new_tab = kind not in ("back", "navigate", "switch_tab") and follow_own_tab()
-                    told = "" if new_tab else change(before, t.get("chose", ""))
-                    only_fields = bool(reading and told) and kind != "switch_tab" and not change(before, fields=False)  # the text that was read still stands
-                    changed = new_tab or bool(told) or kind == "switch_tab"
-                    outcome += "; that opened a new tab, and you are in it now" if new_tab else "" if changed else " -> NO_CHANGE"
-                    scrolls.clear()
-                    scrolls_refused = 0 if changed else scrolls_refused
-                    if changed:
+                            outcome, sent = scroll(a) if kind == "scroll" else carry_out(a, kind, t, shown)
+                        except _Moved as exc:
+                            outcome, sent = f"NO_CHANGE (not done: {exc})", False
+                        except OSError as exc:  # a TimeoutError is one
+                            try:
+                                outcome, sent = no_answer(exc, kind, t)
+                            except (_End, _TabHidden) as over_now:
+                                record(f"no answer: {over_now}")
+                                raise
+                    changed = sent and "NO_CHANGE" not in outcome
+                    if changed and kind != "scroll":
+                        leads_away = t.get("away") or kind in ("back", "navigate") or bool(a.get("submit") or t["enter"])
+                        settle(before, SLOW_EFFECT_S if step_count > 0 else LINK_WAIT_S if leads_away else EFFECT_S, fields=not leads_away, brief=nth < len(todo))
+                        new_tab = kind not in ("back", "navigate", "switch_tab") and follow_own_tab()
+                        told = "" if new_tab else change(before, t.get("chose", ""))
+                        only_fields = bool(reading and told) and kind != "switch_tab" and not change(before, fields=False)  # the text that was read still stands
+                        changed = new_tab or bool(told) or kind == "switch_tab"
+                        outcome += "; that opened a new tab, and you are in it now" if new_tab else "" if changed else " -> NO_CHANGE"
+                        scrolls.clear()
+                        scrolls_refused = 0 if changed else scrolls_refused
+                        if changed:
+                            zooms = 0
+                            if reading:
+                                reading["live"] = is_live() and only_fields
+                    elif changed:
                         zooms = 0
-                        if reading:
-                            reading["live"] = is_live() and only_fields
-                elif changed:
-                    zooms = 0
-                record(outcome)
-                history.append({"step": step, "action": shown, "result": {"ok": True, "changed": changed}})
-                steps.append([f"{step}. {kind}{f' ({why})' if why else ''}", outcome + (f" changed: {told}" if told else "")])
-                if outcome.startswith("NO_CHANGE (not scrolled"):
-                    scrolls_refused += 1
-                    if scrolls_refused >= SCROLLS_REFUSED_END:
-                        if lacks:
-                            break
-                        last_turn = True
-                if step_count > 0 and t.get("already"):  # what was asked for is so
-                    raise _End("no_change", t["already"], ok=True)
-                if a.get("_streamed_partial"):  # not yet one of the asked-for number
-                    missed, text_only = None, False
-                    on_the_way = move if step_count > 0 else on_the_way
-                elif step_count > 0 and (sent or kind == "scroll"):
-                    m = {"kind": kind, "name": t["name"], "why": why, "move": move, "did": outcome.replace(" -> NO_CHANGE", ""), "before": before,
-                         "back": kind == "back" or kind == "key" and parse_key(a.get("combo") or "Return")[0] == "BrowserBack",
-                         "picks": t["picks"], "error": NO_WAY_BACK if "back history" in outcome else f"Nothing changed: {outcome.split(' -> ')[0]}"}
-                    if changed:
-                        missed = None
-                        count(m)
-                    elif kind == "scroll" and asked_for(m):  # there is nothing left to scroll, which is all that was asked for
-                        raise _End("no_change", f"Already at the {'top' if a['direction'] == 'up' else 'bottom'} of the page", ok=True)
-                    elif missed:
-                        raise _End("no_change", m["error"])
+                    record(outcome)
+                    history.append({"step": step, "action": shown, "result": {"ok": True, "changed": changed}, **({"chain": [nth, len(todo)]} if len(todo) > 1 else {})})
+                    said = outcome + (f" changed: {told}" if told else "")
+                    if nth == 1:
+                        steps.append([f"{step}. {kind}{f' ({why})' if why else ''}", said])
+                    else:  # one entry for the whole turn, so the model finds all of it in its last step
+                        steps[-1] = [f"{step}. {nth} actions", (f"1) {steps[-1][1]}" if nth == 2 else steps[-1][1]) + f"; {nth}) {said}"]
+                    if outcome.startswith("NO_CHANGE (not scrolled"):
+                        scrolls_refused += 1
+                        if scrolls_refused >= SCROLLS_REFUSED_END:
+                            if lacks:
+                                give_up = True
+                                break
+                            last_turn = True
+                    if step_count > 0 and t.get("already"):  # what was asked for is so
+                        raise _End("no_change", t["already"], ok=True)
+                    if a.get("_streamed_partial"):  # not yet one of the asked-for number
+                        missed, text_only = None, False
+                        on_the_way = move if step_count > 0 else on_the_way
+                    elif step_count > 0 and (sent or kind == "scroll"):
+                        m = {"kind": kind, "name": t["name"], "why": why, "move": move, "did": outcome.replace(" -> NO_CHANGE", ""), "before": before,
+                             "back": kind == "back" or kind == "key" and parse_key(a.get("combo") or "Return")[0] == "BrowserBack",
+                             "picks": t["picks"], "error": NO_WAY_BACK if "back history" in outcome else f"Nothing changed: {outcome.split(' -> ')[0]}"}
+                        if changed:
+                            missed = None
+                            count(m)
+                        elif kind == "scroll" and asked_for(m):  # there is nothing left to scroll, which is all that was asked for
+                            raise _End("no_change", f"Already at the {'top' if a['direction'] == 'up' else 'bottom'} of the page", ok=True)
+                        elif missed:
+                            raise _End("no_change", m["error"])
+                        else:
+                            missed = m  # the next picture decides
+                        text_only = text_only and changed and not on_the_way
                     else:
-                        missed = m  # the next picture decides
-                    text_only = text_only and changed and not on_the_way
-                else:
-                    text_only = False
-                if step < max_steps:
-                    pace(acted_at)
+                        text_only = False
+                    halt = ""
+                    if nth < len(todo):
+                        halt = ("it did not work as meant" if not changed else "look at the page first" if new_tab or t.get("approved") or t.get("away") or a.get("submit") or a.get("_streamed_partial")
+                                or t["enter"] or kind not in ("click", "click_type", "type", "select") or kind == "click" and not edits or told.startswith("now on ") else "")
+                        go_on()
+                        halt = halt or (f"action {nth + 1} ({todo[nth]['action']}) needs a new look" if todo[nth]["action"] not in _CHAINED else not_as_seen(todo[nth], tabs_then))
+                        if halt:
+                            left = f"{nth + 1} to {len(todo)}" if nth + 1 < len(todo) else str(nth + 1)
+                            _append_live_log(f"CHAIN_STOP after {nth} of {len(todo)}: {halt}")
+                            steps[-1][1] += f"; NOT DONE: action {left} of your reply ({halt})"
+                        stream_before = stream_press = None
+                    if step < max_steps or nth < len(todo) and not halt:
+                        pace(acted_at)
+                    if halt:
+                        break
+                recheck = None
+                if give_up:
+                    break
 
             if lacks:  # it said done, but what was asked for is not in what it found: say so, and keep what it found
                 raise _End("incomplete", f"Not all of it. Missing: {lacks}", summary=report)
