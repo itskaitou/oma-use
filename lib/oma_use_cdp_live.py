@@ -650,6 +650,7 @@ class LiveCuaVlmClient:
     compact_text_prompt = COMPACT_TEXT_ONLY_PROMPT
 
     _no_effort: set[tuple[str, str]] = set()  # servers and models that refused reasoning_effort
+    _no_reasoning_off: set[tuple[str, str]] = set()  # servers and models that refused reasoning={"enabled": False}
 
     def __init__(
         self, base_url: str, model: str, api_key: str = "", max_tokens: int = 224, timeout_s: float = 30.0,
@@ -854,7 +855,7 @@ class LiveCuaVlmClient:
         raise last_exc
 
     def _ask(self, messages: list[dict[str, Any]], max_tokens: int, effort: str = "none", **more: Any) -> tuple[str, str, float]:
-        """(reply, why it ended, ms). A model that refuses reasoning_effort is asked without it from then on."""
+        """(reply, why it ended, ms). A model that refuses reasoning_effort or reasoning={"enabled": False} is asked without it from then on."""
         self._choose()
         body: dict[str, Any] = {"model": self.model, "temperature": 0.0, "max_tokens": max_tokens, "messages": messages,
                                 "chat_template_kwargs": {"enable_thinking": effort != "none"}, **more}
@@ -867,6 +868,14 @@ class LiveCuaVlmClient:
                     raise
                 raw, ms = self._call(self._post_chat, body)
                 self._no_effort.add(known)
+        elif effort == "none" and known not in self._no_reasoning_off:
+            try:
+                raw, ms = self._call(self._post_chat, {**body, "reasoning": {"enabled": False}})
+            except RuntimeError as exc:
+                if not str(exc).startswith("HTTP 4"):
+                    raise
+                raw, ms = self._call(self._post_chat, body)
+                self._no_reasoning_off.add(known)
         else:
             raw, ms = self._call(self._post_chat, body)
         choice = (raw.get("choices") or [{}])[0]
@@ -899,6 +908,17 @@ class LiveCuaVlmClient:
                     raise
                 content, ended, ms, ttft = self._call(self._post_chat_stream, body, on_delta=on_delta)
                 self._no_effort.add(known)
+        elif effort == "none" and known not in self._no_reasoning_off:
+            try:
+                content, ended, ms, ttft = self._call(
+                    self._post_chat_stream, {**body, "reasoning": {"enabled": False}},
+                    on_delta=on_delta,
+                )
+            except RuntimeError as exc:
+                if not str(exc).startswith("HTTP 4"):
+                    raise
+                content, ended, ms, ttft = self._call(self._post_chat_stream, body, on_delta=on_delta)
+                self._no_reasoning_off.add(known)
         else:
             content, ended, ms, ttft = self._call(self._post_chat_stream, body, on_delta=on_delta)
         return re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip(), ended, ms, ttft

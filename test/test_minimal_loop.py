@@ -280,7 +280,7 @@ class Thinking(unittest.TestCase):
                 raise got
             text, why = got if isinstance(got, tuple) else (got, "stop")
             return {"choices": [{"message": {"content": text}, "finish_reason": why}]}, 1.0
-        with mock.patch.object(L.LiveCuaVlmClient, "_post_chat", chat), mock.patch.object(L.LiveCuaVlmClient, "_no_effort", set()):
+        with mock.patch.object(L.LiveCuaVlmClient, "_post_chat", chat), mock.patch.object(L.LiveCuaVlmClient, "_no_effort", set()), mock.patch.object(L.LiveCuaVlmClient, "_no_reasoning_off", set()):
             vlm = L.LiveCuaVlmClient("http://127.0.0.1:9", "m", max_tokens=max_tokens, reasoning_effort=effort)
             out = [vlm.next_action("Goal", b"x", 800, 600) for _ in range(len(replies) - sum(isinstance(r, Exception) or r == "" or isinstance(r, tuple) for r in replies))]
         return seen, out
@@ -292,7 +292,7 @@ class Thinking(unittest.TestCase):
         self.assertEqual((seen[0]["reasoning_effort"], seen[0]["chat_template_kwargs"]), ("low", {"enable_thinking": True, "reasoning_effort": "low"}))
         self.assertGreaterEqual(seen[0]["max_tokens"], 2400)
         seen, _ = self.bodies(self.OK, effort="none")
-        self.assertEqual((seen[0].get("reasoning_effort"), seen[0]["chat_template_kwargs"], seen[0]["max_tokens"]), (None, {"enable_thinking": False}, 224))
+        self.assertEqual((seen[0].get("reasoning_effort"), seen[0]["chat_template_kwargs"], seen[0].get("reasoning"), seen[0]["max_tokens"]), (None, {"enable_thinking": False}, {"enabled": False}, 224))
 
     def test_a_server_that_refuses_the_effort_is_asked_without_it_from_then_on(self):
         seen, out = self.bodies(RuntimeError("HTTP 400: reasoning_effort"), self.OK, self.OK)
@@ -302,9 +302,15 @@ class Thinking(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.bodies(RuntimeError("HTTP 503: busy"), self.OK, self.OK)
 
+    def test_a_server_that_refuses_reasoning_off_is_asked_without_it_from_then_on(self):
+        seen, out = self.bodies(RuntimeError("HTTP 400: reasoning"), self.OK, self.OK, effort="none")
+        self.assertEqual([b.get("reasoning") for b in seen], [{"enabled": False}, None, None])
+        self.assertEqual(seen[2]["chat_template_kwargs"], {"enable_thinking": False})
+        self.assertEqual([a["action"] for a in out], ["back", "back"])
+
     def test_thoughts_without_an_answer_are_asked_again_without_thinking(self):
         seen, out = self.bodies(("", "length"), self.OK)
-        self.assertEqual((out[0]["action"], seen[1]["chat_template_kwargs"], seen[1].get("reasoning_effort")), ("back", {"enable_thinking": False}, None))
+        self.assertEqual((out[0]["action"], seen[1]["chat_template_kwargs"], seen[1].get("reasoning_effort"), seen[1].get("reasoning")), ("back", {"enable_thinking": False}, None, {"enabled": False}))
 
     def test_tasks_think_and_counted_steps_do_not(self):
         made = []
