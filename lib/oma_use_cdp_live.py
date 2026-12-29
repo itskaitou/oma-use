@@ -2915,6 +2915,11 @@ def _news(before: list[str], after: list[str]) -> str:
                 out[i] = _scrub_lines("\n".join(lines[max(0, i - 1):i + 1])).split("\n")[-1]
         return out
     came, gone = only_in(after, now, was), only_in(before, was, now)
+    if len(came) == 1 and came.keys() == gone.keys():
+        i = next(iter(came))
+        o, n = gone[i].strip(), came[i].strip()
+        if re.fullmatch(r"\d{1,3}", o) and re.fullmatch(r"\d{1,3}", n) and 0 < int(n) < int(o) and int(o) - int(n) <= 5:
+            return ""  # a bare countdown ticking down (18 -> 17); hitting 0 still wakes
     if came and len(came) <= 2 and came.keys() == gone.keys():
         return "; ".join(f'"{gone[i][:60]}" became "{n[:60]}"' for i, n in came.items())
     if came:

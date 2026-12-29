@@ -216,7 +216,7 @@ def load_vlm_config(config_path: str | None = None, env: dict[str, str] | None =
 
     def _live_effort(key: str, default: str) -> str:
         raw = str(environ.get("OMA_USE_LIVE_" + key.upper()) or live_tbl.get(key, default)).strip().lower()
-        return raw if raw in ("low", "medium", "high") else "none" if raw in ("none", "off", "no", "false", "0") else default
+        return raw if raw in ("minimal", "low", "medium", "high") else "none" if raw in ("none", "off", "no", "false", "0") else default
 
     raw_lane = str(environ.get("OMA_USE_LIVE_TEXT_FAST_LANE") or live_tbl.get("text_fast_lane", VLMConfig.live_text_fast_lane)).strip().lower()
     raw_compact = str(environ.get("OMA_USE_LIVE_COMPACT") if environ.get("OMA_USE_LIVE_COMPACT") is not None else live_tbl.get("compact_actions", VLMConfig.live_compact_actions)).strip().lower()

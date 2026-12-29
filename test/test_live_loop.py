@@ -305,14 +305,14 @@ class Changes(unittest.TestCase):
 
     def test_clocks_and_timers_are_no_news(self):
         for a, b in (("12:59:59", "13:00:00"), ("Now 9:59:59 AM", "Now 10:00:00 AM"), ("4:59 left", "4:58 left"), ("Took 9s", "Took 10s"), ("Took 1.5s", "Took 12.25s"),
-                     ("Up 1h 2m 59s", "Up 1h 3m 0s"), ("just now", "3 seconds ago"), ("a minute ago", "2 minutes ago"), ("1805/54", "1805/55")):
+                     ("Up 1h 2m 59s", "Up 1h 3m 0s"), ("just now", "3 seconds ago"), ("a minute ago", "2 minutes ago"), ("1805/54", "1805/55"), ("18", "17"), ("29", "27")):
             self.assertEqual(L._news(["Title", a], ["Title", b]), "", (a, b))
         self.assertEqual(L._news(["Hours", "4", "Seconds", "59"], ["Hours", "3", "Seconds", "0"]), "")
         self.assertEqual(L._news(["\0picture1"], ["\0picture2"]), "")
 
     def test_everything_else_is(self):
         for a, b in (("Price $63,120", "Price $63,121"), ("3 messages", "4 messages"), ("Status: pending 10:01", "Status: ready 10:02"), ("Load 45%", "Load 46%"), ("0:01", "0:00"),
-                     ("Ping 12ms", "Ping 13ms"), ("070/08", "010/21")):
+                     ("Ping 12ms", "Ping 13ms"), ("070/08", "010/21"), ("1", "0"), ("3", "4")):
             self.assertEqual(L._news(["Title", a], ["Title", b]), f'"{a}" became "{b}"')
         self.assertEqual(L._news(["a"], ["a", "10:32 Ann: hi"]), 'now shows "10:32 Ann: hi"')
         self.assertEqual(L._news(["a", "b"], ["a"]), 'gone: "b"')
