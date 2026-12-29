@@ -750,7 +750,7 @@ def extract_events(events: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
             outcome, flags = str(ev.get("outcome") or ""), []
             if "ABORTED_STALE_CLICK" in outcome:
                 flags.append("ABORTED_STALE_CLICK")
-            if name in ("wait", "key", "read_text", "zoom") or "(already at edge)" in outcome:
+            if name in ("wait", "key", "read_text", "zoom") or "(already at edge" in outcome:
                 pass  # not meant to change anything, nothing left to scroll, or a key the page need not answer
             elif nxt is not None and nxt.get("visual_diff") is not None:
                 # A small dropdown barely moves the thumbnail, but it does add controls

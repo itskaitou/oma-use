@@ -3,6 +3,8 @@ import isolate  # noqa: F401  first: keeps logs out of ~/.local/state
 import json
 import os
 import sys
+import threading
+import time
 import unittest
 import urllib.request
 from unittest import mock
@@ -33,6 +35,16 @@ H.PAGES.update({
              "<button class=f style='top:140px' onclick='n++;m.getContext(\"2d\").fillRect(0,0,700,300)'>Draw</button><input id=q class=f style='top:200px' aria-label=Search>"
              "<h1 id=h class=f style='top:240px'>Start</h1><canvas id=m width=700 height=300 class=f style='top:290px;width:700px;height:300px'></canvas><script>var n=0</script>",
     "/filling": "<title>Filling</title><h1>Field</h1><p>Declination 4</p><script>setTimeout(()=>document.body.insertAdjacentHTML('beforeend','<p>Total 51 uT</p>'),1300)</script>",
+    # a clock, a timer and a countdown in boxes that never stand still; go(what) makes something happen 700 ms later
+    "/live-feed": "<title>Feed</title><style>body{margin:0}</style><p id=c>12:00:10 PM</p><p id=e>Up 10.5s, seen 10 seconds ago</p><div>Seconds</div><div id=b>10</div><p id=s>Status: pending</p>"
+             "<button id=slot disabled>Book slot</button><input id=f aria-label=Quantity value=1>"
+             "<script>var i=10;setInterval(()=>{i++;c.textContent=`12:00:${i%60} PM`;e.textContent=`Up ${i}.5s, seen ${i} seconds ago`;b.textContent=i%60},60);"
+             "var go=(what)=>setTimeout(what,700)</script>",
+    "/panels": "<title>Panels</title><style>body{margin:0;height:3000px} .p{position:absolute;top:60px;width:300px;height:180px;overflow:auto} .p div{height:1500px}</style>"
+               "<button id=t1 style='position:absolute;top:0;left:20px;width:90px;height:40px' onclick='n++;s.textContent=\"One\"'>Tab one</button>"
+               "<button id=t2 style='position:absolute;top:0;left:120px;width:90px;height:40px' onclick='n++;s.textContent=\"Two\"'>Tab two</button><p id=s style='position:absolute;top:380px'>One</p>"
+               "<div class=p id=chat style='left:0' aria-label='Chat messages'><div>hello</div></div><div class=p id=people style='left:400px' aria-label='People here'><div>Ann</div></div>"
+               "<h2 style='position:absolute;top:2000px'>Reviews</h2><script>var n=0</script>",
 })
 
 
@@ -273,6 +285,182 @@ class Answered(H.Browser):
             find_tab_fn=lambda *a, **k: {"title": "T", "url": "u", "screen_label": ""},
         ).handle_utterance("Which issues", async_run=False)
         self.assertIn("⚠ Not all of it. Missing: closed issues. It found: three open issues", shown)
+
+
+class Changes(unittest.TestCase):
+    """What counts as news during a wait."""
+
+    def test_clocks_and_timers_are_no_news(self):
+        for a, b in (("12:59:59", "13:00:00"), ("Now 9:59:59 AM", "Now 10:00:00 AM"), ("4:59 left", "4:58 left"), ("Took 9s", "Took 10s"), ("Took 1.5s", "Took 12.25s"),
+                     ("Up 1h 2m 59s", "Up 1h 3m 0s"), ("just now", "3 seconds ago"), ("a minute ago", "2 minutes ago"), ("1805/54", "1805/55")):
+            self.assertEqual(L._news(["Title", a], ["Title", b]), "", (a, b))
+        self.assertEqual(L._news(["Hours", "4", "Seconds", "59"], ["Hours", "3", "Seconds", "0"]), "")
+        self.assertEqual(L._news(["\0picture1"], ["\0picture2"]), "")
+
+    def test_everything_else_is(self):
+        for a, b in (("Price $63,120", "Price $63,121"), ("3 messages", "4 messages"), ("Status: pending 10:01", "Status: ready 10:02"), ("Load 45%", "Load 46%"), ("0:01", "0:00"),
+                     ("Ping 12ms", "Ping 13ms"), ("070/08", "010/21")):
+            self.assertEqual(L._news(["Title", a], ["Title", b]), f'"{a}" became "{b}"')
+        self.assertEqual(L._news(["a"], ["a", "10:32 Ann: hi"]), 'now shows "10:32 Ann: hi"')
+        self.assertEqual(L._news(["a", "b"], ["a"]), 'gone: "b"')
+        self.assertEqual(L._news(["a", "b", "c"], ["a", "c", "Alert"]), 'now shows "Alert"')  # not what "b" became
+        self.assertEqual(L._news(["a", "b"], ["b", "a"]), "its lines are in another order")
+        self.assertEqual(L._news(["a"], ["a", "a"]), 'now shows "a"')
+
+    def test_secrets_are_not_told(self):
+        for lines in (["Your password is hunter2"], ["x" * 50 + " sk-abcdefghijklmnop1234"], ["API key", "Zk81"]):
+            said = L._news(["a"], ["a", *lines])
+            self.assertIn("now shows", said)
+            for secret in ("hunter2", "sk-a", "Zk81"):
+                self.assertNotIn(secret, said)
+
+    def test_panels_are_found_by_name(self):
+        panes = [{"name": n, "x": i, "y": i} for i, n in enumerate(("panel", "Team chat messages", "Chat messages", "Log"))]
+        for name, want in (("chat MESSAGES", 2), ("Chat messages(500,300) 0/900", 2), ("team chat", 1), ("Log output", 3), ("side panel", None), ("Reviews", None), ("", None), ("ch", None)):
+            self.assertEqual((L._find_pane(panes, name) or {}).get("x"), want, name)
+
+    def test_loop_hints(self):
+        def moves(*what):
+            return [{"sig": w[0], "label": w[0], "stuck": "!" in w, "moved": ">" in w, "look": "?" in w, "noted": "n" in w[1:]} for w in what]
+        for what, want in ((("A!", "A!"), "Repeated NO_CHANGE on 'A'"), (("B", "A!", "A!"), "Repeated"), (("A!",), ""), (("A!", "A"), ""), (("A!", "B!"), ""), (("A!", "A!", "B"), ""),
+                           (("A", "B", "A", "B"), "alternating between 'A' and 'B'"), (("A", "B", "A"), ""), (("A", "A", "A", "A"), ""), (("A", "B", "C", "B"), ""),
+                           (("A>", "B", "A>", "B"), ""), (("A", "B!", "A", "B!"), "alternating"), (("A>", "B?", "A>", "B?"), ""), (("A", "Bn", "A", "B"), "")):
+            got = L._loop_hint(moves(*what))
+            self.assertTrue(want in got if want else not got, (what, got))
+
+
+class Waiting(H.Browser):
+    def waited(self, happens="", seconds=3, path="/live-feed"):
+        """One wait on the page. (what the model is told about it, result)"""
+        def wait(prompt):
+            if happens:
+                self.js(f"go(()=>{{{happens}}})")
+            return {"action": "wait", "seconds": seconds}
+        res, vlm = self.go("tell me when it is ready", wait, DONE, path=path)
+        self.assertEqual(res["status"], "done", res)
+        return vlm.prompts[1].split("PrevResult: ")[1].split("\n")[0], res
+
+    def test_it_ends_as_soon_as_something_happens(self):
+        for happens, want in (("s.textContent='Status: ready'", '"Status: pending" became "Status: ready"'), ("slot.disabled=false", '"Book slot [off]" became "Book slot [ready]"'),
+                              ("f.value=7", '"Quantity" field now "7"'), ("history.pushState({},'','/ready')", "now on "),
+                              ("document.body.insertAdjacentHTML('beforeend','<p>Password: hunter2</p>')", 'now shows "<secret>"')):
+            said, res = self.waited(happens, seconds=10)
+            self.assertRegex(said, r"^waited [01]\.\ds \u2014 page changed: ", happens)
+            self.assertIn(want, said)
+            self.assertTrue(res["steps"][0]["result"]["changed"])
+
+    def test_clocks_do_not_end_it(self):
+        said, res = self.waited(seconds=2)
+        self.assertRegex(said, r"^waited 2\.\ds \(no change yet\)$")
+        self.assertFalse(res["steps"][0]["result"]["changed"])
+
+    def test_what_came_while_the_model_was_thinking_ends_it_at_once(self):
+        def late(prompt):
+            self.js("s.textContent = 'Status: ready'")
+            return {"action": "wait", "seconds": 5}
+        res, vlm = self.go("tell me when it is ready", late, DONE, path="/live-feed")
+        self.assertRegex(vlm.prompts[1], r'waited 0\.\ds \u2014 page changed: "Status: pending" became "Status: ready"')
+
+    def test_a_page_that_can_not_be_compared_is_waited_out(self):
+        with mock.patch.object(L.CdpPageClient, "watch_state", side_effect=RuntimeError("no")), mock.patch.object(L.CdpPageClient, "page_text", return_value=None):
+            said, _ = self.waited("s.textContent='Status: ready'", seconds=1)
+        self.assertRegex(said, r"^waited 1\.\ds$")
+
+    def test_a_stop_ends_it(self):
+        stop = threading.Event()
+        threading.Timer(1.0, stop.set).start()
+        self.open("/live-feed")
+        t0 = time.monotonic()
+        res, _ = self.go("watch", {"action": "wait", "seconds": 15}, path="", cancel_event=stop)
+        self.assertEqual(res["status"], "preempted")
+        self.assertLess(time.monotonic() - t0, 4)
+
+    def test_watching_for_long_is_not_being_stuck(self):
+        res, vlm = self.go("wait for it", *[{"action": "wait", "seconds": 0.5}] * 13, DONE, path="/live-feed", max_steps=16)
+        self.assertEqual((res["status"], len(vlm.prompts)), ("done", 14))
+        for hint in ("SCROLLING IS OFF", "Repeated NO_CHANGE", "alternating"):
+            self.assertNotIn(hint, "".join(vlm.prompts))
+
+    def test_news_allows_scrolling_again(self):
+        def news(prompt):
+            self.js("document.body.insertAdjacentHTML('beforeend', '<p>More</p>')")
+            return {"action": "wait", "seconds": 2}
+        n = L.SCROLLS_MAX + 1
+        res, vlm = self.go("find it", *[scroll("down")] * n, news, scroll("down"), DONE, path="/long", max_steps=20)
+        self.assertEqual(["SCROLLING IS OFF" in p for p in vlm.prompts[n:]], [True, False, False])
+        self.assertTrue(res["steps"][n + 1]["result"]["changed"])
+
+
+class Loops(H.Browser):
+    ONE, TWO = ({"action": "click", "x": x, "y": 20, "why": "tab"} for x in (60, 160))
+
+    def test_a_control_without_effect_is_not_to_be_repeated(self):
+        res, vlm = self.go("watch the tab", self.ONE, {"action": "wait", "seconds": 0.5}, self.ONE, self.TWO, DONE, path="/panels")
+        self.assertEqual((res["status"], self.js("n")), ("done", 3), res)
+        self.assertEqual(["Repeated NO_CHANGE on 'Tab one'" in p for p in vlm.prompts], [False, False, False, True, False])
+
+    def test_two_controls_in_turns(self):
+        res, vlm = self.go("find it", self.TWO, self.ONE, self.TWO, self.ONE, DONE, path="/panels")
+        self.assertEqual((res["status"], self.js("n")), ("done", 4), res)
+        self.assertEqual(["alternating between 'Tab two' and 'Tab one'" in p for p in vlm.prompts], [False] * 4 + [True])
+
+    def test_an_effect_only_the_picture_shows_is_one(self):
+        self.go("draw", click(160), DONE, path="/tall")
+        res, vlm = self.go("draw", click(160), lambda p: self.js("m.getContext('2d').clearRect(0,0,700,300)") or click(160), DONE, path="/tall")
+        self.assertNotIn("Repeated NO_CHANGE", vlm.prompts[-1])
+
+
+class Panels(H.Browser):
+    def tops(self):
+        return [self.js(x) for x in ("chat.scrollTop", "people.scrollTop", "Math.round(scrollY)")]
+
+    def go(self, *a, **k):
+        type(self).visit += 1  # another address each time, or the browser puts back where the panels were
+        return super().go(*a, **{**k, "path": f"/panels?{self.visit}"})
+
+    visit = 0
+
+    def to(self, name, **more):
+        return {"action": "scroll", "to": name, **more}
+
+    def test_a_panel_is_scrolled_by_its_name(self):
+        for act, want in ((self.to("Chat messages", direction="down", notches=5), [600, 0, 0]), (self.to("people", notches=2), [0, 240, 0]), (self.to("Chat messages", to_end=True), [1320, 0, 0]),
+                          (self.to("chat messages"), [600, 0, 0])):
+            res, vlm = self.go("read the chat", act, DONE)
+            self.assertEqual(self.tops(), want, act)
+            self.assertIn(" in '", vlm.prompts[1].split("PrevResult: ")[1].split("\n")[0])
+
+    def test_a_heading_goes_first_and_an_unknown_name_is_refused(self):
+        res, _ = self.go("read reviews", self.to("Reviews"), DONE)
+        self.assertEqual(self.tops()[:2], [0, 0])
+        self.assertGreater(self.tops()[2], 1000)
+        res, vlm = self.go("read it", self.to("Nowhere", notches=5), DONE)
+        self.assertEqual(self.tops(), [0, 0, 0])
+        self.assertIn("there is no heading 'Nowhere' off the picture, and no scrollable panel of that name", vlm.prompts[1])
+
+    def test_at_its_edge_it_says_so_and_the_page_stays(self):
+        end = self.to("Chat messages", to_end=True)
+        res, vlm = self.go("read the chat", end, end, DONE)
+        self.assertEqual(self.tops(), [1320, 0, 0])
+        self.assertIn("scrolled down in 'Chat messages' -> NO_CHANGE (already at edge \u2014 stop scrolling this way or wait if expecting live updates)", vlm.prompts[2])
+        res, vlm = self.go("read the chat", self.to("Chat messages", direction="up"), DONE)
+        self.assertIn("already at edge \u2014 stop", vlm.prompts[1])
+
+    def test_its_place_means_the_panel_too(self):
+        def at(prompt):
+            pane = next(p for p in self.cdp.page_map()["scrollables"] if p["name"] == "Chat messages")
+            return {"action": "scroll", "direction": "down", "x": pane["x"], "y": pane["y"], "to_end": True}
+        res, vlm = self.go("read the chat", at, at, DONE)
+        self.assertEqual(self.tops(), [1320, 0, 0])
+        self.assertIn("already at edge \u2014 stop", vlm.prompts[2])
+
+    def test_a_feed_that_grows_upwards(self):
+        def turn(prompt):
+            self.js("chat.style.display = 'flex'; chat.style.flexDirection = 'column-reverse'; chat.firstChild.style.flexShrink = 0")
+            return self.to("Chat messages")
+        res, vlm = self.go("read the chat", turn, self.to("Chat messages", direction="up"), DONE)
+        self.assertIn("already at edge \u2014 stop", vlm.prompts[1])
+        self.assertEqual(self.tops(), [-600, 0, 0])
 
 
 if __name__ == "__main__":

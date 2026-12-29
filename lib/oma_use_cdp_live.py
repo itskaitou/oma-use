@@ -34,6 +34,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+from collections import Counter
 from typing import Any, Callable, Iterator
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -99,6 +100,8 @@ Rules:
 - What is latest, trending, on offer or available is what the page shows, never what you remember. Copy names and numbers exactly as shown, and never add a detail you did not read.
 - If the goal asks for information, summary must contain all of it, in full but under 120 words. Otherwise say what is now on screen.
 - If something you tried did not help, or the click hit another control than you meant, try something different.
+- When the goal depends on something that has not happened yet (a status change, alert, countdown, incoming message, price or metric reaching a value, a slot opening), use wait with 3 to 10 seconds to watch the page: it ends early when something changes. Do not click unrelated controls, scroll a panel that is at its edge, or give up with cannot instead.
+- When a click or scroll says NO_CHANGE twice in a row (say, a tab that is already active, or the end of a live feed), stop repeating it: look at what is already shown, try a different control, or wait.
 - If the goal cannot be done here (no such control, no result, a date in the past), use cannot and say why. Never press something else instead.
 - Never answer a "prove you are human" check."""
 
@@ -122,6 +125,7 @@ That is when the goal tells its target by how it looks or where it is (a colour,
 _SCROLL_BY = {"little": 2, "lot": 12}  # in words, because "twice" became 2 notches
 _TEXT_ONLY_ACTIONS = ("click", "click_type", "scroll_click", "select", "scroll", "key", "back", "navigate", "switch_tab")
 
+WATCH_S = 0.25  # between two looks at the page during a wait
 EFFECT_S = 0.6  # for an action to show on the page
 LINK_WAIT_S = 1.2  # the same for a click on a link; pages that swap in place took 0.5 to 0.6 s
 AHEAD_MAX_AGE_S = 2.0  # a page read while the person was still talking is used up to this age
@@ -1994,6 +1998,31 @@ class CdpPageClient:
         )
         return [str(x) for x in res] if isinstance(res, list) else None
 
+    def watch_state(self) -> dict[str, Any] | None:
+        """What a wait compares: {"url", "text": lines, "controls": lines}. More of a long page than page_text() gives, since a feed grows at its end,
+        and what the text lacks: names, switched-off and ticked state of controls. text is None when a secret field is on the page. None when unknown."""
+        res = self.eval_js(
+            "(() => {" + _SECRET_FIELDS_JS + r"""
+              if (secretFields().length) return { url: location.href, text: null, controls: [] };
+              const one = (t) => String(t || '').replace(/\s+/g, ' ').trim();
+              const cut = (t) => t.length > 400 ? t.slice(0, 200) + ' ... ' + t.slice(-200) : t;
+              let text = ((document.body && document.body.innerText) || '').split('\n').map(one).filter(Boolean);
+              if (text.length > 3000) text = text.slice(0, 1000).concat(text.slice(-2000));
+              const controls = [], on = (el, ...names) => names.some((n) => el.getAttribute(n) === 'true');
+              for (const el of document.querySelectorAll('button, input[type=button], input[type=submit], input[type=checkbox], input[type=radio], a[aria-label], progress, meter, '
+                + '[role=button], [role=tab], [role=switch], [role=checkbox], [role=radio], [role=option], [role=progressbar], [role=meter], [role=img][aria-label]')) {
+                if (controls.length >= 400) break;
+                if (!el.getClientRects().length) continue;
+                const name = one(textOf(el)).slice(0, 80), now = el.matches('progress, meter') ? el.value : el.getAttribute('aria-valuetext') || el.getAttribute('aria-valuenow');
+                const is = [el.matches(':disabled') || on(el, 'aria-disabled') ? 'off' : '', el.checked || on(el, 'aria-checked', 'aria-selected', 'aria-pressed') ? 'selected' : '', now === null ? '' : 'at ' + one(now)];
+                if (name || now !== null) controls.push(`${name || 'progress'} [${is.filter(Boolean).join(', ') || 'ready'}]`);
+              }
+              return { url: location.href, text: text.map(cut), controls };
+            })()""",
+            timeout=0.6,
+        )
+        return res if isinstance(res, dict) else None
+
     def field_values(self) -> list[list[Any]] | None:
         """What the page's fields hold, which page_text() does not show: [key, name, value, filled, focused] of each.
 
@@ -2518,6 +2547,18 @@ class CdpPageClient:
         )
         return int(res) if isinstance(res, (int, float)) else None
 
+    def panel_room_at(self, vx: float, vy: float, up: bool) -> int | None:
+        """How far the panel under a point can still scroll that way, in px. None when there is none, or it is the page itself."""
+        res = self.eval_js(
+            f"(() => {{ for (let n = document.elementFromPoint({float(vx)}, {float(vy)}); n && n !== document.body && n !== document.scrollingElement; n = n.parentElement) {{ "
+            "const st = getComputedStyle(n), max = n.scrollHeight - n.clientHeight; if (max <= 24 || !/auto|scroll|overlay/.test(st.overflowY)) continue; "
+            # a feed that grows upwards counts from its end, in negative numbers
+            "const top = n.scrollTop + (/flex/.test(st.display) && st.flexDirection === 'column-reverse' ? max : 0); "
+            f"return Math.max(0, Math.round({'top' if up else 'max - top'})); }} return null; }})()",
+            timeout=0.6,
+        )
+        return int(res) if isinstance(res, (int, float)) else None
+
     def dispatch_click(self, vx: float, vy: float, button: str = "left", double: bool = False) -> None:
         clicks = 2 if double else 1
         self.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": float(vx), "y": float(vy)})
@@ -2797,6 +2838,80 @@ def _changed_fields(before: list[list[Any]] | None, after: list[list[Any]] | Non
             label, holds = scrub_secrets(name), scrub_secrets(value)
             out.append((kind, (f'"{label}" ' if label else "") + "field now " + (f'"{holds[:60]}"' if value else "empty")))
     return out
+
+
+_UNIT = r"(?:h|hrs?|hours?|m|mins?|minutes?|s|secs?|seconds?)"
+_TICKS = (
+    (re.compile(r"(?<![\w:.])0{1,2}(?::00){1,2}(?![\w:])"), "<zero>"),  # a countdown that ran out is news
+    (re.compile(r"(?<![\w:.])\d{1,3}(?::\d{2}){1,2}(?:\.\d+)?(?:\s*[ap]\.?m\b\.?)?(?![\w:])", re.I), "<clock>"),
+    (re.compile(r"(?<![\w/.])(?:[01]\d|2[0-3])[0-5]\d/[0-5]\d(?![\w/])"), "<clock>"),  # 24h UTC clock like 1805/54
+    (re.compile(rf"\b(?:just now|(?:\d+|an?|a few)\s*{_UNIT}\s+ago)\b", re.I), "<ago>"),
+    (re.compile(r"(?<![\w.,])(?:\d+\s*(?:h|hrs?|hours?|m|mins?|minutes?)\s*)*\d+(?:\.\d+)?\s*(?:s|secs?|seconds?)\b", re.I), "<secs>"),
+)
+_UNIT_LINE = re.compile(r"(?:days?|d|" + _UNIT[3:] + r"[.:]?", re.I)
+
+
+def _without_ticks(lines: list[str]) -> list[str]:
+    """Lines with their clocks, timers and elapsed seconds blanked; every other number stays, since a price or a count is what a wait may be for."""
+    out = []
+    for i, line in enumerate(lines):
+        if re.fullmatch(r"\d{1,3}", line) and any(_UNIT_LINE.fullmatch(x) for x in [*lines[max(0, i - 1):i], *lines[i + 1:i + 2]]):
+            line = "<clock>"  # a countdown in boxes: the number on one line, "Seconds" on the next
+        for rx, blank in _TICKS:
+            line = rx.sub(blank, line)
+        out.append(line)
+    return out
+
+
+def _news(before: list[str], after: list[str]) -> str:
+    """What is different in the lines after a wait, in a few scrubbed words, or "" when only clocks and timers went on."""
+    before, after = ([x for x in lines if not x.startswith("\0")] for lines in (before, after))
+    if before == after:
+        return ""
+    was, now = _without_ticks(before), _without_ticks(after)
+    if was == now:
+        return ""
+
+    def only_in(lines: list[str], blanked: list[str], other: list[str]) -> dict[int, str]:
+        left, out = Counter(other), {}
+        for i, x in enumerate(blanked):
+            if left[x] > 0:
+                left[x] -= 1
+            else:  # scrubbed whole and below the line before it, whose label may be what tells that this is a secret
+                out[i] = _scrub_lines("\n".join(lines[max(0, i - 1):i + 1])).split("\n")[-1]
+        return out
+    came, gone = only_in(after, now, was), only_in(before, was, now)
+    if came and len(came) <= 2 and came.keys() == gone.keys():
+        return "; ".join(f'"{gone[i][:60]}" became "{n[:60]}"' for i, n in came.items())
+    if came:
+        return "now shows " + ", ".join(f'"{n[:60]}"' for n in list(came.values())[:3])
+    return "gone: " + ", ".join(f'"{o[:60]}"' for o in list(gone.values())[:3]) if gone else "its lines are in another order"
+
+
+def _find_pane(panes: list[dict[str, Any]], name: str) -> dict[str, Any] | None:
+    """The scrollable panel that goes by this name: exactly, else the largest one whose name holds it or is held by it."""
+    want = re.sub(r"\s*\(\d+,\s*\d+\).*$", "", " ".join(name.split())).casefold()[:40].strip()  # as listed, with its place
+    named = [(p, " ".join(str(p.get("name") or "").split()).casefold()) for p in panes if p.get("x") is not None and p.get("y") is not None]
+    if not want:
+        return None
+    return next((p for p, n in named if n == want), None) or next(
+        (p for p, n in named if len(want) >= 3 and want in n or len(n) >= 3 and n not in ("panel", "page", "dialog", "region", "list", "main") and n in want), None)
+
+
+def _loop_hint(moves: list[dict[str, Any]]) -> str:
+    """Advice for a run that repeats itself, or "". moves: its latest actions apart from waiting, each with sig, label, stuck (NO_CHANGE), moved (a scroll that
+    moved), look (only looked) and noted (it found something)."""
+    last = moves[-2:]
+    if len(last) == 2 and all(m["stuck"] and m["sig"] == last[0]["sig"] for m in last):
+        return (f"Repeated NO_CHANGE on '{last[1]['label']}': it may already be active or cannot be used that way. "
+                "Stop repeating it: inspect what is already on screen, try another control, or wait.")
+    if len(moves) >= 4 and not any(m["look"] or m["noted"] for m in moves[-4:]):
+        a, b, c, d = moves[-4:]
+        paging = (a["moved"] and c["moved"]) != (b["moved"] and d["moved"])  # one of them scrolls on through the page, which is progress
+        if a["sig"] == c["sig"] != b["sig"] == d["sig"] and not paging:
+            return (f"You are alternating between '{a['label']}' and '{b['label']}' without progress. "
+                    "Stop repeating those two controls and try a different section, menu, or action.")
+    return ""
 
 
 def _describe_change(pairs: list[tuple[str, str]]) -> str:
@@ -3198,6 +3313,8 @@ def run_live_cdp_goal(
     text_only = cfg.live_text_fast_lane and (step_count > 0 or bg_ws) and effort == "none" and getattr(vlm, "text_only", False)  # until the text was not enough once
     diff: float | None = None  # how much the last picture differs from the one before
     mark: dict[str, Any] | None = None  # which control was where when this turn's picture was taken
+    moves: list[dict[str, Any]] = []  # latest actions apart from waiting, for _loop_hint
+    fresh_news = False  # the last action was a wait, and something came: what had no effect before may have one now
     recheck: Callable[[], str] | None = None  # for a chained action: why it must not go out now, or ""; asked right before its first input
     fast_lane_steps = 0
     vision_steps = 0
@@ -3666,14 +3783,29 @@ def run_live_cdp_goal(
     def scroll(a: dict[str, Any]) -> tuple[str, bool]:
         named = str(a.get("to") or "").strip().lower()
         heading = next((h for h in page.get("sections") or [] if named and h["name"].lower() == named[:40].strip()), None)
-        if named and not heading:
-            return f"NO_CHANGE (there is no heading {str(a['to'])[:40]!r} off the picture)", False
+        pane = _find_pane(page.get("scrollables") or [], named) if named and not heading else None
+        if named and not heading and not pane:
+            return f"NO_CHANGE (there is no heading {str(a['to'])[:40]!r} off the picture, and no scrollable panel of that name)", False
+        if not named and a.get("x") is not None and a.get("y") is not None:  # the place of a listed panel means that panel
+            pane = next((p for p in page.get("scrollables") or [] if abs(float(p.get("x") or 0) - float(a["x"])) <= 8 and abs(float(p.get("y") or 0) - float(a["y"])) <= 8), None)
+        inside = f" in {str(pane.get('name'))[:40]!r}" if pane and named else ""
+        at_edge = "already at edge" + (" \u2014 stop scrolling this way or wait if expecting live updates" if pane else "")
+
+        def room() -> int | None:
+            """What is left to scroll in the panel. At its end the wheel would move the page around it instead."""
+            ask = getattr(cdp, "panel_room_at", None) if pane else None
+            left = _quiet(lambda: ask(x, y, way == "up")) if callable(ask) else None
+            return left if isinstance(left, int) else None
+
         if heading:  # it stops a little above it, clear of a bar that stays at the top
             a["direction"] = "up" if heading["dy"] < 0 else "down"
         way, sign = a["direction"], -1.0 if a["direction"] == "up" else 1.0
         to_end = a.get("to_end") is True and not heading
         far = abs(heading["dy"] - 0.2 * vh) if heading else 0.85 * vh if to_end else max(1, min(12, int(a.get("notches") or 5))) * 120.0
-        x, y = float(a.get("x", vw / 2)), float(a.get("y", vh / 2))
+        x, y = (float(pane["x"]), float(pane["y"])) if pane else (float(a.get("x", vw / 2)), float(a.get("y", vh / 2)))
+        left = room()
+        if left is not None and left <= 1:
+            return f"scrolled {way}{inside} -> NO_CHANGE ({at_edge})", False
         start = pos = cdp.scroll_pos_at(x, y)
         first = bool(heading) and heading["name"] not in went_to.setdefault(here, set())
         if first:
@@ -3685,7 +3817,7 @@ def run_live_cdp_goal(
         while screens < (TO_END_SCREENS if to_end else 1) and time.monotonic() < quit_at:
             act_now()
             since = time.monotonic()
-            cdp.dispatch_wheel(x, y, sign * far)
+            cdp.dispatch_wheel(x, y, sign * (far if left is None else min(far, left)))
             if not screens:
                 did("scroll", direction=way)
             if to_end:
@@ -3699,6 +3831,15 @@ def run_live_cdp_goal(
             if now == pos:
                 break
             pos, screens = now, screens + 1
+            if to_end and pane:
+                for _ in range(8):  # what is left is only known once it stands still
+                    was = left
+                    stop.wait(0.05)
+                    left = room()
+                    if left == was:
+                        break
+                if left is not None and left <= 1:
+                    break
         for _ in range(0 if to_end or pos == start else 8):  # let it come to rest, so the next picture is sharp
             was = pos
             stop.wait(0.05)
@@ -3706,10 +3847,10 @@ def run_live_cdp_goal(
             if pos == was:
                 break
         if pos == start and start is not None:
-            return f"scrolled {way} -> NO_CHANGE (already at edge)", False
+            return f"scrolled {way}{inside} -> NO_CHANGE ({at_edge})", False
         if to_end:
-            return f"scrolled all the way to the {'top' if way == 'up' else 'bottom'}" if screens < TO_END_SCREENS else f"scrolled {screens} screens {way}, and the page still goes on", True
-        return f"scrolled {way}" + (f" to {heading['name']!r}," if heading else "") + ("" if pos is None or start is None else f" {abs(pos - start)} px"), True
+            return f"scrolled{inside} all the way to the {'top' if way == 'up' else 'bottom'}" if screens < TO_END_SCREENS else f"scrolled{inside} {screens} screens {way}, and it still goes on", True
+        return f"scrolled {way}{inside}" + (f" to {heading['name']!r}," if heading else "") + ("" if pos is None or start is None else f" {abs(pos - start)} px"), True
 
     def is_live() -> bool:
         """Whether what was read last is what this page shows now."""
@@ -3748,6 +3889,50 @@ def run_live_cdp_goal(
         reading.update({"url": here, "live": True, "by_secret": bool(page.get("pwRects") or page.get("pwThere")), "from": (here, heading.lower()), "end": end, "text": (reading["text"] if go_on_at else "") + text[go_on_at:end], "head":
                         f"Text of the page{f' from {heading!r} on' if heading else ''}, {end} of {len(text)} characters" + (", read_text again goes on" if end < len(text) else ", all of it")})
         return f"read {end - go_on_at} characters, see below"
+
+    def watch() -> dict[str, Any] | None:
+        """The page as a wait compares it, or None when it can not be told now. A page that does not answer never ends the wait."""
+        try:
+            ask = getattr(cdp, "watch_state", None)
+            got = ask() if callable(ask) else {"url": "", "text": cdp.page_text(), "controls": []}
+            if not isinstance(got, dict) or got.get("text") is not None and not isinstance(got["text"], list):
+                return None
+            fields = cdp.field_values() if got.get("text") is not None and callable(getattr(cdp, "field_values", None)) else None
+            return {**got, "fields": fields if isinstance(fields, list) else None}
+        except (_End, _Stopped, _TabHidden):
+            raise
+        except Exception:
+            return None
+
+    def news(was: dict[str, Any], now: dict[str, Any]) -> str:
+        """What came between two watch() results, or ""."""
+        if now["url"] != was["url"]:
+            return scrub_secrets(f"now on {now['url']}")
+        if was["text"] is None or now["text"] is None:
+            return "a password or payment field came up" if was["text"] is not None else "the password or payment field is gone" if now["text"] is not None else ""
+        said = _news(was["text"], now["text"]) or _news(was["controls"], now["controls"])
+        if said or was["fields"] is None or now["fields"] is None:
+            return said
+        # Written as lines, so that a field which shows a clock is left out like any other
+        old, new = ([[k, n, None if v is None else _without_ticks([v])[0], *rest] for k, n, v, *rest in f] for f in (was["fields"], now["fields"]))
+        return "; ".join(list(dict.fromkeys(x for _, x in _changed_fields(old, new, set())))[:2])
+
+    def wait_for_news(longest: float) -> tuple[str, bool]:
+        """Wait, but only until the page shows something new. (what happened, whether something did)"""
+        began = time.monotonic()
+        # What came while the model was still thinking is news too: it has not seen that
+        now_text = _quiet(cdp.page_text) if seen_text is not None else None
+        said = _news(seen_text, now_text) if seen_text is not None and isinstance(now_text, list) else ""
+        base = None if said else watch()
+        while not said and (left := began + longest - time.monotonic()) > 0 and not stop.wait(min(WATCH_S, left)):
+            go_on()
+            now = watch()
+            said = news(base, now) if base and now else ""
+            base = base or now
+        took = time.monotonic() - began
+        if said:
+            return f"waited {took:.1f}s \u2014 page changed: {said[:200]}", True
+        return f"waited {took:.1f}s" + (" (no change yet)" if base and base["text"] is not None else ""), False
 
     def carry_out(a: dict[str, Any], kind: str, t: dict[str, Any], shown: dict[str, Any]) -> tuple[str, bool]:
         """Do it. (what was done, whether an input went out)"""
@@ -3869,8 +4054,8 @@ def run_live_cdp_goal(
             fresh = "The second picture is the part you zoomed into, at full size. Read it exactly and note it. x and y still count in the first picture."
             return "zoomed in, see the second picture", False
         if kind == "wait":
-            stop.wait(max(0.5, min(15.0, float(a.get("seconds") or 1.5))))
-            return "waited", False
+            outcome, t["news"] = wait_for_news(max(0.5, min(15.0, float(a.get("seconds") or 1.5))))
+            return outcome, False
         return f"NO_CHANGE (there is no action {kind[:20]!r})", False
 
     def not_as_seen(a: dict[str, Any], tabs_then: set[str] | None) -> str:
@@ -4029,6 +4214,8 @@ def run_live_cdp_goal(
                 seen_text, seen_fields = _quiet(cdp.page_text), fields_now()
                 if steps and diff is not None and diff >= 2.0 and steps[-1][1].endswith(" -> NO_CHANGE"):  # a map or canvas: only the picture shows it
                     steps[-1][1] = steps[-1][1].removesuffix(" -> NO_CHANGE") + " changed: the picture"
+                    if moves:
+                        moves[-1]["stuck"] = False
                 if missed is not None and (diff is not None and diff >= 0.5 or change(missed["before"])):
                     count(missed)  # it did work, only slowly
                     missed = None
@@ -4054,6 +4241,8 @@ def run_live_cdp_goal(
                 if scrolls_refused and not last_turn and step < max_steps:  # on a last turn, the hint for that one says it
                     hints.append("SCROLLING IS OFF: what you are looking for is not on this page. Click the best match you can see, search with other words, "
                                  "go back, or use done or cannot with what you know.")
+                if step_count <= 0 and not last_turn and not fresh_news and step < max_steps:
+                    hints.append(_loop_hint(moves))
                 if lacks:
                     hints.append(f"NOT DONE YET: you said done, but this is still missing or wrong: {lacks}. Get it with an action now. "
                                  "read_text or zoom if it is hard to read. If it is on screen or in your notes already, output done with everything asked for in summary. "
@@ -4191,7 +4380,8 @@ def run_live_cdp_goal(
                     if a.get("text") and any("password" in str(el.get("role") or "") for el in t["els"]):
                         shown = {**a, "text": "[hidden]", "_raw_vlm": "[hidden]", "why": "", "note": ""}
                         why = ""
-                    if _take_note(notes, shown.get("note")) and "n" in scrolls:
+                    noted = _take_note(notes, shown.get("note"))
+                    if noted and "n" in scrolls:
                         scrolls["n"] = scrolls["turns"] = 0  # it is finding things
                     _append_live_log(f"STEP {step}/{max_steps}{f' ({nth} of {len(todo)})' if len(todo) > 1 else ''} action={kind} x={a.get('x')} y={a.get('y')} id={a.get('id')} text={str(shown.get('text') or '')[:32]!r} "
                                      f"why={why!r} vlm_ms={a.get('_vlm_ms')}{' by_text' if by_text else ''} url={here[:80]}")
@@ -4339,6 +4529,20 @@ def run_live_cdp_goal(
                                 reading["live"] = is_live() and only_fields
                     elif changed:
                         zooms = 0
+                    elif t.get("news"):  # there is something new to look at, scroll through and zoom into
+                        changed, zooms, scrolls_refused = True, 0, 0
+                        scrolls.clear()
+                        if reading:
+                            reading["live"] = False
+                    fresh_news = bool(t.get("news"))
+                    if kind != "wait" and not stale and not outcome.startswith(("NO_CHANGE (not done", "NO_CHANGE (not scrolled")):  # those were never tried
+                        spot = (int(a.get("x") or 0) // 28, int(a.get("y") or 0) // 28) if t["name"] in (page.get("twins") or []) else None  # others go by that name
+                        label = {"scroll": f"scroll {a.get('direction')}" + (f" in {a['to']}" if a.get("to") else ""), "key": f"key {a.get('combo') or 'Return'}",
+                                 "navigate": str(a.get("url") or ""), "switch_tab": f"tab {a.get('tab')}"}.get(kind) or t["name"] or (
+                            kind.replace("_", " ") + (f" at {round(float(a['x']) * 1000 / vw)},{round(float(a['y']) * 1000 / vh)}" if t["x"] is not None else ""))
+                        moves.append({"sig": (move, a.get("to"), a.get("url"), a.get("tab"), spot), "label": scrub_secrets(label)[:60], "stuck": "NO_CHANGE" in outcome,
+                                      "moved": kind == "scroll" and changed, "look": kind in ("read_text", "zoom"), "noted": noted})
+                        del moves[:-4]
                     if nth == 1:
                         if text_only:
                             fast_lane_steps += 1

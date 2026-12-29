@@ -272,6 +272,9 @@ class CompactParserTests(unittest.TestCase):
             ('«scroll!up,6,300,400»', {"action": "scroll", "direction": "up", "notches": 6, "amount": 6, "x": 300, "y": 400}),
             ('«scroll!down,end»', {"action": "scroll", "direction": "down", "to_end": True}),
             ('«scroll!"Reviews"»', {"action": "scroll", "to": "Reviews"}),
+            ('«scroll!"Chat messages",down,5»', {"action": "scroll", "to": "Chat messages", "direction": "down", "notches": 5, "amount": 5}),
+            ('«scroll!"Chat messages",up,end»', {"action": "scroll", "to": "Chat messages", "direction": "up", "to_end": True}),
+            ('«scroll!"Chat messages",end»', {"action": "scroll", "to": "Chat messages", "to_end": True}),
             ('«read_text!»', {"action": "read_text"}),
             ('«read_text!"Ingredients"»', {"action": "read_text", "to": "Ingredients"}),
             ('«zoom!620,410»', {"action": "zoom", "x": 620, "y": 410}),
@@ -705,6 +708,10 @@ class CompactParserTests(unittest.TestCase):
                 line = next(ln for ln in lines if ln.startswith(start))
                 self.assertTrue(line.split("»")[0].endswith(f',"{name}"'), line)
         self.assertIn("[list]", next(ln for ln in lines if ln.startswith("«select!")))
+
+    def test_prompts_say_when_to_wait_and_when_to_stop_repeating(self):
+        for prompt, wait in ((compact.COMPACT_CDP_SYSTEM_PROMPT, "use «wait!3» to «wait!10»"), (cdp_live._LIVE_CUA_SYSTEM_PROMPT, "use wait with 3 to 10 seconds")):
+            self.assertEqual((prompt.count(wait), prompt.count("NO_CHANGE twice in a row")), (1, 1))
 
     def test_prompts_keep_the_state_of_the_screen_out_of_the_notes(self):
         rule = "Facts for the answer only, never where things are on the screen or what you will do next"

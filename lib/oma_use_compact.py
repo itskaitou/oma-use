@@ -62,6 +62,8 @@ Rules:
 - Before a final submit or action button, and before done, verify every field and condition the goal asks for. If one was skipped, go to it first: «scroll_click!ID» for a control under Offscreen, or scroll back.
 - Before done, check every part of the goal against your notes and what you see. Copy names, numbers and code exactly as shown, never guess at blurry characters (zoom or read_text first), and never add a detail you did not read.
 - If the goal asks for information, done must contain all of it, under 120 words. Otherwise say what is now on screen.
+- When the goal depends on something that has not happened yet (a status change, alert, countdown, incoming message, price or metric reaching a value, a slot opening), use «wait!3» to «wait!10» to watch the page: it ends early when something changes. Do not click unrelated controls, scroll a panel that is at its edge, or give up with cannot instead.
+- When a click or scroll says NO_CHANGE twice in a row (say, a tab that is already active, or the end of a live feed), stop repeating it: look at what is already shown, try a different control, or wait.
 - If something tried did not help or hit another control, try something different. If it cannot be done here, use cannot.
 - Never answer a "prove you are human" check."""
 
