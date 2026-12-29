@@ -229,6 +229,30 @@ def _list_cdp_tabs_at(base: str, timeout: float = 0.45) -> list[dict[str, Any]]:
     return []
 
 
+def _parse_cmdline_cdp(raw: bytes) -> tuple[int | None, str]:
+    """Extract (--remote-debugging-port, --user-data-dir) from /proc/<pid>/cmdline bytes.
+
+    Handles both standard NUL-separated argv and Electron/Chromium space-joined proctitle strings.
+    """
+    text = raw.replace(b"\x00", b" ").decode("utf-8", errors="replace")
+    port: int | None = None
+    m_port = re.search(r"--remote-debugging-port(?:=|\s+)(\d+)(?:\s|$)", text)
+    if m_port:
+        port = int(m_port.group(1))
+    user_data_dir = ""
+    parts = [a.decode("utf-8", errors="replace") for a in raw.split(b"\x00") if a]
+    for idx, arg in enumerate(parts):
+        if arg.startswith("--user-data-dir="):
+            user_data_dir = arg.split("=", 1)[1].strip()
+        elif arg == "--user-data-dir" and idx + 1 < len(parts):
+            user_data_dir = parts[idx + 1].strip()
+    if not user_data_dir:
+        m_dir = re.search(r"--user-data-dir=(\S+)", text)
+        if m_dir:
+            user_data_dir = m_dir.group(1).strip()
+    return port, user_data_dir
+
+
 def _cmdline_cdp_port(pid: int) -> int | None:
     """Inspect /proc/<pid>/cmdline (and up to 2 ancestor PIDs) for a loopback --remote-debugging-port."""
     cur = int(pid or 0)
@@ -240,22 +264,9 @@ def _cmdline_cdp_port(pid: int) -> int | None:
         try:
             with open(f"/proc/{cur}/cmdline", "rb") as fh:
                 raw = fh.read()
-            argv = [a.decode("utf-8", errors="replace") for a in raw.split(b"\x00") if a]
         except Exception:
-            argv = []
-        port: int | None = None
-        user_data_dir = ""
-        for idx, arg in enumerate(argv):
-            if arg.startswith("--remote-debugging-port="):
-                val = arg.split("=", 1)[1].strip()
-                if val.isdigit():
-                    port = int(val)
-            elif arg == "--remote-debugging-port" and idx + 1 < len(argv) and argv[idx + 1].strip().isdigit():
-                port = int(argv[idx + 1].strip())
-            elif arg.startswith("--user-data-dir="):
-                user_data_dir = arg.split("=", 1)[1].strip()
-            elif arg == "--user-data-dir" and idx + 1 < len(argv):
-                user_data_dir = argv[idx + 1].strip()
+            raw = b""
+        port, user_data_dir = _parse_cmdline_cdp(raw)
         if port is not None:
             if 1 <= port <= 65535:
                 return port

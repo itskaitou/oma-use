@@ -20,6 +20,7 @@ import isolate  # noqa: F401, E402
 
 from oma_use_cdp_live import (  # noqa: E402
     _cmdline_cdp_port,
+    _parse_cmdline_cdp,
     find_live_cdp_tab,
 )
 from oma_use_ws_act import execute_ws_action  # noqa: E402
@@ -143,6 +144,12 @@ class TestElectronZeroSeatDiscovery(unittest.TestCase):
             s5.server_close()
             s3.shutdown()
             s3.server_close()
+
+    def test_parse_space_joined_electron_cmdline(self) -> None:
+        raw = b"/opt/app/desktop --ozone-platform=wayland --remote-debugging-port=52341 --user-data-dir=/tmp/prof\x00"
+        port, udir = _parse_cmdline_cdp(raw)
+        self.assertEqual(port, 52341)
+        self.assertEqual(udir, "/tmp/prof")
 
     def test_cmdline_cdp_port_from_real_process(self) -> None:
         port = _free_port()
