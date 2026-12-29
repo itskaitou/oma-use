@@ -158,7 +158,7 @@ STUCK = "Scrolled this page without finding it, so I stopped"
 HISTORY_TURNS = 10  # earlier turns that are sent along as a conversation
 HISTORY_IMAGES = 2  # and of those, the latest that keep their picture; a zoom in this turn takes the place of one
 LOOP_TEMPERATURE = 0.6  # for a turn after the run was told that it repeats itself: at 0 it would think the same again
-MOVES_KEPT = 12  # latest actions looked through for a sequence that repeats: twice three, each with a look after it
+MOVES_KEPT = 40  # latest actions looked through for repeating sequences (up to two 15-step cycles with looks in between)
 NEW_TAB_S = 4.0  # for a tab our own click opened to show its page
 NOT_DONE_MAX = 2  # how often a "done" that lacks what was asked for is sent back
 FILLING_S = 5.0  # a page that arrived this recently may still be filling in when the model says done
@@ -2019,9 +2019,14 @@ class CdpPageClient:
             "(() => ({u: location.href, s: Math.round(window.scrollY||0), "
             "n: (document.body&&document.body.innerText||'').length, "
             "c: document.querySelectorAll('input:checked,[aria-checked=\"true\"],[aria-selected=\"true\"],[aria-expanded=\"true\"],[aria-pressed=\"true\"]').length "
-            # and which boxes are on: another radio of a group leaves their number as it was
-            "+ 1000 * [...document.querySelectorAll('input:checked,[role=checkbox][aria-checked=\"true\"],[role=radio][aria-checked=\"true\"]')].reduce((all, el) => { let h = 5381; "
-            "for (const c of [el.name, el.id, el.value, el.getAttribute('aria-label'), ((el.labels && el.labels[0]) || el).textContent.slice(0, 80)].join('|')) h = (h * 33 ^ c.charCodeAt(0)) >>> 0; "
+            # and which controls/rows are active: switching a radio, tab, toggle or selected row leaves their count as it was
+            "+ 1000 * [...document.querySelectorAll('input:checked,[role=checkbox][aria-checked=\"true\"],[role=radio][aria-checked=\"true\"],[aria-selected=\"true\"],[aria-pressed=\"true\"],[aria-expanded=\"true\"],[aria-current]:not([aria-current=\"false\"]),[data-selected=\"true\"],[data-state=\"active\"],[data-state=\"selected\"],.selected,.is-selected,.active,.is-active')].slice(0, 80).reduce((all, el) => { "
+            "const r = el.getBoundingClientRect(); if (r.width < 1 || r.height < 1) return all; "
+            "const txt = String(((el.labels && el.labels[0]) || el).textContent || '').replace(/\\s+/g, ' ').trim(); "
+            "if (!el.matches('input,[aria-checked],[aria-selected],[aria-pressed],[aria-expanded],[aria-current]') && txt.length > 240) return all; "
+            "let h = 5381; "
+            "const sig = [el.tagName, el.name, el.id, el.value, el.getAttribute('aria-label'), txt.slice(0, 80).replace(/\\d+(:\\d\\d)+(?:\\.\\d+)?/g, '#')].join('|'); "
+            "for (const c of sig) h = (h * 33 ^ c.charCodeAt(0)) >>> 0; "
             "return (all + h) % 2147483647; }, 0)}))()",
             timeout=0.6,
         )
@@ -2325,12 +2330,25 @@ class CdpPageClient:
             .filter(({ r }) => r.width > 1 && r.height > 1).map(({ el, r }) => ({ name: scrub((el.innerText || '').replace(/\s+/g, ' ').trim()).slice(0, 40).trim(), dy: Math.round(r.top) }))
             .filter(({ name }) => name);
           const excerpt = scrub(((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').trim()).slice(0, 260);
+          const midEl = document.elementFromPoint(Math.floor(vw / 2), Math.floor(vh / 2));
+          const dlgEl = midEl && midEl.closest('dialog, [role="dialog"], [role="alertdialog"], [aria-modal="true"]');
+          let readonlyDialog = false;
+          if (dlgEl) {
+            const hasEdit = [...dlgEl.querySelectorAll('input:not([type=hidden]):not([type=button]):not([type=submit]):not([type=reset]), textarea, select, [contenteditable="true"], [role="checkbox"], [role="radio"], [role="switch"], [role="combobox"], [role="listbox"], [role="slider"], [role="spinbutton"], [role="textbox"]')]
+              .some((e) => e.getClientRects().length > 0 && !isOff(e));
+            const dlgBtns = [...dlgEl.querySelectorAll('button, input[type=button], input[type=submit], [role="button"], a[href]')]
+              .filter((e) => e.getClientRects().length > 0 && !isOff(e))
+              .map((e) => (textOf(e) || e.value || '').replace(/\s+/g, ' ').trim().toLowerCase());
+            const nonDismiss = dlgBtns.filter((t) => t && !/^(close|cancel|ok|okay|done|dismiss|back|got it|×|x|✕|✖|history|details|log|info|more info)$/.test(t));
+            readonlyDialog = !hasEdit && nonDismiss.length === 0;
+          }
           return {
             url: location.href,
             host: location.hostname.toLowerCase(),
             title: scrub(document.title || '').slice(0, 100),
             h1,
             excerpt,
+            readonlyDialog,
             vw, vh,
             dpr: window.devicePixelRatio || 1,
             chromeTop, chromeLeft,
@@ -2492,10 +2510,29 @@ class CdpPageClient:
           let box = t;
           for (let i = 0; i < 3 && box.parentElement && box.parentElement !== document.body; i++) box = box.parentElement;
           const one = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+          const item = t.closest('button, a, [role="tab"], [role="option"], [role="menuitem"], [role="row"], tr, li');
+          const isSel = (n) => Boolean(n && (
+            n.getAttribute('aria-selected') === 'true'
+            || n.getAttribute('aria-pressed') === 'true'
+            || (n.getAttribute('aria-current') && n.getAttribute('aria-current') !== 'false')
+            || n.getAttribute('data-selected') === 'true'
+            || n.getAttribute('data-state') === 'active'
+            || n.getAttribute('data-state') === 'selected'
+            || (n.classList && (n.classList.contains('selected') || n.classList.contains('is-selected') || n.classList.contains('active') || n.classList.contains('is-active')))
+          ));
+          const sel = Boolean(isSel(t) || (item && (item.textContent || '').length <= 200 && isSel(item)));
+          const chkEl = el && ((el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio'))
+            ? el
+            : (el.tagName === 'LABEL'
+              ? (el.control || el.querySelector('input[type="checkbox"], input[type="radio"]'))
+              : (['checkbox', 'radio', 'switch'].includes(el.getAttribute('role') || '') ? el : null)));
+          const chk = chkEl ? Boolean(chkEl.checked || chkEl.getAttribute('aria-checked') === 'true') : null;
           return {
             url: location.href, name: one(label).slice(0, 80),
             role: isPw(t) ? 'password' : (t.getAttribute('role') || t.tagName.toLowerCase()),
             near: one(box.innerText).slice(0, 400).replace(/\d+(:\d\d)+/g, '#'),  // running clocks are not a change
+            ...(sel ? { sel: true } : {}),
+            ...(chk !== null ? { chk } : {}),
             ...(el ? { dis: isOff(el), ...moneyFacts(el) } : {}),
           };
         })()""".replace("__PICK__", pick)
@@ -2934,19 +2971,28 @@ def _news(before: list[str], after: list[str]) -> str:
     if was == now:
         return ""
 
-    def only_in(lines: list[str], blanked: list[str], other: list[str]) -> dict[int, str]:
-        left, out = Counter(other), {}
+    if Counter(was) == Counter(now):
+        return "its lines are in another order"
+
+    def only_in(lines: list[str], blanked: list[str], other: list[str], skip: set[int]) -> dict[int, str]:
+        left = Counter(x for i, x in enumerate(other) if i not in skip)
+        out = {}
         for i, x in enumerate(blanked):
+            if i in skip:
+                continue
             if left[x] > 0:
                 left[x] -= 1
             else:  # scrubbed whole and below the line before it, whose label may be what tells that this is a secret
                 out[i] = _scrub_lines("\n".join(lines[max(0, i - 1):i + 1])).split("\n")[-1]
         return out
-    came, gone = only_in(after, now, was), only_in(before, was, now)
-    if len(came) == 1 and came.keys() == gone.keys():
-        i = next(iter(came))
-        o, n = _COUNTDOWN.fullmatch(gone[i].strip()), _COUNTDOWN.fullmatch(came[i].strip())
-        if o and n and o[2] == n[2] and (not n[2] or _COUNTS_TO.search(n[2])) and 0 < int(n[1]) < int(o[1]) <= int(n[1]) + 5:
+    # Match unchanged indices first when line count is stable so duplicate digits elsewhere (e.g. keypads, tables) never scramble countdown diffs
+    skip = {i for i in range(len(was)) if was[i] == now[i]} if len(was) == len(now) else set()
+    came, gone = only_in(after, now, was, skip), only_in(before, was, now, skip)
+    if 1 <= len(came) <= 2 and came.keys() == gone.keys():
+        def _is_tick(old_s: str, new_s: str) -> bool:
+            o, n = _COUNTDOWN.fullmatch(old_s.strip()), _COUNTDOWN.fullmatch(new_s.strip())
+            return bool(o and n and o[2] == n[2] and (not n[2] or _COUNTS_TO.search(n[2])) and 0 < int(n[1]) < int(o[1]) <= int(n[1]) + 5)
+        if all(_is_tick(gone[i], came[i]) for i in came):
             return ""  # a countdown ticking down (18 -> 17), bare or before what it is for; hitting 0 still wakes
     if came and len(came) <= 2 and came.keys() == gone.keys():
         return "; ".join(f'"{gone[i][:60]}" became "{n[:60]}"' for i, n in came.items())
@@ -2973,7 +3019,7 @@ def _loop_hint(moves: list[dict[str, Any]]) -> str:
         return (f"Repeated NO_CHANGE on '{last[1]['label']}': it may already be active or cannot be used that way. "
                 "Stop repeating it: inspect what is already on screen, try another control, or wait.")
     acts = [i for i, m in enumerate(moves) if not m["look"]]  # reading in between does not make it another round
-    for n in (2, 3):
+    for n in range(2, 16):
         if len(acts) < 2 * n:
             break
         one, two = ([moves[i] for i in acts[at:at + n]] for at in (-2 * n, len(acts) - n))
@@ -2981,9 +3027,28 @@ def _loop_hint(moves: list[dict[str, Any]]) -> str:
             continue
         scrolls = [a["moved"] and b["moved"] for a, b in zip(one, two)]
         paging = any(scrolls) and not all(scrolls)  # one of them scrolls on through the page, which is progress
-        if not paging and not any(m["noted"] for m in moves[acts[-2 * n]:]):
-            return (f"You are repeating the same sequence ({' -> '.join(repr(m['label']) for m in one)}) without progress. "
-                    "Stop repeating those controls and try a different section, tab, or action.")
+        note_slice = moves[acts[-n]:] if n >= 4 else moves[acts[-2 * n]:]
+        if not paging and not any(m["noted"] for m in note_slice):
+            if n <= 3:
+                return (f"You are repeating the same sequence ({' -> '.join(repr(m['label']) for m in one)}) without progress. "
+                        "Stop repeating those controls and try a different section, tab, or action.")
+            seq = " -> ".join(repr(m["label"]) for m in one[:5]) + (" -> ..." if len(one) > 5 else "")
+            return (f"You are repeating the same sequence ({n} steps: {seq}) without progress. "
+                    "Stop repeating those controls; inspect an unchecked view, tab, or menu, or finish.")
+    # Catch quasi-periodic macro-loops (revisiting the same small set of controls, including stray NO_CHANGE dead clicks, without new notes or edits)
+    if len(acts) >= 12:
+        recent = [moves[i] for i in acts[-6:]]
+        earlier = [moves[i] for i in acts[max(0, len(acts) - 16):-6]]
+        earlier_sigs = {m["sig"] for m in earlier}
+        revisited = [m for m in recent if m["sig"] in earlier_sigs]
+        non_progress = sum(1 for m in recent if m["sig"] in earlier_sigs or m["stuck"])
+        if (non_progress >= 5 and len({m["sig"] for m in revisited}) >= 2
+                and not all(m["moved"] for m in recent)
+                and not any(m["noted"] for m in moves[acts[-8]:])
+                and not any(m.get("edit") for m in moves[acts[-10]:])):
+            labels = list(dict.fromkeys(m["label"] for m in revisited))[:5]
+            return (f"You have been cycling among the same controls ({', '.join(repr(l) for l in labels)}) without new progress. "
+                    "Stop revisiting them; inspect an unchecked view, tab, or menu, or finish.")
     return ""
 
 
@@ -3156,6 +3221,8 @@ def _live_prompt(goal: str, step: int, max_steps: int, page: dict[str, Any], ste
              f"Page: {page.get('title') or ''} | URL: {str(page.get('url') or '')[:300]} | scrolled {page.get('scrollY') or 0} of {page.get('maxScrollY') or 0}"]
     if page.get("h1"):
         lines.append(f"H1: {page['h1']}")
+    if page.get("readonlyDialog"):
+        lines.append("Dialog in front is read-only (no inputs or edit controls here — close it to make changes elsewhere).")
     if step == 1 and page.get("excerpt"):
         lines.append(f"Text: {str(page['excerpt'])[:220]}")
     if len(tabs) > 1:
@@ -3526,7 +3593,7 @@ def run_live_cdp_goal(
         brief: another action follows, and looks for itself whether the page is still as it was."""
         end, last, at, still, moved = time.monotonic() + longest, None, None, 0, before is None
         latest = end + FILL_S
-        stop.wait(0.03 if brief else 0.08)
+        stop.wait(0.02 if brief else 0.04)
         while time.monotonic() < end and not stop.is_set():
             now = cdp.load_state()
             if now and before and not moved and change(before, fields=fields):
@@ -3540,7 +3607,7 @@ def run_live_cdp_goal(
             if moved and still >= (1 if brief else 2):
                 return
             last, at = now, y
-            stop.wait(0.02 if brief else 0.05)
+            stop.wait(0.02 if brief else 0.03)
 
     def pace(since: float) -> None:
         while step_delay_fn is not None and not stop.is_set():
@@ -3851,8 +3918,10 @@ def run_live_cdp_goal(
         now = (loc or {}) if kind == "scroll_click" or el_id else els[-1] if els and els[-1] is not near else {}
         on_near = near and all(abs(float(near[c]) - at) <= max(12.0, float(near.get(size) or 0) / 2) for c, at, size in (("x", x, "w"), ("y", y, "h")))
         dis = bool(now["dis"] if "dis" in now else on_near and near.get("dis"))
+        sel = bool(now.get("sel"))
+        chk = now.get("chk") if isinstance(now.get("chk"), bool) else None
         name = scrub_secrets((els[-1] if els else {}).get("name") or (near or {}).get("name"))  # told and compared; els keep the real one for the safety check
-        return {"els": els, "enter": enter, "loc": loc, "near": near, "name": name, "x": x, "y": y, "id": el_id, "picks": picks, "dis": dis}
+        return {"els": els, "enter": enter, "loc": loc, "near": near, "name": name, "x": x, "y": y, "id": el_id, "picks": picks, "dis": dis, "sel": sel, "chk": chk}
 
     def scroll_to(el_id: int, loc: dict[str, Any] | None) -> dict[str, Any] | None:
         """Bring an offscreen control into view and wait until it stands still."""
@@ -4026,7 +4095,8 @@ def run_live_cdp_goal(
             go_on()
             now = watch()
             said = news(base, now) if base and now else ""
-            base = base or now
+            if not said and now is not None:
+                base = now  # advance baseline smoothly across ticking clocks/countdowns while still waking on 0 or real changes
         took = time.monotonic() - began
         if said:
             return f"waited {took:.1f}s \u2014 page changed: {said[:200]}", True
@@ -4313,10 +4383,14 @@ def run_live_cdp_goal(
                     arrived = (here, time.monotonic())
                 seen_text, seen_fields = _quiet(cdp.page_text), fields_now()
                 seen_watch = watch() if seen_text is None and callable(getattr(cdp, "watch_state", None)) else None
-                if steps and diff is not None and diff >= 2.0 and steps[-1][1].endswith(" -> NO_CHANGE"):  # a map or canvas: only the picture shows it
-                    steps[-1][1] = steps[-1][1].removesuffix(" -> NO_CHANGE") + " changed: the picture"
-                    if moves:
-                        moves[-1]["stuck"] = False
+                if page.get("readonlyDialog") and steps and "read-only dialog" not in steps[-1][1]:
+                    steps[-1][1] += "; opened a read-only dialog (no inputs or edit controls)"
+                for _no_chg_sfx in (" -> NO_CHANGE (already active/selected)", " -> NO_CHANGE"):
+                    if steps and diff is not None and diff >= 2.0 and steps[-1][1].endswith(_no_chg_sfx):  # a map or canvas: only the picture shows it
+                        steps[-1][1] = steps[-1][1].removesuffix(_no_chg_sfx) + " changed: the picture"
+                        if moves:
+                            moves[-1]["stuck"] = False
+                        break
                 if missed is not None and (diff is not None and diff >= 0.5 or change(missed["before"])):
                     count(missed)  # it did work, only slowly
                     missed = None
@@ -4628,9 +4702,23 @@ def run_live_cdp_goal(
                         settle(before, SLOW_EFFECT_S if step_count > 0 else LINK_WAIT_S if leads_away else EFFECT_S, fields=not leads_away, brief=nth < len(todo))
                         new_tab = kind not in ("back", "navigate", "switch_tab") and follow_own_tab()
                         told = "" if new_tab else change(before, t.get("chose", ""))
+                        chk_after = None
+                        if not new_tab and kind in ("click", "scroll_click") and t.get("chk") is not None:
+                            after_t = _quiet(lambda: cdp.action_target(t["x"], t["y"], t["id"] or None)) or {}
+                            if isinstance(after_t.get("chk"), bool):
+                                chk_after = after_t["chk"]
+                                if chk_after != t["chk"]:
+                                    state_txt = "now checked" if chk_after else "now unchecked"
+                                    told = state_txt if (not told or told == "a selection changed") else f"{state_txt}; {told}"
                         only_fields = bool(reading and told) and kind != "switch_tab" and not change(before, fields=False)  # the text that was read still stands
                         changed = new_tab or bool(told) or kind == "switch_tab"
-                        outcome += "; that opened a new tab, and you are in it now" if new_tab else "" if changed else " -> NO_CHANGE"
+                        if chk_after is not None and chk_after == t.get("chk"):
+                            no_chg = f" -> NO_CHANGE (already {'checked' if chk_after else 'unchecked'})"
+                        elif kind in ("click", "scroll_click") and t.get("sel"):
+                            no_chg = " -> NO_CHANGE (already active/selected)"
+                        else:
+                            no_chg = " -> NO_CHANGE"
+                        outcome += "; that opened a new tab, and you are in it now" if new_tab else "" if changed else no_chg
                         scrolls.clear()
                         scrolls_refused = 0 if changed else scrolls_refused
                         if changed:
@@ -4650,8 +4738,14 @@ def run_live_cdp_goal(
                         label = {"scroll": f"scroll {a.get('direction')}" + (f" in {a['to']}" if a.get("to") else ""), "key": f"key {a.get('combo') or 'Return'}",
                                  "navigate": str(a.get("url") or ""), "switch_tab": f"tab {a.get('tab')}"}.get(kind) or t["name"] or (
                             kind.replace("_", " ") + (f" at {round(float(a['x']) * 1000 / vw)},{round(float(a['y']) * 1000 / vh)}" if t["x"] is not None else ""))
+                        is_edit = kind in ("click_type", "type", "select") or (
+                            kind in ("click", "scroll_click") and changed and any(
+                                str((el or {}).get("role") or "") in ("chk_on", "chk_off", "checkbox", "radio", "switch")
+                                for el in t["els"]
+                            )
+                        )
                         moves.append({"sig": (move, a.get("to"), a.get("url"), a.get("tab"), spot), "label": scrub_secrets(label)[:60], "stuck": "NO_CHANGE" in outcome,
-                                      "moved": kind == "scroll" and changed, "look": kind in ("read_text", "zoom"), "noted": noted})
+                                      "moved": kind == "scroll" and changed, "look": kind in ("read_text", "zoom"), "noted": noted, "edit": is_edit})
                         del moves[:-MOVES_KEPT]
                     if nth == 1:
                         if text_only:

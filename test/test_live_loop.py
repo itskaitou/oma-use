@@ -58,6 +58,24 @@ H.PAGES.update({
                "<button id=t2 style='position:absolute;top:0;left:120px;width:90px;height:40px' onclick='n++;s.textContent=\"Two\"'>Tab two</button><p id=s style='position:absolute;top:380px'>One</p>"
                "<div class=p id=chat style='left:0' aria-label='Chat messages'><div>hello</div></div><div class=p id=people style='left:400px' aria-label='People here'><div>Ann</div></div>"
                "<h2 style='position:absolute;top:2000px'>Reviews</h2><script>var n=0</script>",
+    "/countdown-pad": "<title>Pad</title><style>body{margin:0}</style><div id=cd>12</div><p id=s>Arming</p>"
+                      "<div><button>1</button><button>2</button><button>3</button><button>4</button><button>5</button><button>6</button><button>7</button><button>8</button><button>9</button><button>0</button></div>"
+                      "<script>var t=12;setInterval(()=>{if(t>1){t--;cd.textContent=String(t)}},180);var go=(what)=>setTimeout(what,600)</script>",
+    "/selectable-rows": "<title>List</title><style>body{margin:0} tr{height:40px} tr.selected{background:#def} button.active{font-weight:bold}</style>"
+                        "<span id=clk class=active style='display:inline-block'>00:10.00</span>"
+                        "<button id=tab1 class=active aria-selected=true style='position:absolute;top:40px;left:20px;width:100px;height:36px'>Active Tab</button>"
+                        "<table style='position:absolute;top:100px;left:20px;width:300px'>"
+                        "<tr id=r1 class=selected onclick='pick(this)'><td>Row alpha</td></tr>"
+                        "<tr id=r2 onclick='pick(this)'><td>Row beta</td></tr></table>"
+                        "<button id=dead style='position:absolute;top:220px;left:20px;width:100px;height:36px'>Dead</button>"
+                        "<label style='position:absolute;top:270px;left:20px;width:140px;height:30px'><input id=cb type=checkbox> Bypass</label>"
+                        "<script>var c=10;setInterval(()=>{c++;clk.textContent='00:'+String(c%60).padStart(2,'0')+'.00'},60);"
+                        "function pick(el){document.querySelectorAll('tr').forEach(r=>r.classList.remove('selected'));el.classList.add('selected');}</script>",
+    "/readonly-modal": "<title>Modals</title><style>body{margin:0} [role=dialog]{position:fixed;inset:40px;background:#fff;border:1px solid #333;padding:20px;z-index:10}</style>"
+                       "<button id=openro style='position:absolute;top:20px;left:20px;width:140px;height:36px' onclick=\"ro.hidden=false\">Open info</button>"
+                       "<button id=opened style='position:absolute;top:20px;left:180px;width:140px;height:36px' onclick=\"ed.hidden=false\">Open edit</button>"
+                       "<div id=ro role=dialog aria-modal=true hidden><h2>Details</h2><p>Status: Open</p><button onclick='ro.hidden=true'>Close</button><button>History</button></div>"
+                       "<div id=ed role=dialog aria-modal=true hidden><h2>Settings</h2><label><input type=checkbox> Bypass</label><button onclick='ed.hidden=true'>Save</button><button onclick='ed.hidden=true'>Close</button></div>",
 })
 
 
@@ -310,6 +328,11 @@ class Changes(unittest.TestCase):
             self.assertEqual(L._news(["Title", a], ["Title", b]), "", (a, b))
         self.assertEqual(L._news(["Hours", "4", "Seconds", "59"], ["Hours", "3", "Seconds", "0"]), "")
         self.assertEqual(L._news(["\0picture1"], ["\0picture2"]), "")
+        # A countdown ticking beside a numeric keypad (1..9) must not scramble against duplicate digits
+        pad = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"]
+        for before_n, after_n in (("9", "8"), ("8", "7"), ("2", "1")):
+            self.assertEqual(L._news(["Arming", before_n, *pad], ["Arming", after_n, *pad]), "", (before_n, after_n))
+        self.assertEqual(L._news(["Arming", "1", *pad], ["Arming", "0", *pad]), '"1" became "0"')
 
     def test_everything_else_is(self):
         for a, b in (("Price $63,120", "Price $63,121"), ("3 messages", "4 messages"), ("Status: pending 10:01", "Status: ready 10:02"), ("Load 45%", "Load 46%"), ("0:01", "0:00"),
@@ -349,12 +372,27 @@ class Changes(unittest.TestCase):
                            # looking in between hides no round
                            (("A", "B", "R?", "A", "B"), "('A' -> 'B')"), (("A", "R?", "B", "Z?", "A", "R?", "B", "R?"), "('A' -> 'B')"), (("A", "B", "R?n", "A", "B"), ""),
                            (("A", "R?", "A", "R?", "A", "R?"), ""),
-                           # three in turns
-                           (("A", "B", "C", "A", "B", "C"), "('A' -> 'B' -> 'C')"), (("X", "A", "B", "R?", "C", "A", "R?", "B", "C"), "('A' -> 'B' -> 'C')"),
-                           (("A", "B", "C", "A", "B"), ""), (("A", "B", "C", "A", "B", "D"), ""), (("A", "A", "B", "A", "A", "B"), "('A' -> 'A' -> 'B')"),
-                           (("A",) * 6, ""), (("A>", "B", "C", "A>", "B", "C"), ""), (("A", "B", "Cn", "A", "B", "C"), ""), (("A", "B", "C", "A", "B", "C", "D"), "")):
+            # three in turns
+            (("A", "B", "C", "A", "B", "C"), "('A' -> 'B' -> 'C')"), (("X", "A", "B", "R?", "C", "A", "R?", "B", "C"), "('A' -> 'B' -> 'C')"),
+            (("A", "B", "C", "A", "B"), ""), (("A", "B", "C", "A", "B", "D"), ""), (("A", "A", "B", "A", "A", "B"), "('A' -> 'A' -> 'B')"),
+            (("A",) * 6, ""), (("A>", "B", "C", "A>", "B", "C"), ""), (("A", "B", "Cn", "A", "B", "C"), ""), (("A", "B", "C", "A", "B", "C", "D"), ""),
+            # macro-loops (4..15 steps, exact and quasi-periodic cycling)
+            (("A", "B", "C", "D", "A", "B", "C", "D"), "4 steps:"),
+            (("A", "Bn", "C", "D", "A", "B", "C", "D"), "4 steps:"),  # note in round 1 does not excuse repeating all 4 steps in round 2 with no new note
+            (("A", "B", "C", "D", "E", "F", "G", "H", "A", "B", "C", "D", "E", "F", "G", "H"), "8 steps:"),
+            (("A", "B", "C", "D", "E", "A", "B", "C", "B", "A", "C", "D", "A", "B"), "cycling among the same controls"),
+            (("A", "B", "C", "D", "E", "A", "B", "X!", "A", "B", "Y!", "A"), "cycling among the same controls"),
+            # legitimate non-looping workflows: new items, single repeated Next, or recent notes
+            (("A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N"), ""),
+            (("A",) * 16, ""),
+            (("A", "B", "C", "D", "E", "A", "B", "Cn", "B", "A", "C", "D", "A", "B"), ""),
+        ):
             got = L._loop_hint(moves(*what))
             self.assertTrue(want in got if want else not got, (what, got))
+        # edits suppress fuzzy macro-loop detection
+        edited = [{"sig": w, "label": w, "stuck": False, "moved": False, "look": False, "noted": False, "edit": i == 7}
+                  for i, w in enumerate(("A", "B", "C", "D", "E", "A", "B", "C", "B", "A", "C", "D", "A", "B"))]
+        self.assertEqual(L._loop_hint(edited), "")
 
 
 class Waiting(H.Browser):
@@ -422,6 +460,16 @@ class Waiting(H.Browser):
         said, res = self.waited("pin.value='4821';s.textContent='You typed 4821'", seconds=10, path="/keypad")
         self.assertIn("a password or payment field came up or was filled in", said)
         self.assertNotIn("4821", said + json.dumps(res))
+
+    def test_countdown_beside_keypad_sleeps_smoothly_and_wakes_on_real_change(self):
+        # 12 -> 11 -> ... -> 2 across ~1.8s (>5 ticks total) beside keypad digits 1..9 must not wake early
+        said, res = self.waited(seconds=1.6, path="/countdown-pad")
+        self.assertRegex(said, r"^waited 1\.\ds \(no change yet\)$", said)
+        self.assertFalse(res["steps"][0]["result"]["changed"])
+        # Real status change wakes immediately even while countdown ticks
+        said2, res2 = self.waited("s.textContent='Disarmed'", seconds=5, path="/countdown-pad")
+        self.assertIn('"Arming" became "Disarmed"', said2)
+        self.assertTrue(res2["steps"][0]["result"]["changed"])
 
     def test_a_page_that_can_not_be_compared_is_waited_out(self):
         with mock.patch.object(L.CdpPageClient, "watch_state", side_effect=RuntimeError("no")), mock.patch.object(L.CdpPageClient, "page_text", return_value=None):
@@ -535,6 +583,34 @@ class Loops(H.Browser):
         self.go("draw", click(160), DONE, path="/tall")
         res, vlm = self.go("draw", click(160), lambda p: self.js("m.getContext('2d').clearRect(0,0,700,300)") or click(160), DONE, path="/tall")
         self.assertNotIn("Repeated NO_CHANGE", vlm.prompts[-1])
+
+    def test_selection_change_and_already_active_feedback(self):
+        later = lambda act: (lambda _: time.sleep(0.15) or act)
+        click_tab = later({"action": "click", "x": 60, "y": 58, "why": "active tab"})
+        click_row2 = later({"action": "click", "x": 80, "y": 160, "why": "select row 2"})
+        click_dead = later({"action": "click", "x": 60, "y": 238, "why": "dead"})
+        click_cb = later({"action": "click", "x": 40, "y": 282, "why": "toggle checkbox"})
+        res, vlm = self.go("select row", click_tab, click_row2, click_dead, click_cb, click_cb, DONE, path="/selectable-rows")
+        self.assertEqual(res["status"], "done", res)
+        self.assertIn("-> NO_CHANGE (already active/selected)", vlm.prompts[1])
+        self.assertIn("changed: a selection changed", vlm.prompts[2])
+        self.assertNotIn("NO_CHANGE", vlm.prompts[2].split("PrevResult: ")[1].split("\n")[0])
+        self.assertTrue(vlm.prompts[3].split("PrevResult: ")[1].split("\n")[0].endswith("clicked Dead -> NO_CHANGE"))
+        self.assertIn("changed: now checked", vlm.prompts[4])
+        self.assertIn("changed: now unchecked", vlm.prompts[5])
+
+    def test_readonly_modal_is_flagged_while_editable_modal_is_not(self):
+        open_ro = {"action": "click", "x": 80, "y": 38, "why": "open info"}
+        close_ro = {"action": "click", "x": 90, "y": 150, "why": "close"}
+        open_ed = {"action": "click", "x": 240, "y": 38, "why": "open edit"}
+        res, vlm = self.go("inspect modals", open_ro, lambda p: {"action": "click", "x": next(i["x"] for i in self.cdp.page_map()["visible"] if i["name"] == "Close"),
+                                                                  "y": next(i["y"] for i in self.cdp.page_map()["visible"] if i["name"] == "Close"), "why": "close"},
+                           open_ed, DONE, path="/readonly-modal")
+        self.assertEqual(res["status"], "done", res)
+        self.assertIn("Dialog in front is read-only", vlm.prompts[1])
+        self.assertIn("opened a read-only dialog (no inputs or edit controls)", vlm.prompts[2])
+        self.assertNotIn("Dialog in front is read-only", vlm.prompts[2])
+        self.assertNotIn("Dialog in front is read-only", vlm.prompts[3])
 
 
 class Panels(H.Browser):
