@@ -40,6 +40,19 @@ H.PAGES.update({
              "<button id=slot disabled>Book slot</button><input id=f aria-label=Quantity value=1>"
              "<script>var i=10;setInterval(()=>{i++;c.textContent=`12:00:${i%60} PM`;e.textContent=`Up ${i}.5s, seen ${i} seconds ago`;b.textContent=i%60},60);"
              "var go=(what)=>setTimeout(what,700)</script>",
+    # a panel with a PIN box in it, empty until something is typed; go(what) as above
+    "/keypad": "<title>Control panel</title><p id=s>Status: pending</p><button id=slot disabled>Book slot</button><input id=pin type=password aria-label=PIN>"
+               "<script>var go=(what)=>setTimeout(what,700)</script>",
+    "/off": f"<title>Off</title><script>var n=0</script><button id=save disabled style='{BOX};top:20px' onclick='n++'>Save</button>"
+            f"<button id=aria aria-disabled=true style='{BOX};top:80px' onclick='n++'>Archive</button>"
+            f"<label style='{BOX};top:140px'><input type=checkbox id=box checked disabled> Alerts</label>"
+            f"<div style='{BOX};top:200px'><button disabled style='width:260px;height:40px;pointer-events:none' onclick='n++'>Copy</button></div>"
+            f"<fieldset disabled style='{BOX};top:260px;margin:0;padding:0;border:0'><button style='width:260px;height:40px' onclick='n++'>Next</button></fieldset>"
+            f"<button style='{BOX};top:320px' onclick='n++'>Works</button>"
+            f"<button disabled style='{BOX};top:380px' onclick='n++'>Add</button><button style='{BOX};top:440px' onclick='n++'>Add</button>"
+            f"<select id=size disabled aria-label=Size style='{BOX};top:500px'><option>Small</select>"
+            f"<div style='position:absolute;left:400px;top:20px'><input type=checkbox disabled aria-label=Ghost style='width:20px;height:20px;pointer-events:none'></div>"
+            "<div style='height:3000px'></div><button disabled onclick='n++'>Far save</button>",
     "/panels": "<title>Panels</title><style>body{margin:0;height:3000px} .p{position:absolute;top:60px;width:300px;height:180px;overflow:auto} .p div{height:1500px}</style>"
                "<button id=t1 style='position:absolute;top:0;left:20px;width:90px;height:40px' onclick='n++;s.textContent=\"One\"'>Tab one</button>"
                "<button id=t2 style='position:absolute;top:0;left:120px;width:90px;height:40px' onclick='n++;s.textContent=\"Two\"'>Tab two</button><p id=s style='position:absolute;top:380px'>One</p>"
@@ -323,8 +336,15 @@ class Changes(unittest.TestCase):
         def moves(*what):
             return [{"sig": w[0], "label": w[0], "stuck": "!" in w, "moved": ">" in w, "look": "?" in w, "noted": "n" in w[1:]} for w in what]
         for what, want in ((("A!", "A!"), "Repeated NO_CHANGE on 'A'"), (("B", "A!", "A!"), "Repeated"), (("A!",), ""), (("A!", "A"), ""), (("A!", "B!"), ""), (("A!", "A!", "B"), ""),
-                           (("A", "B", "A", "B"), "alternating between 'A' and 'B'"), (("A", "B", "A"), ""), (("A", "A", "A", "A"), ""), (("A", "B", "C", "B"), ""),
-                           (("A>", "B", "A>", "B"), ""), (("A", "B!", "A", "B!"), "alternating"), (("A>", "B?", "A>", "B?"), ""), (("A", "Bn", "A", "B"), "")):
+                           (("A", "B", "A", "B"), "the same sequence ('A' -> 'B') without"), (("A", "B", "A"), ""), (("A", "A", "A", "A"), ""), (("A", "B", "C", "B"), ""),
+                           (("A>", "B", "A>", "B"), ""), (("A", "B!", "A", "B!"), "same sequence"), (("A>", "B?", "A>", "B?"), ""), (("A", "Bn", "A", "B"), ""),
+                           # looking in between hides no round
+                           (("A", "B", "R?", "A", "B"), "('A' -> 'B')"), (("A", "R?", "B", "Z?", "A", "R?", "B", "R?"), "('A' -> 'B')"), (("A", "B", "R?n", "A", "B"), ""),
+                           (("A", "R?", "A", "R?", "A", "R?"), ""),
+                           # three in turns
+                           (("A", "B", "C", "A", "B", "C"), "('A' -> 'B' -> 'C')"), (("X", "A", "B", "R?", "C", "A", "R?", "B", "C"), "('A' -> 'B' -> 'C')"),
+                           (("A", "B", "C", "A", "B"), ""), (("A", "B", "C", "A", "B", "D"), ""), (("A", "A", "B", "A", "A", "B"), "('A' -> 'A' -> 'B')"),
+                           (("A",) * 6, ""), (("A>", "B", "C", "A>", "B", "C"), ""), (("A", "B", "Cn", "A", "B", "C"), ""), (("A", "B", "C", "A", "B", "C", "D"), "")):
             got = L._loop_hint(moves(*what))
             self.assertTrue(want in got if want else not got, (what, got))
 
@@ -361,6 +381,40 @@ class Waiting(H.Browser):
         res, vlm = self.go("tell me when it is ready", late, DONE, path="/live-feed")
         self.assertRegex(vlm.prompts[1], r'waited 0\.\ds \u2014 page changed: "Status: pending" became "Status: ready"')
 
+    def test_an_empty_pin_box_does_not_make_it_blind(self):
+        for happens, want in (("s.textContent='Status: ready'", '"Status: pending" became "Status: ready"'), ("slot.disabled=false", '"Book slot [off]" became "Book slot [ready]"'),
+                              ("s.textContent='Password: hunter2'", 'became "<secret>"')):
+            said, res = self.waited(happens, seconds=10, path="/keypad")
+            self.assertRegex(said, r"^waited [01]\.\ds \u2014 page changed: ", happens)
+            self.assertIn(want, said)
+            self.assertNotIn("hunter2", said)
+
+    def test_beside_an_empty_pin_box_what_came_while_thinking_is_told_too(self):
+        def late(prompt):
+            self.js("s.textContent = 'Status: ready'")
+            return {"action": "wait", "seconds": 5}
+        res, vlm = self.go("tell me when it is ready", late, DONE, path="/keypad")
+        self.assertRegex(vlm.prompts[1], r'waited 0\.\ds \u2014 page changed: "Status: pending" became "Status: ready"')
+
+    def test_a_filled_pin_box_or_a_login_page_is_not_compared(self):
+        def wait(prompt):
+            self.js("go(()=>{s.textContent='You typed 4821'})")
+            return {"action": "wait", "seconds": 1.5}
+        for path, value in (("/keypad", "4821"), ("/keypad#login", "")):
+            self.open("/")
+            self.open(path)
+            self.js(f"pin.value = {value!r}")
+            self.assertIsNone(self.cdp.watch_state()["text"], path)
+            res, vlm = self.go("tell me when it is ready", wait, DONE, path="")
+            self.assertRegex(vlm.prompts[1].split("PrevResult: ")[1].split("\n")[0], r"^waited 1\.\ds$", path)
+            self.assertNotIn("4821", json.dumps(res) + vlm.prompts[1].split("PrevResult: ")[1].split("\n")[0])
+            self.assertFalse(res["steps"][0]["result"]["changed"])
+
+    def test_a_pin_typed_during_a_wait_is_never_told(self):
+        said, res = self.waited("pin.value='4821';s.textContent='You typed 4821'", seconds=10, path="/keypad")
+        self.assertIn("a password or payment field came up or was filled in", said)
+        self.assertNotIn("4821", said + json.dumps(res))
+
     def test_a_page_that_can_not_be_compared_is_waited_out(self):
         with mock.patch.object(L.CdpPageClient, "watch_state", side_effect=RuntimeError("no")), mock.patch.object(L.CdpPageClient, "page_text", return_value=None):
             said, _ = self.waited("s.textContent='Status: ready'", seconds=1)
@@ -378,7 +432,7 @@ class Waiting(H.Browser):
     def test_watching_for_long_is_not_being_stuck(self):
         res, vlm = self.go("wait for it", *[{"action": "wait", "seconds": 0.5}] * 13, DONE, path="/live-feed", max_steps=16)
         self.assertEqual((res["status"], len(vlm.prompts)), ("done", 14))
-        for hint in ("SCROLLING IS OFF", "Repeated NO_CHANGE", "alternating"):
+        for hint in ("SCROLLING IS OFF", "Repeated NO_CHANGE", "same sequence"):
             self.assertNotIn(hint, "".join(vlm.prompts))
 
     def test_news_allows_scrolling_again(self):
@@ -389,6 +443,58 @@ class Waiting(H.Browser):
         res, vlm = self.go("find it", *[scroll("down")] * n, news, scroll("down"), DONE, path="/long", max_steps=20)
         self.assertEqual(["SCROLLING IS OFF" in p for p in vlm.prompts[n:]], [True, False, False])
         self.assertTrue(res["steps"][n + 1]["result"]["changed"])
+
+
+class SwitchedOff(H.Browser):
+    """Controls that are disabled are listed as that, and a click on one is not sent."""
+
+    def test_they_are_listed_as_disabled(self):
+        self.open("/off")
+        page = self.cdp.page_map()
+        dis = {(i["name"], bool(i.get("dis"))) for i in page["visible"]}
+        self.assertEqual(dis, {("Save", True), ("Archive", True), ("Alerts", True), ("Copy", True), ("Next", True), ("Works", False), ("Add", True), ("Add", False), ("Size", True), ("Ghost", True)})
+        self.assertEqual(page["twins"], ["Add"])  # the one that works is not hidden by the one that does not
+        ui = L._live_prompt("g", 1, 5, page, [], [], [])
+        for want in ("| [disabled]Save(", "[disabled]Archive(", "[chk:on,disabled]Alerts(", "[disabled]Copy(", "[disabled]Next(", "| Works(", "[in,disabled]Size(", "[chk:off,disabled]Ghost(", "][disabled]Far save"):
+            self.assertIn(want, ui)
+
+    def test_how_each_kind_is_written(self):
+        for it, want in (({"role": "btn"}, "Save("), ({"role": "btn", "dis": True}, "[disabled]Save("), ({"role": "chk_on", "dis": True}, "[chk:on,disabled]Save("),
+                         ({"role": "input", "list": True, "id": 7, "dis": True}, "[7][list,disabled]Save("), ({"role": "input", "temporal": "time", "dis": True}, "[time:HH:MM,disabled]Save(")):
+            page = {"vw": 1000, "vh": 1000, "visible": [{"name": "Save", "x": 739, "y": 882, **it}]}
+            self.assertIn(f"UI: {want}739,882)", L._live_prompt("g", 1, 5, page, [], [], []))
+
+    def test_a_click_on_one_says_so_at_once(self):
+        for y, name in ((40, "Save"), (100, "Archive"), (160, "Alerts"), (220, "Copy"), (280, "Next")):
+            with mock.patch.object(L.CdpPageClient, "dispatch_click") as sent:
+                res, vlm = self.go("save it", click(y), DONE, path="/off")
+            self.assertIn(f"PrevResult: NO_CHANGE ({name!r} is disabled \u2014 changes may already be saved or a prerequisite is not met)", vlm.prompts[1])
+            self.assertEqual((res["status"], res["steps"][0]["result"]["changed"], sent.call_count), ("done", False, 0), name)
+
+    def test_one_below_the_picture_too(self):
+        def far(prompt):
+            return {"action": "scroll_click", "id": next(i["id"] for i in self.cdp.page_map()["offscreen"] if i["name"] == "Far save")}
+        res, vlm = self.go("save it", far, DONE, path="/off")
+        self.assertIn("NO_CHANGE ('Far save' is disabled", vlm.prompts[1])
+
+    def test_what_it_is_now_counts_not_what_was_listed(self):
+        def on(prompt):
+            self.js("save.disabled = false")
+            return click(40)
+        self.go("save it", on, DONE, path="/off")
+        self.assertEqual(self.js("n"), 1)
+
+        def off(prompt):
+            self.js("save.disabled = true")
+            return click(40)
+        self.open("/off")
+        self.js("save.disabled = false")
+        res, vlm = self.go("save it", off, DONE, path="")
+        self.assertIn("NO_CHANGE ('Save' is disabled", vlm.prompts[1])
+
+    def test_a_click_on_one_that_works_goes_through(self):
+        self.go("press", click(340), click(460), DONE, path="/off")
+        self.assertEqual(self.js("n"), 2)
 
 
 class Loops(H.Browser):
@@ -402,7 +508,20 @@ class Loops(H.Browser):
     def test_two_controls_in_turns(self):
         res, vlm = self.go("find it", self.TWO, self.ONE, self.TWO, self.ONE, DONE, path="/panels")
         self.assertEqual((res["status"], self.js("n")), ("done", 4), res)
-        self.assertEqual(["alternating between 'Tab two' and 'Tab one'" in p for p in vlm.prompts], [False] * 4 + [True])
+        self.assertEqual(["the same sequence ('Tab two' -> 'Tab one')" in p for p in vlm.prompts], [False] * 4 + [True])
+
+    def test_reading_and_waiting_in_between_hide_no_round(self):
+        read, wait = {"action": "read_text"}, {"action": "wait", "seconds": 0.5}
+        res, vlm = self.go("find it", self.TWO, self.ONE, read, wait, self.TWO, self.ONE, DONE, path="/panels")
+        self.assertEqual((res["status"], self.js("n")), ("done", 4), res)
+        self.assertEqual(["the same sequence ('Tab two' -> 'Tab one')" in p for p in vlm.prompts], [False] * 6 + [True])
+
+    def test_three_controls_in_turns_are_told_and_carried_out(self):
+        top = {"action": "key", "combo": "Escape"}
+        acts = [self.TWO, self.ONE, top]
+        res, vlm = self.go("find it", *acts, *acts, *acts, DONE, path="/panels", max_steps=12)
+        self.assertEqual((res["status"], self.js("n")), ("done", 6), res)  # advice only: the run goes on
+        self.assertEqual(["the same sequence ('Tab two' -> 'Tab one' -> 'key Escape')" in p for p in vlm.prompts[:7]], [False] * 6 + [True])
 
     def test_an_effect_only_the_picture_shows_is_one(self):
         self.go("draw", click(160), DONE, path="/tall")

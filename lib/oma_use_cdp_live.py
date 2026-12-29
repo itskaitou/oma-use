@@ -102,6 +102,8 @@ Rules:
 - If something you tried did not help, or the click hit another control than you meant, try something different.
 - When the goal depends on something that has not happened yet (a status change, alert, countdown, incoming message, price or metric reaching a value, a slot opening), use wait with 3 to 10 seconds to watch the page: it ends early when something changes. Do not click unrelated controls, scroll a panel that is at its edge, or give up with cannot instead.
 - When a click or scroll says NO_CHANGE twice in a row (say, a tab that is already active, or the end of a live feed), stop repeating it: look at what is already shown, try a different control, or wait.
+- Controls tagged [disabled] cannot be clicked: stop trying to click them. A disabled Save button, for example, usually means the changes are already saved or a required field is missing.
+- On time-sensitive goals, verify the exact condition asked for (say, a last or current value and not a quote, or open and not closed) before acting. When a required cleanup or follow-up action is visible, carry it out immediately, before re-checking history or extra tabs.
 - If the goal cannot be done here (no such control, no result, a date in the past), use cannot and say why. Never press something else instead.
 - Never answer a "prove you are human" check."""
 
@@ -153,6 +155,7 @@ ZOOM_W, ZOOM_H = 480, 300  # the part of the page a zoom shows, in page pixels
 SCROLLS_MAX = 8  # single scrolls in a row before the loop stops carrying them out
 SCROLLS_REFUSED_END = 3  # and after this many more tries only something else than scrolling is carried out, and it has to work
 STUCK = "Scrolled this page without finding it, so I stopped"
+MOVES_KEPT = 12  # latest actions looked through for a sequence that repeats: twice three, each with a look after it
 NEW_TAB_S = 4.0  # for a tab our own click opened to show its page
 NOT_DONE_MAX = 2  # how often a "done" that lacks what was asked for is sent back
 FILLING_S = 5.0  # a page that arrived this recently may still be filling in when the model says done
@@ -1184,6 +1187,10 @@ _SECRET_FIELDS_JS = r"""
     walk(document, 0, 0);
     return out;
   };
+  // Whether the page's text may repeat a secret: something stands in such a field. A frame's text is not in the page's own, and what a list offers is none.
+  const holdsSecret = (fields) => fields.some((f) => !f.frame && f.el.tagName !== 'SELECT' && !!String(f.el.value || '').trim());
+  // Switched off, by itself, by the fieldset around it or for screen readers only
+  const isOff = (el) => el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true' || (el.tagName === 'LABEL' && !!el.control && isOff(el.control));
   // What kind of field it is, never its value: for the recording's log
   const secretWhy = (f) => f.frame ? 'frame ' + (() => { try { return new URL(f.el.src).hostname; } catch (e) { return ''; } })()
     : `${f.el.tagName.toLowerCase()} type=${f.el.type} autocomplete=${f.el.getAttribute('autocomplete') || ''} label=${attrLabel(f.el)}`.slice(0, 160);
@@ -1307,7 +1314,7 @@ _CONTROLS_JS = r"""
 # side by side. A dialog in front is read alone. Nothing at all when a secret stands in some field, for the page may repeat it.
 _READ_JS = "((want) => {" + _SECRET_FIELDS_JS + r"""
   const secrets = secretFields();
-  if (secrets.some((f) => !f.frame && (secretPage || (f.el.tagName !== 'SELECT' && String(f.el.value || '').trim())))) return { secret: true };
+  if (holdsSecret(secrets) || (secretPage && secrets.some((f) => !f.frame))) return { secret: true };
   const one = (t) => String(t || '').replace(/\s+/g, ' ').trim();
   const heads = want ? [...document.querySelectorAll('h1, h2, h3, h4, h5, h6, [role=heading]')].filter((h) => h.getClientRects().length).map((h) => [h, one(h.innerText).toLowerCase()]) : [];
   const from = (heads.find(([, t]) => t.slice(0, 40).trim() === want) || heads.find(([, t]) => t && t.startsWith(want)) || [null])[0];
@@ -2020,10 +2027,12 @@ class CdpPageClient:
 
     def watch_state(self) -> dict[str, Any] | None:
         """What a wait compares: {"url", "text": lines, "controls": lines}. More of a long page than page_text() gives, since a feed grows at its end,
-        and what the text lacks: names, switched-off and ticked state of controls. text is None when a secret field is on the page. None when unknown."""
+        and what the text lacks: names, switched-off and ticked state of controls. text is None when something stands in a secret field, or when
+        there is one on a page for signing in or paying; an empty one elsewhere (a PIN box on a dashboard) has nothing the text could repeat. None when unknown."""
         res = self.eval_js(
             "(() => {" + _SECRET_FIELDS_JS + r"""
-              if (secretFields().length) return { url: location.href, text: null, controls: [] };
+              const secrets = secretFields();
+              if (holdsSecret(secrets) || (secretPage && secrets.length)) return { url: location.href, text: null, controls: [] };
               const one = (t) => String(t || '').replace(/\s+/g, ' ').trim();
               const cut = (t) => t.length > 400 ? t.slice(0, 200) + ' ... ' + t.slice(-200) : t;
               let text = ((document.body && document.body.innerText) || '').split('\n').map(one).filter(Boolean);
@@ -2034,7 +2043,7 @@ class CdpPageClient:
                 if (controls.length >= 400) break;
                 if (!el.getClientRects().length) continue;
                 const name = one(textOf(el)).slice(0, 80), now = el.matches('progress, meter') ? el.value : el.getAttribute('aria-valuetext') || el.getAttribute('aria-valuenow');
-                const is = [el.matches(':disabled') || on(el, 'aria-disabled') ? 'off' : '', el.checked || on(el, 'aria-checked', 'aria-selected', 'aria-pressed') ? 'selected' : '', now === null ? '' : 'at ' + one(now)];
+                const is = [isOff(el) ? 'off' : '', el.checked || on(el, 'aria-checked', 'aria-selected', 'aria-pressed') ? 'selected' : '', now === null ? '' : 'at ' + one(now)];
                 if (name || now !== null) controls.push(`${name || 'progress'} [${is.filter(Boolean).join(', ') || 'ready'}]`);
               }
               return { url: location.href, text: text.map(cut), controls };
@@ -2218,13 +2227,18 @@ class CdpPageClient:
             let cy = Math.round(r.top + r.height / 2);
             // Inside the viewport is not enough: a drawer or pane may clip it
             const inView = cx >= 6 && cx <= vw - 6 && reachOf(el, 10).ok;
+            const dis = isOff(linkedInput || el) || isOff(el) ? { dis: true } : {};
             if (inView && isCheckable) {
               const at = tickPoint(el);
-              if (!at) continue;
-              [cx, cy] = at;
+              // Many pages let the mouse through a box that is switched off, so there is no point that ticks it
+              if (!at && !(dis.dis && hitsEl(el, cx, cy))) continue;
+              if (at) [cx, cy] = at;
             }
-            const key = (inView ? 'v:' : 'o:') + label.toLowerCase() + (secret || tag === 'select' || !says(label) ? `@${cx},${cy}` : '');
-            const it = linkedInput || el, first = seen.get(key);
+            const it = linkedInput || el;
+            const place = (inView ? 'v:' : 'o:') + label.toLowerCase() + (secret || tag === 'select' || !says(label) ? `@${cx},${cy}` : '');
+            // One that is switched off must not hide another of its name that works
+            const key = place + (dis.dis ? '|off' : ''), first = seen.get(key), other = seen.get(place + (dis.dis ? '' : '|off'));
+            if (other && !other.contains(it) && !it.contains(other)) twins.add(label);
             if (first) {  // listed once; a tick box and its label, or a button in a link, are one control
               if (first !== it && !first.contains(it) && !it.contains(first)) twins.add(label);
               continue;
@@ -2240,14 +2254,14 @@ class CdpPageClient:
             const giveId = () => { el.setAttribute('data-oma-id', String(nextId)); return nextId++; };
             if (inView) {
               if (!isCheckable && !hitsEl(el, cx, cy)) continue;
-              const item = { name: label, x: cx, y: cy, role, w: Math.round(r.width), h: Math.round(r.height), ...(list.list ? { id: giveId() } : {}), ...list, ...temporal(el), ...moneyFacts(el) };
+              const item = { name: label, x: cx, y: cy, role, w: Math.round(r.width), h: Math.round(r.height), ...(list.list ? { id: giveId() } : {}), ...list, ...dis, ...temporal(el), ...moneyFacts(el) };
               const value = isInput && !secretPage ? openValue(el) : '';
               if (value && value !== label && !allSecrets.has(value)) item.value = scrub(value).slice(0, __VALUE_MAX__);
               if (isInput || isCheckable) inputs.push(item);
               else if (role === 'btn') buttons.push(item);
               else links.push(item);
             } else if (cy > -2500 && cy < 12000) {
-              offscreenAll.push({ id: giveId(), name: label, dy: Math.round(cy - vh / 2), role, ...list, ...temporal(el), ...moneyFacts(el) });
+              offscreenAll.push({ id: giveId(), name: label, dy: Math.round(cy - vh / 2), role, ...list, ...dis, ...temporal(el), ...moneyFacts(el) });
             }
           }
           const visible = inputs.slice(0, 70).concat(buttons.slice(0, 45), links.slice(0, 60)).slice(0, 150);
@@ -2427,7 +2441,7 @@ class CdpPageClient:
             atEdge: !tick && reachOf(el, 10).ok && cx >= 2 && cx <= vw - 2 && hitsEl(el, cx, cy),  // good enough where nothing scrolls further
             sx: pt ? pt.x : null, sy: pt ? pt.y : null,
             dy: Math.round(reach.dy),
-            label, role, facts: moneyFacts(el),
+            label, role, dis: isOff(el), facts: moneyFacts(el),
           };
         })()""".replace("__ID__", str(int(el_id)))
         res = self.eval_js(js, timeout=1.0)
@@ -2458,7 +2472,7 @@ class CdpPageClient:
             url: location.href, name: one(label).slice(0, 80),
             role: isPw(t) ? 'password' : (t.getAttribute('role') || t.tagName.toLowerCase()),
             near: one(box.innerText).slice(0, 400).replace(/\d+(:\d\d)+/g, '#'),  // running clocks are not a change
-            ...(el ? moneyFacts(el) : {}),
+            ...(el ? { dis: isOff(el), ...moneyFacts(el) } : {}),
           };
         })()""".replace("__PICK__", pick)
         res = self.eval_js(js, timeout=1.0)
@@ -2925,12 +2939,18 @@ def _loop_hint(moves: list[dict[str, Any]]) -> str:
     if len(last) == 2 and all(m["stuck"] and m["sig"] == last[0]["sig"] for m in last):
         return (f"Repeated NO_CHANGE on '{last[1]['label']}': it may already be active or cannot be used that way. "
                 "Stop repeating it: inspect what is already on screen, try another control, or wait.")
-    if len(moves) >= 4 and not any(m["look"] or m["noted"] for m in moves[-4:]):
-        a, b, c, d = moves[-4:]
-        paging = (a["moved"] and c["moved"]) != (b["moved"] and d["moved"])  # one of them scrolls on through the page, which is progress
-        if a["sig"] == c["sig"] != b["sig"] == d["sig"] and not paging:
-            return (f"You are alternating between '{a['label']}' and '{b['label']}' without progress. "
-                    "Stop repeating those two controls and try a different section, menu, or action.")
+    acts = [i for i, m in enumerate(moves) if not m["look"]]  # reading in between does not make it another round
+    for n in (2, 3):
+        if len(acts) < 2 * n:
+            break
+        one, two = ([moves[i] for i in acts[at:at + n]] for at in (-2 * n, len(acts) - n))
+        if [m["sig"] for m in one] != [m["sig"] for m in two] or all(m["sig"] == one[0]["sig"] for m in one):
+            continue
+        scrolls = [a["moved"] and b["moved"] for a, b in zip(one, two)]
+        paging = any(scrolls) and not all(scrolls)  # one of them scrolls on through the page, which is progress
+        if not paging and not any(m["noted"] for m in moves[acts[-2 * n]:]):
+            return (f"You are repeating the same sequence ({' -> '.join(repr(m['label']) for m in one)}) without progress. "
+                    "Stop repeating those controls and try a different section, tab, or action.")
     return ""
 
 
@@ -3084,6 +3104,10 @@ def _live_prompt(goal: str, step: int, max_steps: int, page: dict[str, Any], ste
     mark = {"input": "[in]", "password": "[pw]", "chk_on": "[chk:on]", "chk_off": "[chk:off]"}
 
     def kind_of(it: dict[str, Any]) -> str:
+        tag = kind_on(it)
+        return tag if not it.get("dis") else f"{tag[:-1]},disabled]" if tag else "[disabled]"
+
+    def kind_on(it: dict[str, Any]) -> str:
         if it.get("temporal") in _TEMPORAL_FORMATS and it.get("role") == "input":  # which way round it wants a date, the picture does not tell
             return f"[{it['temporal'].removesuffix('-local')}:{_TEMPORAL_FORMATS[it['temporal']]}]"
         return (f"[{it['id']}]" if it.get("id") else "") + "[list]" if it.get("list") else mark.get(str(it.get("role")), "")
@@ -3303,6 +3327,7 @@ def run_live_cdp_goal(
     image, vw, vh, here, title = b"", 1280, 800, str(tab_match.get("url") or ""), str(tab_match.get("title") or "")
     thumb: bytes | None = None
     seen_text: list[str] | None = None
+    seen_watch: dict[str, Any] | None = None  # the same as a wait compares it, where seen_text is None
     ticking: set[str] = set()  # kinds of line not taken for an effect of this turn's action: `clocks_seen` and `moved_alone`
     clocks_seen: set[str] = set()  # those that changed on their own two turns in a row (clocks, countdowns, rotating ads)
     moved_alone: set[str] = set()  # those that did so in the latest turn: a clock, or a late effect of the action before
@@ -3775,8 +3800,12 @@ def run_live_cdp_goal(
             els.insert(0, {"name": picks, "role": "option"})  # picking it can set something off: the same rules as a click on it
         if a.get("submit") and kind != "select" or _presses_return(kind, a):  # Return presses a button too: the same rules as a click on it
             enter = cdp.enter_target(x, y)
+        # As it is now, for it may have been switched on or off since the page was read; where the mouse goes through it, as it was listed
+        now = (loc or {}) if kind == "scroll_click" or el_id else els[-1] if els and els[-1] is not near else {}
+        on_near = near and all(abs(float(near[c]) - at) <= max(12.0, float(near.get(size) or 0) / 2) for c, at, size in (("x", x, "w"), ("y", y, "h")))
+        dis = bool(now["dis"] if "dis" in now else on_near and near.get("dis"))
         name = scrub_secrets((els[-1] if els else {}).get("name") or (near or {}).get("name"))  # told and compared; els keep the real one for the safety check
-        return {"els": els, "enter": enter, "loc": loc, "near": near, "name": name, "x": x, "y": y, "id": el_id, "picks": picks}
+        return {"els": els, "enter": enter, "loc": loc, "near": near, "name": name, "x": x, "y": y, "id": el_id, "picks": picks, "dis": dis}
 
     def scroll_to(el_id: int, loc: dict[str, Any] | None) -> dict[str, Any] | None:
         """Bring an offscreen control into view and wait until it stands still."""
@@ -3929,7 +3958,7 @@ def run_live_cdp_goal(
         if now["url"] != was["url"]:
             return scrub_secrets(f"now on {now['url']}")
         if was["text"] is None or now["text"] is None:
-            return "a password or payment field came up" if was["text"] is not None else "the password or payment field is gone" if now["text"] is not None else ""
+            return "a password or payment field came up or was filled in" if was["text"] is not None else "the password or payment field is gone or empty now" if now["text"] is not None else ""
         said = _news(was["text"], now["text"]) or _news(was["controls"], now["controls"])
         if said or was["fields"] is None or now["fields"] is None:
             return said
@@ -3944,6 +3973,8 @@ def run_live_cdp_goal(
         now_text = _quiet(cdp.page_text) if seen_text is not None else None
         said = _news(seen_text, now_text) if seen_text is not None and isinstance(now_text, list) else ""
         base = None if said else watch()
+        if base and seen_watch:  # page_text() tells nothing beside a secret field, not even an empty one
+            said = news(seen_watch, base)
         while not said and (left := began + longest - time.monotonic()) > 0 and not stop.wait(min(WATCH_S, left)):
             go_on()
             now = watch()
@@ -3969,6 +4000,8 @@ def run_live_cdp_goal(
             aimed = t["near"] and max(abs(float(t["near"]["x"]) - x), abs(float(t["near"]["y"]) - y)) <= 12  # at that listed control, not beside it
             if aimed and want and got and not want & got:  # something slid over it while the model was thinking
                 return f"ABORTED_STALE_CLICK (expected {scrub_secrets(t['near']['name'])!r}, now there: {t['name'][:40]!r})", False
+        if kind in ("click", "scroll_click") and t.get("dis"):
+            return f"NO_CHANGE ({t['name'][:60] or 'this control'!r} is disabled \u2014 changes may already be saved or a prerequisite is not met)", False
         if t["id"]:
             loc = scroll_to(t["id"], t["loc"])
             go_on()
@@ -4232,6 +4265,7 @@ def run_live_cdp_goal(
                 if here != arrived[0]:
                     arrived = (here, time.monotonic())
                 seen_text, seen_fields = _quiet(cdp.page_text), fields_now()
+                seen_watch = watch() if seen_text is None and callable(getattr(cdp, "watch_state", None)) else None
                 if steps and diff is not None and diff >= 2.0 and steps[-1][1].endswith(" -> NO_CHANGE"):  # a map or canvas: only the picture shows it
                     steps[-1][1] = steps[-1][1].removesuffix(" -> NO_CHANGE") + " changed: the picture"
                     if moves:
@@ -4562,7 +4596,7 @@ def run_live_cdp_goal(
                             kind.replace("_", " ") + (f" at {round(float(a['x']) * 1000 / vw)},{round(float(a['y']) * 1000 / vh)}" if t["x"] is not None else ""))
                         moves.append({"sig": (move, a.get("to"), a.get("url"), a.get("tab"), spot), "label": scrub_secrets(label)[:60], "stuck": "NO_CHANGE" in outcome,
                                       "moved": kind == "scroll" and changed, "look": kind in ("read_text", "zoom"), "noted": noted})
-                        del moves[:-4]
+                        del moves[:-MOVES_KEPT]
                     if nth == 1:
                         if text_only:
                             fast_lane_steps += 1

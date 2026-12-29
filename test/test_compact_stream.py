@@ -713,6 +713,11 @@ class CompactParserTests(unittest.TestCase):
         for prompt, wait in ((compact.COMPACT_CDP_SYSTEM_PROMPT, "use «wait!3» to «wait!10»"), (cdp_live._LIVE_CUA_SYSTEM_PROMPT, "use wait with 3 to 10 seconds")):
             self.assertEqual((prompt.count(wait), prompt.count("NO_CHANGE twice in a row")), (1, 1))
 
+    def test_prompts_say_what_disabled_means_and_to_check_the_exact_condition(self):
+        for prompt in (compact.COMPACT_CDP_SYSTEM_PROMPT, cdp_live._LIVE_CUA_SYSTEM_PROMPT):
+            for rule in ("Controls tagged [disabled] cannot be clicked", "verify the exact condition asked for", "carry it out immediately, before re-checking history or extra tabs"):
+                self.assertEqual(prompt.count(rule), 1, rule)
+
     def test_prompts_keep_the_state_of_the_screen_out_of_the_notes(self):
         rule = "Facts for the answer only, never where things are on the screen or what you will do next"
         for prompt in (compact.COMPACT_CDP_SYSTEM_PROMPT, compact.COMPACT_NATIVE_SYSTEM_PROMPT, cdp_live._LIVE_CUA_SYSTEM_PROMPT):

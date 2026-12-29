@@ -64,6 +64,8 @@ Rules:
 - If the goal asks for information, done must contain all of it, under 120 words. Otherwise say what is now on screen.
 - When the goal depends on something that has not happened yet (a status change, alert, countdown, incoming message, price or metric reaching a value, a slot opening), use «wait!3» to «wait!10» to watch the page: it ends early when something changes. Do not click unrelated controls, scroll a panel that is at its edge, or give up with cannot instead.
 - When a click or scroll says NO_CHANGE twice in a row (say, a tab that is already active, or the end of a live feed), stop repeating it: look at what is already shown, try a different control, or wait.
+- Controls tagged [disabled] cannot be clicked: stop trying to click them. A disabled Save button, for example, usually means the changes are already saved or a required field is missing.
+- On time-sensitive goals, verify the exact condition asked for (say, a last or current value and not a quote, or open and not closed) before acting. When a required cleanup or follow-up action is visible, carry it out immediately, before re-checking history or extra tabs.
 - If something tried did not help or hit another control, try something different. If it cannot be done here, use cannot.
 - Never answer a "prove you are human" check."""
 
