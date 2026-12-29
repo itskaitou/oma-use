@@ -83,10 +83,12 @@ class Model(L.LiveCuaVlmClient):
     def __init__(self, *replies, stream=True, size=4, delay=0.0, ends=()):
         super().__init__(base_url="http://127.0.0.1:9/v1", model="none", compact=True, stream=stream, max_tokens=384)
         self.replies, self.size, self.delay, self.ends, self.prompts = list(replies), size, delay, list(ends), []
+        self.sent = []  # all messages of each request
 
     def _say(self, body):
-        content = body["messages"][1]["content"]
+        content = [m["content"] for m in body["messages"] if isinstance(m["content"], list)][-1]  # this turn, not one before or a retry
         self.prompts.append(content[0]["text"])
+        self.sent.append(json.dumps(body["messages"], ensure_ascii=False))
         got = self.replies.pop(0) if self.replies else '«done!"ok"»'
         return (got(self.prompts[-1]) if callable(got) else got), self.ends.pop(0) if self.ends else "stop"
 
@@ -171,7 +173,7 @@ H.PAGES.update({
               + tick("y", 270, "Slide", "onchange='window.scrollTo(0, 40)'") + tick("p", 310, "Lock", "onchange=\"document.body.insertAdjacentHTML('beforeend', '<input type=password style=&quot;position:absolute;top:600px&quot;>')\"")
               + f"<form action='/late'><input name=q id=q aria-label=Words style='{BOX};top:350px'></form><div style='position:absolute;top:2000px'>end</div>"
               + tick("ov", 400, "Cover", "onchange=\"document.body.insertAdjacentHTML('beforeend', '<div id=lid style=&quot;position:fixed;inset:0;background:#fff8&quot;></div>')\""),
-    "/tall": "<title>Tall</title>" + LOG + tick("y", 20, "Slide", "onchange='window.scrollTo(0, 40)'") + tick("j", 60, "Go", "onchange=\"location.href = '/later'\"") + f"<button id=k style='{BOX};top:100px' onclick=\"o.textContent = 'Added one'\">Add</button>"
+    "/tall_form": "<title>Tall</title>" + LOG + tick("y", 20, "Slide", "onchange='window.scrollTo(0, 40)'") + tick("j", 60, "Go", "onchange=\"location.href = '/later'\"") + f"<button id=k style='{BOX};top:100px' onclick=\"o.textContent = 'Added one'\">Add</button>"
              "<textarea id=a aria-label=Remarks style='position:absolute;left:20px;top:150px;width:220px;height:300px'></textarea><p id=o style='position:absolute;top:500px'>None</p><div style='position:absolute;top:2000px'>end</div>",
     "/anew": "<title>Anew</title><div id=root></div><script>var v = { a: '', b: '' }, on = false; const draw = () => { root.innerHTML = `<input id=a aria-label=Name value='${v.a}' style='" + BOX + ";top:20px'><input id=b aria-label=Town value='${v.b}' style='"
              + BOX + ";top:70px'>`; for (const i of ['a', 'b']) document.getElementById(i).oninput = (e) => { v[i] = e.target.value; setTimeout(draw, 0); } }; draw()</script>",
@@ -322,7 +324,7 @@ class Stops(Chained):
                 typed = []
                 real = L.CdpPageClient.dispatch_text
                 with mock.patch.object(L.CdpPageClient, "dispatch_text", lambda c, t, **k: typed.append(t) or real(c, t, **k)):
-                    _, vlm = self.run_on("/tall", lambda: self.press(box) + self.put("#a", "Ann"), max_steps=2)
+                    _, vlm = self.run_on("/tall_form", lambda: self.press(box) + self.put("#a", "Ann"), max_steps=2)
                 self.assertEqual(typed, [])
                 self.stopped(vlm, 1, "2", why)
 
@@ -424,7 +426,10 @@ class Guarded(Chained):
             self.assertNotIn("hunter22", json.dumps(res) + "".join(logs))
             res, vlm = self.run_on("/pw", reply, policy=runner.SafetyPolicy.default(), allow_categories=["auth"])
         self.assertEqual(self.js("[a.value, p.value, b.value]"), ["Ann", "hunter22", "Oslo"])
-        self.assertNotIn("hunter22", json.dumps(res) + "".join(logs) + "".join(vlm.prompts))
+        self.assertNotIn("hunter22", json.dumps(res) + "".join(logs) + "".join(vlm.sent))
+        self.assertIn("Earlier turn 1: ", vlm.sent[1])
+        _, vlm = self.run_on("/pw", lambda: self.put("#a", "Ann") + self.put("#b", "Oslo"))
+        self.assertIn("Ann", vlm.sent[1].split("Earlier turn 1: ")[1].split("Goal: ")[0].split('"role": "assistant"')[1])  # else as it was said
 
     def test_a_counted_step_and_showing_do_one_at_most(self):
         cfg = runner.VLMConfig(live_text_fast_lane=False, live_step_thinking="none")

@@ -155,6 +155,9 @@ ZOOM_W, ZOOM_H = 480, 300  # the part of the page a zoom shows, in page pixels
 SCROLLS_MAX = 8  # single scrolls in a row before the loop stops carrying them out
 SCROLLS_REFUSED_END = 3  # and after this many more tries only something else than scrolling is carried out, and it has to work
 STUCK = "Scrolled this page without finding it, so I stopped"
+HISTORY_TURNS = 10  # earlier turns that are sent along as a conversation
+HISTORY_IMAGES = 2  # and of those, the latest that keep their picture; a zoom in this turn takes the place of one
+LOOP_TEMPERATURE = 0.6  # for a turn after the run was told that it repeats itself: at 0 it would think the same again
 MOVES_KEPT = 12  # latest actions looked through for a sequence that repeats: twice three, each with a look after it
 NEW_TAB_S = 4.0  # for a tab our own click opened to show its page
 NOT_DONE_MAX = 2  # how often a "done" that lacks what was asked for is sent back
@@ -624,6 +627,7 @@ _NOT_TYPED = re.compile(
     r"""|,\s*(?:submit|enter|clear)\b(?!["']?\s*[:=])"""
     r"""|["']?\b(?:action["']?\s*[:=]\s*["']?(?:click_)?type\b|(?:x|y|id)["']?\s*[:=]\s*-?\d+\b|(?:submit|enter|clear)["']?\s*[:=]\s*(?:true|false)\b)"""
     r"""|["'](?:text|value|note|why|control)["']\s*:""", re.I)
+_TYPED_ONCE = re.compile(r"""(?<!\w)(?:click_)?type\s*[!(]|["'](?:text|value)["']\s*:|<parameter=(?:text|value)\b""", re.I)  # once for each text a reply types
 _REPLY_MARKS = " \t\r\n\"'{}[]«»<>;,"
 
 
@@ -654,6 +658,8 @@ class LiveCuaVlmClient:
 
     _no_effort: set[tuple[str, str]] = set()  # servers and models that refused reasoning_effort
     _no_reasoning_off: set[tuple[str, str]] = set()  # servers and models that refused reasoning={"enabled": False}
+    _no_history: set[tuple[str, str]] = set()  # servers and models that refused earlier turns, for example more than one picture
+    last_reply = ""  # what next_action() read its action from, as the model wrote it: may hold a typed password, so never log it
 
     def __init__(
         self, base_url: str, model: str, api_key: str = "", max_tokens: int = 224, timeout_s: float = 30.0,
@@ -857,15 +863,15 @@ class LiveCuaVlmClient:
         assert last_exc is not None
         raise last_exc
 
-    def _ask(self, messages: list[dict[str, Any]], max_tokens: int, effort: str = "none", **more: Any) -> tuple[str, str, float]:
-        """(reply, why it ended, ms). A model that refuses reasoning_effort or reasoning={"enabled": False} is asked without it from then on."""
+    def _ask(self, messages: list[dict[str, Any]], max_tokens: int, effort: str = "none", temperature: float = 0.0, **more: Any) -> tuple[str, str, float]:
+        """(reply, why it ended, ms). A model that refuses reasoning_effort and reasoning, or reasoning={"enabled": False}, is asked without it from then on."""
         self._choose()
-        body: dict[str, Any] = {"model": self.model, "temperature": 0.0, "max_tokens": max_tokens, "messages": messages,
+        body: dict[str, Any] = {"model": self.model, "temperature": temperature, "max_tokens": max_tokens, "messages": messages,
                                 "chat_template_kwargs": {"enable_thinking": effort != "none"}, **more}
         known = (self.base_url, self.model)
         if effort != "none" and known not in self._no_effort:
             try:
-                raw, ms = self._call(self._post_chat, {**body, "reasoning_effort": effort, "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": effort}})
+                raw, ms = self._call(self._post_chat, {**body, "reasoning_effort": effort, "reasoning": {"effort": effort}, "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": effort}})
             except RuntimeError as exc:
                 if not str(exc).startswith("HTTP 4"):
                     raise
@@ -887,23 +893,23 @@ class LiveCuaVlmClient:
 
     def _ask_stream(
         self, messages: list[dict[str, Any]], max_tokens: int, effort: str = "none",
-        on_delta: Callable[[str], None] | None = None, **more: Any,
+        on_delta: Callable[[str], None] | None = None, temperature: float = 0.0, **more: Any,
     ) -> tuple[str, str, float, float]:
         """Streaming version of _ask(). Falls back to _ask() when streaming is off or _post_chat is overridden."""
         custom_post = getattr(self._post_chat, "__func__", None) is not _ORIG_POST_CHAT
         if not self.stream or custom_post:
-            content, ended, ms = self._ask(messages, max_tokens, effort, **more)
+            content, ended, ms = self._ask(messages, max_tokens, effort, temperature=temperature, **more)
             if content and on_delta is not None:
                 on_delta(content)
             return content, ended, ms, ms
         self._choose()
-        body: dict[str, Any] = {"model": self.model, "temperature": 0.0, "max_tokens": max_tokens, "messages": messages,
+        body: dict[str, Any] = {"model": self.model, "temperature": temperature, "max_tokens": max_tokens, "messages": messages,
                                 "chat_template_kwargs": {"enable_thinking": effort != "none"}, **more}
         known = (self.base_url, self.model)
         if effort != "none" and known not in self._no_effort:
             try:
                 content, ended, ms, ttft = self._call(
-                    self._post_chat_stream, {**body, "reasoning_effort": effort, "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": effort}},
+                    self._post_chat_stream, {**body, "reasoning_effort": effort, "reasoning": {"effort": effort}, "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": effort}},
                     on_delta=on_delta,
                 )
             except RuntimeError as exc:
@@ -930,11 +936,17 @@ class LiveCuaVlmClient:
         self, prompt_text: str, image_bytes: bytes, scr_w: int, scr_h: int, zoom_bytes: bytes = b"",
         on_type_start: Callable[[dict[str, Any]], bool] | None = None,
         on_text_chunk: Callable[[str], bool] | None = None, chain: bool = False,
+        history: list[dict[str, Any]] | None = None, temperature: float = 0.0,
     ) -> dict[str, Any]:
-        """chain: when a compact reply has more actions after the first, they come along as "_batch", each scaled as the first is."""
+        """chain: when a compact reply has more actions after the first, they come along as "_batch", each scaled as the first is.
+        history: messages of earlier turns, put before this one and never changed. A server that refuses them is asked without from then on."""
+        self.last_reply = ""
+        if (self.base_url, self.model) in self._no_history:
+            history = None
         sys_prompt = (self.compact_system_prompt if image_bytes else self.compact_text_prompt) if self.compact else (self.system_prompt if image_bytes else self.text_prompt)
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": sys_prompt},
+            *(history or []),
             {"role": "user", "content": [{"type": "text", "text": prompt_text}, *([_picture(image_bytes)] if image_bytes else []), *([_picture(zoom_bytes)] if zoom_bytes else [])]},
         ]
         room = self.max_tokens if self.reasoning_effort == "none" else max(2400, self.max_tokens)
@@ -964,11 +976,22 @@ class LiveCuaVlmClient:
                 elif ev_kind == "event" and payload["action"] != "note":
                     stream_state["over"] = True
 
-        if self.stream:
-            content, ended, ms, ttft_ms = self._ask_stream(messages, room, self.reasoning_effort, on_delta=_on_delta)
-        else:
-            content, ended, ms = self._ask(messages, room, self.reasoning_effort)
-            ttft_ms = ms
+        def _first_reply() -> tuple[str, str, float, float]:
+            if self.stream:
+                return self._ask_stream(messages, room, self.reasoning_effort, on_delta=_on_delta, temperature=temperature)
+            said, why, took = self._ask(messages, room, self.reasoning_effort, temperature=temperature)
+            return said, why, took, took
+
+        try:
+            content, ended, ms, ttft_ms = _first_reply()
+        except RuntimeError as exc:
+            if not history or not re.match(r"HTTP 4(00|13|22)\b", str(exc)):
+                raise
+            messages = [messages[0], messages[-1]]
+            content, ended, ms, ttft_ms = _first_reply()
+            self._no_history.add((self.base_url, self.model))
+            _append_live_log(f"VLM_NO_HISTORY {str(exc)[:80]}")
+        self.last_reply = content
         truncated = ended == "length"
         parsed = reader.result(truncated=truncated) if reader is not None else None
         if parsed is None and reader is not None and (stream_state["chars"] or stream_state["clicked"]):
@@ -1001,16 +1024,17 @@ class LiveCuaVlmClient:
                 room = max(768, room)
             messages += [{"role": "assistant", "content": content[:140]}, {"role": "user", "content": fix}]
             if self.compact:
-                content, ended, ms2 = self._ask(messages, room)
+                content, ended, ms2 = self._ask(messages, room, temperature=temperature)
             else:
                 try:  # held to JSON and without thinking: a model that thinks aloud tends to go on doing so when only told not to
-                    content, ended, ms2 = self._ask(messages, room, response_format={"type": "json_object"})
+                    content, ended, ms2 = self._ask(messages, room, temperature=temperature, response_format={"type": "json_object"})
                 except RuntimeError as exc:
                     if not str(exc).startswith("HTTP 4"):
                         raise
-                    content, ended, ms2 = self._ask(messages, room)  # a server without JSON mode
+                    content, ended, ms2 = self._ask(messages, room, temperature=temperature)  # a server without JSON mode
             ms = round(ms + ms2, 2)
             again = _read_action(content, truncated=ended == "length")
+            self.last_reply = content if again else self.last_reply
             batch = _read_chain(content, again, ended == "length") if chain and self.compact else []
             parsed = again or cut_answer
         if not parsed:
@@ -2882,6 +2906,10 @@ _TICKS = (
     (re.compile(rf"\b(?:just now|(?:\d+|an?|a few)\s*{_UNIT}\s+ago)\b", re.I), "<ago>"),
     (re.compile(r"(?<![\w.,])(?:\d+\s*(?:h|hrs?|hours?|m|mins?|minutes?)\s*)*\d+(?:\.\d+)?\s*(?:s|secs?|seconds?)\b", re.I), "<secs>"),
 )
+# "17 Arming [ready]" counts down to something; "3 messages", "5 left" or "2 ready" is an amount, and a wait may be for that
+_COUNTDOWN = re.compile(r"(\d{1,3})(\s+.*)?")
+_COUNTS_TO = re.compile(r"\b(?:arming|starting|launching|closing|opening|redirecting|refreshing|reloading|retrying|reconnecting|restarting|resending|"
+                        r"expiring|countdown|timer|cooldown)\b", re.I)
 _UNIT_LINE = re.compile(r"(?:days?|d|" + _UNIT[3:] + r"[.:]?", re.I)
 
 
@@ -2917,9 +2945,9 @@ def _news(before: list[str], after: list[str]) -> str:
     came, gone = only_in(after, now, was), only_in(before, was, now)
     if len(came) == 1 and came.keys() == gone.keys():
         i = next(iter(came))
-        o, n = gone[i].strip(), came[i].strip()
-        if re.fullmatch(r"\d{1,3}", o) and re.fullmatch(r"\d{1,3}", n) and 0 < int(n) < int(o) and int(o) - int(n) <= 5:
-            return ""  # a bare countdown ticking down (18 -> 17); hitting 0 still wakes
+        o, n = _COUNTDOWN.fullmatch(gone[i].strip()), _COUNTDOWN.fullmatch(came[i].strip())
+        if o and n and o[2] == n[2] and (not n[2] or _COUNTS_TO.search(n[2])) and 0 < int(n[1]) < int(o[1]) <= int(n[1]) + 5:
+            return ""  # a countdown ticking down (18 -> 17), bare or before what it is for; hitting 0 still wakes
     if came and len(came) <= 2 and came.keys() == gone.keys():
         return "; ".join(f'"{gone[i][:60]}" became "{n[:60]}"' for i, n in came.items())
     if came:
@@ -3104,7 +3132,8 @@ class _End(Exception):
         self.status, self.text, self.more = status, text, more
 
 
-def _live_prompt(goal: str, step: int, max_steps: int, page: dict[str, Any], steps: list[list[str]], notes: list[str], tabs: list[dict[str, Any]], *hints: str) -> str:
+def _live_prompt(goal: str, step: int, max_steps: int, page: dict[str, Any], steps: list[list[str]], notes: list[str], tabs: list[dict[str, Any]], *hints: str,
+                 elapsed_s: float | None = None) -> str:
     vw, vh = max(1, int(page.get("vw") or 1)), max(1, int(page.get("vh") or 1))
     mark = {"input": "[in]", "password": "[pw]", "chk_on": "[chk:on]", "chk_off": "[chk:off]"}
 
@@ -3123,7 +3152,7 @@ def _live_prompt(goal: str, step: int, max_steps: int, page: dict[str, Any], ste
     def at(it: dict[str, Any]) -> str:
         return f"({max(0, min(1000, round(float(it['x']) * 1000 / vw)))},{max(0, min(1000, round(float(it['y']) * 1000 / vh)))})"
 
-    lines = [f"Goal: {goal}", f"Turn {step} of {max_steps} | Today: {time.strftime('%A %-d %B %Y')}",
+    lines = [f"Goal: {goal}", f"Turn {step} of {max_steps}" + (f" | Elapsed: {elapsed_s:.1f}s" if elapsed_s is not None else "") + f" | Today: {time.strftime('%A %-d %B %Y')}",
              f"Page: {page.get('title') or ''} | URL: {str(page.get('url') or '')[:300]} | scrolled {page.get('scrollY') or 0} of {page.get('maxScrollY') or 0}"]
     if page.get("h1"):
         lines.append(f"H1: {page['h1']}")
@@ -3143,6 +3172,17 @@ def _live_prompt(goal: str, step: int, max_steps: int, page: dict[str, Any], ste
     if page.get("offscreen"):
         lines.append("Offscreen: " + " | ".join(("" if it.get("list") else f"[{it['id']}]") + f"{kind_of(it)}{it['name']}{holds(it)}" for it in page["offscreen"][:45]))
     return "\n".join(lines)
+
+
+def _history_messages(turns: list[dict[str, Any]], images: int = HISTORY_IMAGES) -> list[dict[str, Any]]:
+    """Earlier turns as user and assistant messages: what each was about and led to in one line, and for the latest ones the picture too.
+    turns: step, url, h1, image, reply (already without secrets), and entry, the line in steps whose outcome may still be added to."""
+    out: list[dict[str, Any]] = []
+    for nth, t in enumerate(turns[-HISTORY_TURNS:], max(0, len(turns) - HISTORY_TURNS)):
+        said = f"Earlier turn {t['step']}: " + " | ".join([scrub_secrets(t["url"])[:200], scrub_secrets(t["h1"])[:80], f"outcome: {scrub_secrets(t['entry'][1])[:300]}"])
+        out += [{"role": "user", "content": [{"type": "text", "text": said}, *([_picture(t["image"])] if t["image"] and nth >= len(turns) - images else [])]},
+                {"role": "assistant", "content": t["reply"]}]
+    return out
 
 
 def _take_note(notes: list[str], text: Any) -> bool:
@@ -3315,6 +3355,7 @@ def run_live_cdp_goal(
     )
     may_chain = step_count <= 0 and show_fn is None and bool(getattr(vlm, "compact", False))  # several actions of one reply
     real_vlm, own_cdp = isinstance(vlm, LiveCuaVlmClient), cdp_client is None
+    remembers = real_vlm and getattr(cfg, "live_history", True)
     cdp: Any = cdp_client or CdpPageClient(tab_match["ws_url"])
     stop = cancel_event or threading.Event()
     rec = recorder if recorder is not None or isolated else get_active_recorder()
@@ -3326,6 +3367,7 @@ def run_live_cdp_goal(
         _LAST_DRIVEN_TAB["window"] = str((tab_match.get("window") or {}).get("address") or "")
     cursor: tuple[float, float] | None = None  # where our own pointer was last drawn
     history: list[dict[str, Any]] = []
+    turns: list[dict[str, Any]] = []  # the latest turns, for _history_messages
     steps: list[list[str]] = []  # [what was tried and why, what it did], for the prompt
     notes: list[str] = []
     page: dict[str, Any] = {}
@@ -3572,8 +3614,8 @@ def run_live_cdp_goal(
         said = re.sub(r"^(\[[^\]]*\])+", "", " ".join(str(a.get("control") or "").split())).casefold()
         return any(said == it["name"].casefold() for it in hit) and not any(it["name"] in (page.get("twins") or []) for it in hit)
 
-    def ask_by_text(prompt: str) -> dict[str, Any]:
-        """The next action without a picture. One is taken meanwhile: in case it is needed, for the recorder, and to see later what changed."""
+    def ask_by_text(prompt: str, **more: Any) -> dict[str, Any]:
+        """The next action without a picture, nor the ones before. One is taken meanwhile: in case it is needed, for the recorder, and to see later what changed."""
         failed: list[BaseException] = []
 
         def shoot() -> None:
@@ -3584,7 +3626,7 @@ def run_live_cdp_goal(
         shot = threading.Thread(target=shoot, name="oma-live-picture", daemon=True)
         shot.start()
         try:
-            a = vlm.next_action(prompt_text=prompt, image_bytes=b"", scr_w=vw, scr_h=vh)
+            a = vlm.next_action(prompt_text=prompt, image_bytes=b"", scr_w=vw, scr_h=vh, **more)
         except NoAction:
             a = {}
         finally:
@@ -4300,8 +4342,8 @@ def run_live_cdp_goal(
                 if scrolls_refused and not last_turn and step < max_steps:  # on a last turn, the hint for that one says it
                     hints.append("SCROLLING IS OFF: what you are looking for is not on this page. Click the best match you can see, search with other words, "
                                  "go back, or use done or cannot with what you know.")
-                if step_count <= 0 and not last_turn and not fresh_news and step < max_steps:
-                    hints.append(_loop_hint(moves))
+                looping = _loop_hint(moves) if step_count <= 0 and not last_turn and not fresh_news and step < max_steps else ""
+                hints.append(looping)
                 if lacks:
                     hints.append(f"NOT DONE YET: you said done, but this is still missing or wrong: {lacks}. Get it with an action now. "
                                  "read_text or zoom if it is hard to read. If it is on screen or in your notes already, output done with everything asked for in summary. "
@@ -4324,19 +4366,23 @@ def run_live_cdp_goal(
                 tell(getattr(vlm, "see", None), page)
                 more = {"zoom_bytes": zoomed[1]} if fresh.startswith("The second picture") else {}
                 fresh = ""
-                prompt = _live_prompt(goal, step, max_steps, page, steps, notes, tabs, *hints)
+                prompt = _live_prompt(goal, step, max_steps, page, steps, notes, tabs, *hints, elapsed_s=time.monotonic() - t_start)
                 stream_before: dict[str, Any] | None = None  # the page before typing that began while the model was still answering
                 stream_press: tuple[float, float] | None = None  # where it was clicked meanwhile, whether or not a text field took the focus
+                warmth: dict[str, Any] = {"temperature": LOOP_TEMPERATURE if looping else 0.0} if real_vlm else {}
+                asked_on = {"step": step, "url": here, "h1": str(page.get("h1") or title)}
                 tell(on_phase, "thinking")
                 try:
-                    a = ask_by_text(prompt) if text_only else {}
+                    a = ask_by_text(prompt, **warmth) if text_only else {}
                     by_text = text_only and settled_by_text(a)
                     if not by_text:
                         if text_only:
                             go_on()
                             _append_live_log(f"NEED_VISION action={a.get('action')} why={scrub_secrets(a.get('why'))[:80]!r} vlm_ms={a.get('_vlm_ms')}")
                         text_only, blind_ms = False, float(a.get("_vlm_ms") or 0)
-                        stream_kw: dict[str, Any] = {}
+                        stream_kw: dict[str, Any] = dict(warmth)
+                        if remembers and turns:
+                            stream_kw["history"] = _history_messages(turns, HISTORY_IMAGES - len(more))
                         if real_vlm and mark is not None:
                             stream_kw["chain"] = True
                         if real_vlm and vlm.compact and vlm.stream and show_fn is None and second_fn is None and mode() != "read_only" and not page.get("pwRects"):
@@ -4419,6 +4465,9 @@ def run_live_cdp_goal(
                         a["note"] = a["why"] = ""  # they may repeat it
                 tabs_then: set[str] | None = None  # tabs opened from this one before the first of them
                 give_up = False
+                reply = str(getattr(vlm, "last_reply", "") or a.get("_raw_vlm") or json.dumps({k: v for k, v in a.items() if not k.startswith("_")}, ensure_ascii=False))
+                # Texts of this reply not yet known to go into an ordinary field, those of actions that are never carried out among them
+                untold = max(sum(bool(b.get("text")) and b.get("action") != "select" for b in todo), len(_TYPED_ONCE.findall(reply)))
                 for nth, a in enumerate(todo, 1):
                     a = {**a, "action": str(a.get("action") or "").strip().lower()}
                     kind = a["action"] = "click_type" if a["action"] == "type" and a.get("x") is not None else a["action"]
@@ -4439,6 +4488,8 @@ def run_live_cdp_goal(
                     if a.get("text") and any("password" in str(el.get("role") or "") for el in t["els"]):
                         shown = {**a, "text": "[hidden]", "_raw_vlm": "[hidden]", "why": "", "note": ""}
                         why = ""
+                    elif a.get("text") and kind != "select" and not any(el.get("secret") for el in t["els"]):
+                        untold -= 1
                     noted = _take_note(notes, shown.get("note"))
                     if noted and "n" in scrolls:
                         scrolls["n"] = scrolls["turns"] = 0  # it is finding things
@@ -4664,6 +4715,11 @@ def run_live_cdp_goal(
                     if halt:
                         break
                 recheck = None
+                if remembers:
+                    turns.append({**asked_on, "image": image, "entry": steps[-1], "reply": (_loggable_reply(reply) if untold > 0 else scrub_secrets(reply))[:1200]})
+                    del turns[:-HISTORY_TURNS]
+                    for t_old in turns[:-HISTORY_IMAGES]:
+                        t_old["image"] = b""
                 if give_up:
                     break
 

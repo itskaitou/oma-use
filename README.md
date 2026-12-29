@@ -284,6 +284,7 @@ step_thinking   = "none" # the same for one spoken step ("next", "go back twice"
 text_fast_lane  = true   # ask for such a step without a screenshot first; one is sent when the page's text does not settle it
 compact_actions = true   # compact «action!args» wire syntax (3-5x fewer output tokens than JSON)
 stream_actions  = true   # stream SSE action tokens live (types text while the model is still decoding)
+history         = true   # send the last 10 turns along as a conversation, the latest 2 with their screenshot
 
 [mcp]
 allow_act     = false    # true = `oma-use mcp` also offers tools that act, as with --allow-act

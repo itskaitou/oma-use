@@ -1,5 +1,6 @@
 """The plain loop: counted steps stop exactly there, notes last, thinking is for tasks, the driven tab is in front."""
 import isolate  # noqa: F401  first: keeps logs out of ~/.local/state
+import base64
 import json
 import os
 import sys
@@ -15,7 +16,7 @@ import oma_use_recorder as R  # noqa: E402
 import oma_use_voice as voice  # noqa: E402
 import oma_use_world as W  # noqa: E402
 import test_harness_steps as H  # noqa: E402
-from oma_use_runner import load_vlm_config  # noqa: E402
+from oma_use_runner import VLMConfig, load_vlm_config  # noqa: E402
 from test_harness_steps import DONE, click  # noqa: E402
 from test_understand import CLICK, TAB, FakeCdp, ScriptVlm, serve  # noqa: E402
 
@@ -289,6 +290,7 @@ class Thinking(unittest.TestCase):
 
     def test_what_is_sent(self):
         seen, _ = self.bodies(self.OK)
+        self.assertEqual((seen[0]["reasoning"], seen[0]["temperature"]), ({"effort": "low"}, 0.0))
         self.assertEqual((seen[0]["reasoning_effort"], seen[0]["chat_template_kwargs"]), ("low", {"enable_thinking": True, "reasoning_effort": "low"}))
         self.assertGreaterEqual(seen[0]["max_tokens"], 2400)
         seen, _ = self.bodies(self.OK, effort="none")
@@ -297,6 +299,7 @@ class Thinking(unittest.TestCase):
     def test_a_server_that_refuses_the_effort_is_asked_without_it_from_then_on(self):
         seen, out = self.bodies(RuntimeError("HTTP 400: reasoning_effort"), self.OK, self.OK)
         self.assertEqual([b.get("reasoning_effort") for b in seen], ["low", None, None])
+        self.assertEqual([b.get("reasoning") for b in seen], [{"effort": "low"}, None, None])
         self.assertEqual(seen[2]["chat_template_kwargs"], {"enable_thinking": True})
         self.assertEqual([a["action"] for a in out], ["back", "back"])
         with self.assertRaises(RuntimeError):
@@ -307,6 +310,20 @@ class Thinking(unittest.TestCase):
         self.assertEqual([b.get("reasoning") for b in seen], [{"enabled": False}, None, None])
         self.assertEqual(seen[2]["chat_template_kwargs"], {"enable_thinking": False})
         self.assertEqual([a["action"] for a in out], ["back", "back"])
+
+    def test_the_same_when_streamed(self):
+        for effort, asked, off in (("high", {"effort": "high"}, "_no_effort"), ("none", {"enabled": False}, "_no_reasoning_off")):
+            seen = []
+
+            def stream(client, body, on_delta=None):
+                seen.append(body)
+                if "reasoning" in body:
+                    raise RuntimeError("HTTP 422: unknown field")
+                return self.OK, "stop", 1.0, 1.0
+            with mock.patch.object(L.LiveCuaVlmClient, "_post_chat_stream", stream), mock.patch.object(L.LiveCuaVlmClient, off, set()):
+                vlm = L.LiveCuaVlmClient("http://127.0.0.1:9", "m", reasoning_effort=effort, stream=True)
+                got = [vlm.next_action("Goal", b"x", 800, 600, temperature=0.6)["action"] for _ in range(2)]
+            self.assertEqual((got, [b.get("reasoning") for b in seen], [b["temperature"] for b in seen]), (["back", "back"], [asked, None, None], [0.6] * 3))
 
     def test_thoughts_without_an_answer_are_asked_again_without_thinking(self):
         seen, out = self.bodies(("", "length"), self.OK)
@@ -354,6 +371,128 @@ class Thinking(unittest.TestCase):
             t.join(3)
             self.assertLess(time.monotonic() - t0, 0.5)
         self.assertEqual(out["res"]["status"], "preempted")
+
+
+def texts_and_pictures(message):
+    parts = message["content"] if isinstance(message["content"], list) else [{"type": "text", "text": message["content"]}]
+    return "".join(p.get("text", "") for p in parts), sum(p["type"] == "image_url" for p in parts)
+
+
+class Remembering(unittest.TestCase):
+    """Earlier turns go along as a conversation: ten of them, two with their picture, none with a secret."""
+
+    PAST = [{"role": "user", "content": [{"type": "text", "text": "Earlier turn 1"}]}, {"role": "assistant", "content": "\u00abback!\u00bb"}]
+
+    def ask(self, *replies, **kw):
+        seen, left = [], list(replies)
+
+        def chat(client, body):
+            seen.append(json.loads(json.dumps(body)))
+            got = left.pop(0)
+            if isinstance(got, Exception):
+                raise got
+            return {"choices": [{"message": {"content": got}, "finish_reason": "stop"}]}, 1.0
+        with mock.patch.object(L.LiveCuaVlmClient, "_post_chat", chat), mock.patch.object(L.LiveCuaVlmClient, "_no_history", set()), \
+                mock.patch.object(L.LiveCuaVlmClient, "_no_reasoning_off", {("http://127.0.0.1:9", "m")}):
+            vlm = L.LiveCuaVlmClient("http://127.0.0.1:9", "m")
+            out = [vlm.next_action("Now", b"x", 800, 600, **kw) for _ in range(len([r for r in replies if r == Thinking.OK]))]
+        return seen, out
+
+    def test_it_goes_between_the_rules_and_this_turn_and_is_never_changed(self):
+        past = json.loads(json.dumps(self.PAST))
+        seen, _ = self.ask("hm", Thinking.OK, history=past, temperature=0.6)
+        self.assertEqual([m["role"] for m in seen[0]["messages"]], ["system", "user", "assistant", "user"])
+        self.assertEqual(seen[0]["messages"][1:3], self.PAST)
+        self.assertEqual([m["role"] for m in seen[1]["messages"][4:]], ["assistant", "user"])  # the retry
+        self.assertEqual([b["temperature"] for b in seen], [0.6, 0.6])
+        self.assertEqual(past, self.PAST)
+        seen, _ = self.ask(Thinking.OK)
+        self.assertEqual(([m["role"] for m in seen[0]["messages"]], seen[0]["temperature"]), (["system", "user"], 0.0))
+
+    def test_a_server_that_refuses_it_is_asked_without_it_from_then_on(self):
+        seen, out = self.ask(RuntimeError("HTTP 400: at most 1 image"), Thinking.OK, Thinking.OK, history=self.PAST)
+        self.assertEqual(([len(b["messages"]) for b in seen], len(out)), ([4, 2, 2], 2))
+        for exc in ("HTTP 401: key", "HTTP 429: slow down", "HTTP 503: busy"):
+            with self.assertRaises(RuntimeError):
+                self.ask(RuntimeError(exc), Thinking.OK, history=self.PAST)
+
+    def run_with(self, replies, secret=lambda x: False, page=None, **cfg):
+        """The bodies of one run on a page where nothing has an effect; secret(x): whether the field at x holds a password."""
+        cdp, seen, left = page or FakeCdp(), [], list(replies)
+        cdp.action_target = lambda x=None, y=None, el_id=None: {"name": f"Field {x}", "role": "password" if secret(x) else "input"}
+        cdp.shots, cdp.page_text = 0, lambda: ["Form"]
+
+        def shot(max_width=1024, quality=70):
+            cdp.shots += 1
+            return b"\xff\xd8" + b"%03d" % cdp.shots + b"\xff\xd9", 800, 600
+        cdp.screenshot_jpeg = shot
+
+        def chat(client, body):
+            if body["messages"][0]["role"] != "system":  # whether it is really done
+                return {"choices": [{"message": {"content": '{"asked":"none","missing":"none"}'}}]}, 1.0
+            seen.append(json.loads(json.dumps(body)))
+            return {"choices": [{"message": {"content": left.pop(0)}, "finish_reason": "stop"}]}, 1.0
+        conf = VLMConfig(base_url="http://127.0.0.1:9", model="m", live_thinking="none", live_stream_actions=False, **cfg)
+        with mock.patch.object(L.LiveCuaVlmClient, "_post_chat", chat), mock.patch.multiple(L, EFFECT_S=0.01, LINK_WAIT_S=0.01, SLOW_EFFECT_S=0.01):
+            res = L.run_live_cdp_goal("Fill it in", TAB, cdp_client=cdp, vlm_config=conf, max_steps=len(replies), allow_categories=["auth"])
+        self.assertEqual(res["status"], "done", res)
+        return seen
+
+    def test_a_long_run_keeps_ten_turns_and_two_pictures(self):
+        n = 40
+        seen = self.run_with([f"\u00abclick!{20 * i},500\u00bb" for i in range(1, n)] + ['\u00abdone!"ok"\u00bb'])
+        self.assertEqual(len(seen), n)
+        for turn, body in enumerate(seen, 1):
+            system, *past, now = body["messages"]
+            kept = min(turn - 1, L.HISTORY_TURNS)
+            self.assertEqual([m["role"] for m in past], ["user", "assistant"] * kept)
+            users = [texts_and_pictures(m) for m in past[::2]]
+            self.assertEqual([p for _, p in users], [0] * (kept - min(kept, 2)) + [1] * min(kept, 2), turn)
+            self.assertEqual([t.split(":")[0] for t, _ in users], [f"Earlier turn {i}" for i in range(turn - kept, turn)])
+            self.assertEqual([m["content"] for m in past[1::2]], [f"\u00abclick!{20 * i},500\u00bb" for i in range(turn - kept, turn)])
+            self.assertEqual(texts_and_pictures(now)[1], 1)
+            self.assertRegex(texts_and_pictures(now)[0], rf"\nTurn {turn} of {n} \| Elapsed: \d+\.\ds \| Today: ")
+        self.assertRegex(users[0][0], r"^Earlier turn 30: https://example\.com/ \| Example \| outcome: clicked .*NO_CHANGE$")
+        shots = [base64.b64decode(p["image_url"]["url"].split(",")[1])[2:5] for m in seen[-1]["messages"][1:] if isinstance(m["content"], list)
+                 for p in m["content"] if p["type"] == "image_url"]
+        self.assertEqual(shots, [b"038", b"039", b"040"])
+
+    def test_a_zoom_takes_the_place_of_a_picture(self):
+        page = FakeCdp()
+        page.zoom_jpeg = lambda x, y: b"zoom"
+        seen = self.run_with(["\u00abclick!100,500\u00bb", "\u00abclick!200,500\u00bb", "\u00abzoom!300,500\u00bb", '\u00abdone!"ok"\u00bb'], page=page)
+        self.assertEqual([[texts_and_pictures(m)[1] for m in b["messages"] if m["role"] == "user"] for b in seen], [[1], [1, 1], [1, 1, 1], [0, 0, 1, 2]])
+
+    def test_typed_passwords_stay_out_and_other_text_stays_in(self):
+        key = "sk-abcdefghijklmnop1234"
+        for compact, first in ((True, '\u00abnote!"it is hunter22"\u00bb\u00abclick_type!500,500,"hunter22"\u00bb'),
+                               (True, '\u00abclick_type!100,500,"Ann"\u00bb\u00abclick_type!500,500,"hunter22"\u00bb'),
+                               (False, '{"action":"click_type","x":500,"y":500,"text":"hunter22","note":"hunter22","why":"hunter22"}')):
+            seen = self.run_with([first, '\u00abclick_type!100,500,"Ann"\u00bb', f'\u00abclick_type!200,500,"{key}"\u00bb', '\u00abdone!"ok"\u00bb'],
+                                 secret=lambda x: x is not None and x > 300, live_compact_actions=compact)
+            self.assertEqual(len(seen[-1]["messages"]), 8)
+            said = json.dumps([b["messages"] for b in seen])
+            self.assertNotIn("hunter22", said, first)
+            self.assertNotIn(key, json.dumps([b["messages"][1:-1] for b in seen]))
+            self.assertEqual(seen[-1]["messages"][4]["content"], '\u00abclick_type!100,500,"Ann"\u00bb')  # nothing it could take for a word to type
+
+    def test_it_can_be_switched_off(self):
+        seen = self.run_with(["\u00abclick!100,500\u00bb", "\u00abclick!200,500\u00bb", '\u00abdone!"ok"\u00bb'], live_history=False)
+        self.assertEqual([len(b["messages"]) for b in seen], [2, 2, 2])
+        for env, want in (({}, True), ({"OMA_USE_LIVE_HISTORY": "0"}, False), ({"OMA_USE_LIVE_HISTORY": "false"}, False), ({"OMA_USE_LIVE_HISTORY": "1"}, True)):
+            self.assertIs(load_vlm_config("/nonexistent", env).live_history, want, env)
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "c.toml")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("[live]\nhistory = false\n")
+            self.assertIs(load_vlm_config(path, {}).live_history, False)
+            self.assertIs(load_vlm_config(path, {"OMA_USE_LIVE_HISTORY": "1"}).live_history, True)
+
+    def test_a_run_that_repeats_itself_is_asked_more_freely(self):
+        same = "\u00abclick!100,500\u00bb"
+        seen = self.run_with([same, same, "\u00abclick!200,500\u00bb", "\u00abclick!300,500\u00bb", '\u00abdone!"ok"\u00bb'])
+        self.assertEqual([b["temperature"] for b in seen], [0.0, 0.0, L.LOOP_TEMPERATURE, 0.0, 0.0])
+        self.assertEqual(["Repeated NO_CHANGE" in texts_and_pictures(b["messages"][-1])[0] for b in seen], [False, False, True, False, False])
 
 
 class NoFilm(unittest.TestCase):

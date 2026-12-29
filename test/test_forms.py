@@ -119,7 +119,7 @@ class Effects(H.Browser):
             began = time.monotonic()
             res = L.run_live_cdp_goal("name", {"ws_url": self.ws, "url": self.base, "title": "T"}, vlm_config=cfg, max_steps=3, isolated=True)
             self.assertLess(time.monotonic() - began, 6.0)
-            asked = srv.bodies[1]["messages"][1]["content"][0]["text"]
+            asked = srv.bodies[1]["messages"][-1]["content"][0]["text"]
         self.assertTrue(res["ok"], res)
         self.assertEqual(self.js("a.value"), "Alice")
         self.assertIs(res["steps"][0]["result"]["changed"], True)

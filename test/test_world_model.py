@@ -455,7 +455,7 @@ class ScriptedVlm(live.LiveCuaVlmClient):
         self.replies, self.prompts = list(replies), []
 
     def _post_chat(self, body):
-        self.prompts.append(body["messages"][1]["content"][0]["text"])
+        self.prompts.append([m["content"] for m in body["messages"] if m["role"] == "user"][-1][0]["text"])
         return {"choices": [{"message": {"content": self.replies.pop(0)}}]}, 1.0
 
 
