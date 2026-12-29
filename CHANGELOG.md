@@ -2,6 +2,20 @@
 
 All notable updates to `oma-use` are documented here so users and contributors can see what changed and why.
 
+## v0.6.4 (2026-12-28)
+
+### Real-Time Live Monitoring & Multi-Turn Browser Agent
+- **Event-driven `wait` with clock-tick filtering:** `wait` now polls live page text, controls, and field values every `0.25 s` and wakes immediately when meaningful content changes (with scrubbed change snippets), while sleeping cleanly through ticking clocks, timers, `HHMM/SS` UTC clocks, and countdown numbers (still waking when a countdown hits `0`). Secret-safe: dashboards with an empty password/PIN input still wake on visible text changes while filled secret fields and login/payment pages remain strictly protected.
+- **Rolling multi-turn conversation history & elapsed wall clock:** Live browser runs now keep a sliding window of up to 10 recent turns (with screenshots on the last 2 prior turns plus the current turn, and older turns collapsed to scrubbed text summaries) and display `Elapsed: Ns` on every turn, giving the agent episodic memory across multi-screen/modal flows and improving prefix caching. Configurable via `[live] history = false` or `OMA_USE_LIVE_HISTORY=0`.
+- **Disabled control awareness:** Disabled controls (`disabled` / `aria-disabled="true"` / disabled `<fieldset>`) are now tagged `[disabled]` in `UI:` and report immediate `NO_CHANGE ('<name>' is disabled — ...)` feedback at click time without hiding enabled sibling controls of the same name.
+- **Loop-breaker hints & temperature recovery:** Detects repeated `NO_CHANGE` clicks as well as 2-step and 3-step interactive action cycles (even across intervening `read_text`, `zoom`, or `wait` turns), injects an advisory hint, and bumps sampling temperature (`0.6`) on loop-recovery turns to escape deterministic repetition.
+- **Scrollable panel routing & edge containment:** `scroll!"Panel Name",down,5` now routes cleanly to matching listed `Scrollables` when no offscreen heading matches, and wheel-scrolling at the edge of an inner panel stops cleanly instead of scrolling the page behind it.
+- **Cloud-router reasoning compatibility:** Adds `minimal` reasoning effort support (`[live] thinking = "minimal"` / `OMA_USE_LIVE_THINKING=minimal`), sends `reasoning: {"effort": ...}` alongside `reasoning_effort`, and sends `reasoning: {"enabled": false}` on `effort="none"` / retry turns with automatic `HTTP 4xx` fallback for servers that omit those fields.
+
+**Full Changelog:** https://github.com/itskaitou/oma-use/compare/v0.6.3...v0.6.4
+
+---
+
 ## v0.6.3 (2026-12-28)
 
 ### Multi-Action Compact Batching & Live Browser Loop
