@@ -336,7 +336,8 @@ def execute_ws_action(
                 "ok": False,
                 "status": "no_zero_seat_target",
                 "workspaces": list(ws_tuple),
-                "reason": f"No CDP browser tab found on workspace(s) {list(ws_tuple)}",
+                "reason": f"No CDP browser tab or app window found on workspace(s) {list(ws_tuple)}. An Electron app can be "
+                          f"driven here only if it was started with a debugging port: oma-use launch --workspace {ws_tuple[0]} --cdp <app>",
             }
 
         target_ws = tab.get("workspace") or ws_tuple[0]

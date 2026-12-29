@@ -1301,7 +1301,8 @@ def run_workspace_native_goal(
             "workspace": target_ws,
             "app": app_cls,
             "windows_touched": [win_addr] if win_addr else [],
-            "reason": "Zero-seat native AT-SPI2 lane supports explicit 'click <control>' or 'type \"<text>\" into <control>' goals.",
+            "reason": "Zero-seat native AT-SPI2 lane supports explicit 'click <control>' or 'type \"<text>\" into <control>' goals. "
+                      f"For any other goal, an Electron app must be started with a debugging port: oma-use launch --workspace {target_ws} --cdp <app>",
             "total_ms": round((time.monotonic() - t0) * 1000.0, 1),
         }
 

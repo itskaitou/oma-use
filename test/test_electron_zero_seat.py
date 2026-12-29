@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "lib"))
@@ -222,6 +223,21 @@ class TestElectronZeroSeatDiscovery(unittest.TestCase):
         self.assertEqual(cdp.clicks, [])
         self.assertTrue(any(m == "Input.insertText" and p.get("text") == "Custom frontend" for m, p in cdp.calls))
         self.assertTrue(any(m == "Input.dispatchKeyEvent" and p.get("key") == "Enter" for m, p in cdp.calls))
+
+
+class TestAppWithoutDebuggingPort(unittest.TestCase):
+    def test_refusals_say_how_to_start_it(self) -> None:
+        import oma_use_native_live as native_live
+
+        win = {"address": "0x5", "class": "com.example.App", "title": "App", "workspace": {"id": 5}, "at": [0, 0], "size": [800, 900]}
+        state = {"windows": [win], "monitors": []}
+        with mock.patch.dict(os.environ, {"OMA_USE_LIVE_CDP_URL": "http://127.0.0.1:1"}):
+            read = execute_ws_action("read", workspaces="5", rpc_fn=lambda m, _p=None: state if m == "state" else {"ok": True})
+        self.assertEqual(read["status"], "no_zero_seat_target")
+        run = native_live.run_workspace_native_goal("tidy up the sidebar", live_state=state, workspaces={5}, rpc_fn=lambda m, _p=None: {"ok": True})
+        self.assertEqual(run["status"], "no_zero_seat_plan")
+        for res in (read, run):
+            self.assertIn("oma-use launch --workspace 5 --cdp", res["reason"])
 
 
 class TestSeatLeakGuardsAndWorkspaceLaunch(unittest.TestCase):
