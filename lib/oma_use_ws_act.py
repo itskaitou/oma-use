@@ -27,7 +27,7 @@ from oma_use_cdp_live import (  # noqa: E402
     list_live_cdp_tabs,
 )
 from oma_use_runner import SafetyGuard, _load_oma_used, load_safety_policy  # noqa: E402
-from oma_used_skydive import parse_workspaces  # noqa: E402
+from oma_used_skydive import WorkspaceContainmentGuard, discover_hyprland_signature, parse_workspaces  # noqa: E402
 
 
 _SPECIAL_KEYS: dict[str, tuple[str, str, int]] = {
@@ -347,7 +347,37 @@ def execute_ws_action(
             or os.environ.get("OMA_ALLOW_LIVE_DISPLAY") == "1"
             or os.environ.get("OMA_USE_ALLOW_LIVE_RUN") == "1"
         )
-        guard_focus = own_cdp and bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")) and live_allowed
+        hypr_sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") or ""
+        if own_cdp and live_allowed and not hypr_sig:
+            hypr_sig = discover_hyprland_signature()
+            if hypr_sig:
+                os.environ["HYPRLAND_INSTANCE_SIGNATURE"] = hypr_sig
+        guard_focus = own_cdp and bool(hypr_sig) and live_allowed
+        containment_guard: WorkspaceContainmentGuard | None = None
+        if guard_focus and action in ("click", "type", "key", "open-tab", "navigate"):
+            try:
+                containment_guard = WorkspaceContainmentGuard(
+                    set(ws_tuple),
+                    target_workspace=int(target_ws),
+                    initial_state=live_st if isinstance(live_st, dict) else None,
+                )
+                if not containment_guard.start():
+                    containment_guard = None
+            except Exception:
+                containment_guard = None
+
+        def _finish_contained(out_dict: dict[str, Any], settle_s: float = 0.0) -> dict[str, Any]:
+            if containment_guard is not None:
+                if settle_s > 0:
+                    time.sleep(settle_s)
+                try:
+                    containment_guard.stop()
+                except Exception:
+                    pass
+                cw = containment_guard.contained_windows
+                if cw:
+                    out_dict["contained_windows"] = cw
+            return out_dict
 
         if action == "open-tab":
             target_url = str(url or text or name or "").strip()
@@ -355,19 +385,19 @@ def execute_ws_action(
                 out = _open_tab_in_same_window(tab, target_url, cdp_client=cdp_client)
             out.setdefault("workspace", target_ws)
             out["total_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
-            return out
+            return _finish_contained(out)
 
         if action == "navigate":
             target_url = str(url or text or name or "").strip()
             if not target_url or not target_url.startswith(("http://", "https://", "file://")):
-                return {"ok": False, "status": "error", "error": "url must start with http://, https://, or file://", "workspace": target_ws}
+                return _finish_contained({"ok": False, "status": "error", "error": "url must start with http://, https://, or file://", "workspace": target_ws})
             cdp = cdp_client or CdpPageClient(tab["ws_url"])
             if own_cdp:
                 cdp.connect()
             try:
                 with _no_focus_steal(guard_focus, settle_s=0.25):
                     cdp.call("Page.navigate", {"url": target_url}, timeout=4.0)
-                return {
+                return _finish_contained({
                     "ok": True,
                     "status": "done",
                     "lane": "workspace_cdp",
@@ -375,7 +405,7 @@ def execute_ws_action(
                     "workspace": target_ws,
                     "url": target_url,
                     "total_ms": round((time.monotonic() - t0) * 1000.0, 1),
-                }
+                })
             finally:
                 if own_cdp:
                     cdp.close()
@@ -472,7 +502,7 @@ def execute_ws_action(
             else:
                 return {"ok": False, "status": "error", "error": f"unknown workspace action '{action}'"}
 
-            return {
+            return _finish_contained({
                 "ok": True,
                 "status": "done",
                 "lane": "workspace_cdp",
@@ -482,8 +512,13 @@ def execute_ws_action(
                 "x": round(tx, 1),
                 "y": round(ty, 1),
                 "total_ms": round((time.monotonic() - t0) * 1000.0, 1),
-            }
+            }, settle_s=0.35 if action in ("click", "key") else 0.0)
         finally:
+            if containment_guard is not None:
+                try:
+                    containment_guard.stop()
+                except Exception:
+                    pass
             if hasattr(cdp, "set_focus_emulation"):
                 try:
                     cdp.set_focus_emulation(False)

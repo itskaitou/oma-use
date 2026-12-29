@@ -24,6 +24,11 @@ from oma_use_cdp_live import (  # noqa: E402
     find_live_cdp_tab,
 )
 from oma_use_ws_act import execute_ws_action  # noqa: E402
+from oma_used_skydive import (  # noqa: E402
+    WorkspaceContainmentGuard,
+    _legacy_to_lua_dispatch,
+    discover_hyprland_signature,
+)
 
 
 def _free_port() -> int:
@@ -318,6 +323,103 @@ echo "ok"
                 log = fh.read()
             self.assertIn(f"--remote-debugging-port={data['cdp_port']}", log)
             self.assertIn('hl.dsp.window.move({ workspace = "5", follow = false, window = "address:0x1234" })', log)
+
+    def test_containment_guard_lua_dispatch_catches_folder_picker_and_electron_child_class(self) -> None:
+        self.assertEqual(
+            _legacy_to_lua_dispatch("movetoworkspacesilent 5,address:0xabc1"),
+            'hl.dsp.window.move({ workspace = "5", follow = false, window = "address:0xabc1" })',
+        )
+        self.assertEqual(
+            _legacy_to_lua_dispatch("focuswindow address:0x9999"),
+            'hl.dsp.focus({ window = "address:0x9999" })',
+        )
+
+        # Verify real _default_dispatch hits Lua Hyprland batch (no legacy syntax error!)
+        with tempfile.TemporaryDirectory(prefix="oma-lua-contain-") as tmp:
+            hypr_log = os.path.join(tmp, "hypr.log")
+            hyprctl = os.path.join(tmp, "hyprctl")
+            with open(hyprctl, "w", encoding="utf-8") as fh:
+                fh.write(f'#!/usr/bin/env bash\necho "$@" >> "{hypr_log}"\necho "ok"\n')
+            os.chmod(hyprctl, os.stat(hyprctl).st_mode | stat.S_IEXEC)
+
+            old_path = os.environ.get("PATH", "")
+            os.environ["PATH"] = f"{tmp}:{old_path}"
+            try:
+                guard = WorkspaceContainmentGuard(
+                    {5},
+                    target_workspace=5,
+                    initial_state={
+                        "windows": [
+                            {"address": "0x5555", "class": "com.example.ElectronApp", "title": "Studio", "workspace": {"id": 5}, "pid": 500},
+                            {"address": "0x9999", "class": "brave-browser", "title": "Feed", "workspace": {"id": 3}, "pid": 300, "focused": True},
+                        ]
+                    },
+                    lookup_pid_fn=lambda _a: 9999,  # Different child PID!
+                )
+                # 1. Modal child of leased Electron class on ws 3 -> caught by leased_class!
+                ev1 = guard.handle_event_line("openwindow>>aaaa,3,com.example.ElectronApp,Custom frontend")
+                self.assertIsNotNone(ev1)
+                assert ev1 is not None
+                self.assertEqual(ev1["to_workspace"], 5)
+                self.assertIn("leased_class", ev1["reason"])
+
+                # 2. Folder picker portal on ws 3 -> caught by _CONTAINABLE_POPUP_RE!
+                ev2 = guard.handle_event_line("openwindow>>bbbb,3,org.example.FileManager,Select Folder")
+                self.assertIsNotNone(ev2)
+                assert ev2 is not None
+                self.assertEqual(ev2["to_workspace"], 5)
+                self.assertEqual(ev2["reason"], "portal_or_dialog_popup")
+
+                # 3. Web-app portal picker (?mode=picker) on ws 3 -> caught immediately!
+                ev3 = guard.handle_event_line("openwindow>>cccc,3,chrome-127.0.0.1__-Default,127.0.0.1:8080/?mode=picker&session=abc")
+                self.assertIsNotNone(ev3)
+                assert ev3 is not None
+                self.assertEqual(ev3["to_workspace"], 5)
+                self.assertEqual(ev3["reason"], "portal_or_dialog_popup")
+
+                # 4. Unrelated user browser window on ws 3 (shared class, different PID) is NOT hijacked!
+                guard_shared = WorkspaceContainmentGuard(
+                    {5},
+                    target_workspace=5,
+                    initial_state={
+                        "windows": [
+                            {"address": "0x5556", "class": "brave-browser", "title": "Agent Tab", "workspace": {"id": 5}, "pid": 501},
+                            {"address": "0x9999", "class": "brave-browser", "title": "User Tab", "workspace": {"id": 3}, "pid": 300, "focused": True},
+                        ]
+                    },
+                    lookup_pid_fn=lambda _a: 300,
+                )
+                self.assertIsNone(guard_shared.handle_event_line("openwindow>>dddd,3,brave-browser,User New Window"))
+
+                with open(hypr_log, encoding="utf-8") as fh:
+                    log = fh.read()
+                self.assertIn('hl.dsp.window.move({ workspace = "5", follow = false, window = "address:0xaaaa" })', log)
+                self.assertIn('hl.dsp.window.move({ workspace = "5", follow = false, window = "address:0xbbbb" })', log)
+                self.assertIn('hl.dsp.window.move({ workspace = "5", follow = false, window = "address:0xcccc" })', log)
+                self.assertIn('hl.dsp.focus({ window = "address:0x9999" })', log)
+                self.assertNotIn("movetoworkspacesilent", log)
+            finally:
+                os.environ["PATH"] = old_path
+
+    def test_discover_hyprland_signature_without_env(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="oma-hypr-sig-") as tmp:
+            sig_dir = os.path.join(tmp, "hypr", "mock_sig_12345")
+            os.makedirs(sig_dir, exist_ok=True)
+            sock_path = os.path.join(sig_dir, ".socket2.sock")
+            with open(sock_path, "w", encoding="utf-8") as fh:
+                fh.write("")
+            old_sig = os.environ.pop("HYPRLAND_INSTANCE_SIGNATURE", None)
+            old_rt = os.environ.get("XDG_RUNTIME_DIR")
+            os.environ["XDG_RUNTIME_DIR"] = tmp
+            try:
+                self.assertEqual(discover_hyprland_signature(), "mock_sig_12345")
+            finally:
+                if old_sig is not None:
+                    os.environ["HYPRLAND_INSTANCE_SIGNATURE"] = old_sig
+                if old_rt is not None:
+                    os.environ["XDG_RUNTIME_DIR"] = old_rt
+                else:
+                    os.environ.pop("XDG_RUNTIME_DIR", None)
 
 
 if __name__ == "__main__":

@@ -668,10 +668,60 @@ _AUTH_OR_PICKER_RE = __import__("re").compile(
 )
 
 _CONTAINABLE_POPUP_RE = __import__("re").compile(
-    r"xdg-desktop-portal|file\s*picker|filechooser|open\s+files?|save\s+(as|file)|choose\s+files?|"
-    r"select\s+(a\s+)?files?|wants\s+to\s+(save|open)|zenity|kdialog|print\s+preview",
+    r"xdg-desktop-portal|mode=picker|files?\s*picker|folder\s*picker|filechooser|"
+    r"open\s+(a\s+)?(files?|folder|directory)|save\s+(as|file)|"
+    r"choose\s+(a\s+)?(files?|folder|directory)|select\s+(a\s+)?(files?|folder|directory)|"
+    r"wants\s+to\s+(save|open)|zenity|kdialog|print\s+preview",
     __import__("re").I,
 )
+
+_TERMINAL_CLASS_RE = __import__("re").compile(
+    r"^(?:foot|alacritty|kitty|wezterm|ghostty|gnome-terminal|konsole|xterm|urxvt|st)$",
+    __import__("re").I,
+)
+
+
+def discover_hyprland_signature() -> str:
+    """Return HYPRLAND_INSTANCE_SIGNATURE from env or live $XDG_RUNTIME_DIR/hypr/*/.socket2.sock."""
+    sig = str(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") or "").strip()
+    if sig:
+        return sig
+    rt = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    hypr_dir = os.path.join(rt, "hypr")
+    if not os.path.isdir(hypr_dir):
+        return ""
+    candidates: list[tuple[float, str]] = []
+    try:
+        for entry in os.listdir(hypr_dir):
+            cand = os.path.join(hypr_dir, entry, ".socket2.sock")
+            if os.path.exists(cand):
+                try:
+                    mtime = os.path.getmtime(cand)
+                except OSError:
+                    mtime = 0.0
+                candidates.append((mtime, entry))
+    except OSError:
+        return ""
+    if not candidates:
+        return ""
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return candidates[0][1]
+
+
+def _legacy_to_lua_dispatch(cmd: str) -> str | None:
+    """Translate legacy Hyprland dispatchers used by containment to Hyprland 0.57+ Lua hl.dsp.* calls."""
+    s = str(cmd or "").strip()
+    if s.startswith("movetoworkspacesilent "):
+        rest = s[len("movetoworkspacesilent "):].strip()
+        if "," in rest:
+            ws, target = rest.split(",", 1)
+            ws = ws.strip().replace("\\", "\\\\").replace('"', '\\"')
+            target = target.strip().replace("\\", "\\\\").replace('"', '\\"')
+            return f'hl.dsp.window.move({{ workspace = "{ws}", follow = false, window = "{target}" }})'
+    elif s.startswith("focuswindow "):
+        target = s[len("focuswindow "):].strip().replace("\\", "\\\\").replace('"', '\\"')
+        return f'hl.dsp.focus({{ window = "{target}" }})'
+    return None
 
 
 def build_silent_launch_cmd(workspace: int, command: str) -> list[str]:
@@ -868,6 +918,7 @@ class WorkspaceContainmentGuard:
             min(self.leased_workspaces) if self.leased_workspaces else 1
         )
         self.leased_pids: set[int] = {int(p) for p in (leased_pids or set()) if int(p) > 0}
+        self.leased_classes: set[str] = set()
         self._socket2_path = socket2_path
         self._dispatch_fn = dispatch_fn
         self._lookup_pid_fn = lookup_pid_fn
@@ -891,6 +942,7 @@ class WorkspaceContainmentGuard:
     def _init_from_state(self, st: dict[str, Any] | None) -> None:
         if not isinstance(st, dict):
             return
+        non_leased_classes: set[str] = set()
         for w in st.get("windows") or []:
             if not isinstance(w, dict):
                 continue
@@ -904,13 +956,20 @@ class WorkspaceContainmentGuard:
                 ws_id = int(ws) if ws is not None else None
             except (TypeError, ValueError):
                 ws_id = None
-            if ws_id in self.leased_workspaces and w.get("pid"):
-                try:
-                    self.leased_pids.add(int(w["pid"]))
-                except (TypeError, ValueError):
-                    pass
+            cls = str(w.get("class") or w.get("app_id") or "").strip().lower()
+            if ws_id in self.leased_workspaces:
+                if w.get("pid"):
+                    try:
+                        self.leased_pids.add(int(w["pid"]))
+                    except (TypeError, ValueError):
+                        pass
+                if cls and not _TERMINAL_CLASS_RE.match(cls):
+                    self.leased_classes.add(cls)
+            elif cls:
+                non_leased_classes.add(cls)
             if w.get("focused") and addr and (ws_id not in self.leased_workspaces):
                 self._last_human_active = addr
+        self.leased_classes -= non_leased_classes
         aw = st.get("active_window")
         if isinstance(aw, dict) and aw.get("address"):
             aw_addr = self._norm_addr(str(aw["address"]))
@@ -922,24 +981,26 @@ class WorkspaceContainmentGuard:
         with self._lock:
             return [dict(e) for e in self._contained_events]
 
+    def _hypr_env(self) -> dict[str, str]:
+        env = dict(os.environ)
+        if not env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+            sig = discover_hyprland_signature()
+            if sig:
+                env["HYPRLAND_INSTANCE_SIGNATURE"] = sig
+        return env
+
     def _resolve_socket2_path(self) -> str:
         if self._socket2_path:
             return self._socket2_path
         rt = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
-        sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") or ""
+        sig = discover_hyprland_signature()
         if not sig:
-            hypr_dir = os.path.join(rt, "hypr")
-            if os.path.isdir(hypr_dir):
-                for entry in sorted(os.listdir(hypr_dir)):
-                    cand = os.path.join(hypr_dir, entry, ".socket2.sock")
-                    if os.path.exists(cand):
-                        return cand
             return ""
         return os.path.join(rt, "hypr", sig, ".socket2.sock")
 
     def _default_lookup_pid(self, addr: str) -> int | None:
         try:
-            out = subprocess.check_output(["hyprctl", "clients", "-j"], text=True, timeout=0.6)
+            out = subprocess.check_output(["hyprctl", "clients", "-j"], text=True, timeout=0.6, env=self._hypr_env())
             for cl in json.loads(out):
                 if self._norm_addr(str(cl.get("address") or "")) == addr:
                     return int(cl.get("pid") or 0) or None
@@ -950,12 +1011,38 @@ class WorkspaceContainmentGuard:
     def _default_dispatch(self, batch_cmds: list[str]) -> None:
         if not batch_cmds:
             return
+        env = self._hypr_env()
+        lua_cmds = [_legacy_to_lua_dispatch(c) for c in batch_cmds]
+        if all(lc is not None for lc in lua_cmds):
+            try:
+                if len(lua_cmds) == 1:
+                    proc = subprocess.run(
+                        ["hyprctl", "dispatch", str(lua_cmds[0])],
+                        capture_output=True,
+                        text=True,
+                        timeout=0.8,
+                        env=env,
+                    )
+                else:
+                    batch = " ; ".join(f"dispatch {c}" for c in lua_cmds)
+                    proc = subprocess.run(
+                        ["hyprctl", "--batch", batch],
+                        capture_output=True,
+                        text=True,
+                        timeout=0.8,
+                        env=env,
+                    )
+                out = (proc.stdout or "") + (proc.stderr or "")
+                if proc.returncode == 0 and "error:" not in out.lower() and "unknown request" not in out.lower():
+                    return
+            except Exception:
+                pass
         try:
             if len(batch_cmds) == 1:
-                subprocess.run(["hyprctl", "dispatch", *batch_cmds[0].split(" ", 1)], capture_output=True, timeout=0.8)
+                subprocess.run(["hyprctl", "dispatch", *batch_cmds[0].split(" ", 1)], capture_output=True, timeout=0.8, env=env)
             else:
                 batch = " ; ".join(f"dispatch {c}" for c in batch_cmds)
-                subprocess.run(["hyprctl", "--batch", batch], capture_output=True, timeout=0.8)
+                subprocess.run(["hyprctl", "--batch", batch], capture_output=True, timeout=0.8, env=env)
         except Exception:
             pass
 
@@ -1064,6 +1151,8 @@ class WorkspaceContainmentGuard:
             pid = lookup(addr)
             if pid is not None and pid in self.leased_pids:
                 return f"leased_pid:{pid}"
+        if cls and cls.strip().lower() in self.leased_classes:
+            return f"leased_class:{cls.strip()}"
         return ""
 
     def start(self) -> bool:
