@@ -28,6 +28,10 @@ H.PAGES.update({
     "/results": f"<title>Results</title><a target=_blank href='/course' style='{BOX};top:20px'>Course</a>"
                 f"<button style='{BOX};top:80px' onclick=\"setTimeout(()=>window.open('/course'),700)\">Late course</button><script>var n=0</script>",
     "/course": f"<title>Course</title><h1>Global Health course</h1><button style='{BOX};top:80px' onclick='document.title=\"Bio\"'>Bio</button>",
+    "/tall": f"<title>Tall</title><style>.f{{position:fixed;left:20px;width:260px;height:40px}}</style><div style='height:23576px'>Long text about us.</div>"
+             "<button class=f style='top:20px' onclick='n++;h.textContent=\"Shown \"+n'>Show</button><button class=f style='top:80px' onclick='n++'>Dead</button>"
+             "<button class=f style='top:140px' onclick='n++;m.getContext(\"2d\").fillRect(0,0,700,300)'>Draw</button><input id=q class=f style='top:200px' aria-label=Search>"
+             "<h1 id=h class=f style='top:240px'>Start</h1><canvas id=m width=700 height=300 class=f style='top:290px;width:700px;height:300px'></canvas><script>var n=0</script>",
     "/filling": "<title>Filling</title><h1>Field</h1><p>Declination 4</p><script>setTimeout(()=>document.body.insertAdjacentHTML('beforeend','<p>Total 51 uT</p>'),1300)</script>",
 })
 
@@ -135,6 +139,62 @@ class Scrolling(H.Browser):
         self.assertEqual(res["status"], "done")
         self.assertIn("SCROLLING IS OFF", vlm.prompts[-2])
         self.assertNotIn("SCROLLING IS OFF", vlm.prompts[-1])
+
+    def last_turn(self, *then, path="/tall", max_steps=20, **kw):
+        """Scroll on until only one more action is allowed, then do these. (result, model, prompts from that turn on)"""
+        first = L.SCROLLS_MAX + L.SCROLLS_REFUSED_END
+        res, vlm = self.go("find the tokenizer page", *[scroll("down")] * first, *then, path=path, max_steps=max_steps, **kw)
+        self.assertTrue(all("LAST turn" not in p for p in vlm.prompts[:first]))
+        self.assertIn("LAST turn", vlm.prompts[first])
+        return res, vlm, vlm.prompts[first:]
+
+    def test_on_the_last_turn_more_scrolling_or_waiting_ends_it(self):
+        for act in (scroll("down"), scroll("up"), {"action": "wait", "seconds": 0.5}):
+            res, _, asked = self.last_turn(act)
+            self.assertEqual((res["ok"], res["status"], res["error"], len(asked)), (False, "stuck", L.STUCK, 1), act)
+        self.assertIn("Click the best match", asked[0])
+        self.assertIn("Do not scroll or wait", asked[0])
+
+    def test_on_the_last_turn_an_action_that_works_goes_on(self):
+        for act in (click(40), {"action": "navigate", "url": self.base + "/course"}, {"action": "back"}, {"action": "click_type", "x": 100, "y": 220, "text": "bpe"}):
+            self.open("/course")
+            res, _, asked = self.last_turn(act, DONE)
+            self.assertEqual((res["status"], len(asked), res["steps"][-1]["result"]["changed"]), ("done", 2, True), (act, res))
+            self.assertNotIn("SCROLLING IS OFF", asked[1])
+            self.assertNotIn("LAST turn", asked[1])
+        self.assertEqual(self.js("q.value"), "bpe")
+        res, _, asked = self.last_turn(click(40), scroll("up"), scroll("down"), DONE)  # scrolling is on again
+        self.assertEqual((res["status"], self.js("n")), ("done", 1))
+        self.assertTrue(all(s["result"]["changed"] for s in res["steps"][-3:]), res)
+
+    def test_on_the_last_turn_an_action_without_effect_ends_it(self):
+        for act in (click(100), {"action": "scroll_click", "id": 999}, {"action": "click", "x": None, "y": None}, {"action": "key", "combo": "Foo"}, {"action": "dance"}):
+            res, _, asked = self.last_turn(act, click(40), DONE)
+            self.assertEqual((res["ok"], res["status"], res["error"], len(asked)), (False, "stuck", L.STUCK, 1), (act, res))
+            self.assertEqual(self.js("n"), int(act.get("y") == 100), act)  # carried out once, and nothing after it
+
+    def test_on_the_last_turn_an_effect_only_the_picture_shows_counts(self):
+        res, _, asked = self.last_turn(click(160), DONE)
+        self.assertEqual((res["status"], len(asked)), ("done", 2), res)
+        self.assertNotIn("LAST turn", asked[1])
+
+    def test_on_the_last_turn_one_look_may_be_used(self):
+        for see in ({"action": "read_text"}, {"action": "zoom", "x": 100, "y": 40}):
+            res, _, asked = self.last_turn(see, click(40), DONE)
+            self.assertEqual((res["status"], len(asked), self.js("n")), ("done", 3, 1), (see, res))
+            self.assertIn("Do not scroll, wait, read_text or zoom", asked[1])
+            res, _, asked = self.last_turn(see)
+            self.assertEqual((res["status"], len(asked)), ("stuck", 2), (see, res))
+
+    def test_giving_up_scrolling_twice_ends_too(self):
+        round_ = [scroll("down")] * (L.SCROLLS_MAX + L.SCROLLS_REFUSED_END) + [click(40)]
+        res, vlm = self.go("find the tokenizer page", *round_, *round_[:-1], click(100), DONE, path="/tall", max_steps=40)
+        self.assertEqual((res["status"], len(vlm.prompts), self.js("n")), ("stuck", 2 * len(round_), 2), res)
+
+    def test_the_last_step_of_all_only_asks_for_what_was_found(self):
+        res, _, asked = self.last_turn(click(40), max_steps=L.SCROLLS_MAX + L.SCROLLS_REFUSED_END + 1)
+        self.assertEqual((res["status"], len(asked)), ("max_steps", 1))
+        self.assertNotIn("Click the best match", asked[0])
 
     def test_scrolling_that_was_asked_for_goes_on(self):
         res, vlm = self.go("keep scrolling down", scroll("down"), path="/long", max_steps=12)

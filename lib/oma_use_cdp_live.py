@@ -147,7 +147,8 @@ CHOICES_SHOWN = 90  # and beside the list on every turn
 VALUE_MAX = 500  # characters shown of what a field holds
 ZOOM_W, ZOOM_H = 480, 300  # the part of the page a zoom shows, in page pixels
 SCROLLS_MAX = 8  # single scrolls in a row before the loop stops carrying them out
-SCROLLS_REFUSED_END = 3  # and after this many more tries the run gives up
+SCROLLS_REFUSED_END = 3  # and after this many more tries only something else than scrolling is carried out, and it has to work
+STUCK = "Scrolled this page without finding it, so I stopped"
 NEW_TAB_S = 4.0  # for a tab our own click opened to show its page
 NOT_DONE_MAX = 2  # how often a "done" that lacks what was asked for is sent back
 FILLING_S = 5.0  # a page that arrived this recently may still be filling in when the model says done
@@ -3005,7 +3006,9 @@ def run_live_cdp_goal(
     tabs_before: set[str] | None = None  # tabs opened from this one before our last press
     openers: list[str] = []  # tabs we left by following our own press
     scrolls: dict[str, Any] = {}  # single scrolls in a row: how many, which way, turns, and the part of the page they covered
-    scrolls_refused, last_turn = 0, False
+    scrolls_refused, last_turn = 0, False  # last_turn: it kept on scrolling, so the next action has to change the page
+    last_look = False  # the one read_text or zoom of that last turn was used
+    last_try: dict[str, Any] | None = None  # the action of that last turn showed no effect: where, and what the page was before; the next look decides
     went_to: dict[str, set[str]] = {}  # headings gone to, by page: each is free once, the scroll-loop rules hold after that
     arrived = ("", 0.0)  # address and when it was first seen
     lacks, report, sent_back, looks = "", "", 0, 0  # a "done" that was sent back: what was missing, what it said, how often
@@ -3803,6 +3806,10 @@ def run_live_cdp_goal(
                 if missed is not None and (diff is not None and diff >= 0.5 or change(missed["before"])):
                     count(missed)  # it did work, only slowly
                     missed = None
+                if last_try is not None:
+                    if here == last_try["url"] and not steps[-1][1].endswith(" changed: the picture") and not (last_try["before"] and change(last_try["before"])):
+                        raise _End("stuck", STUCK)
+                    scrolls_refused, last_turn, last_try = 0, False, None
 
                 # ---- ask ----
                 hints = [recent]
@@ -3818,14 +3825,18 @@ def run_live_cdp_goal(
                 if told_early:
                     hints.append(f"Not done yet: {steps_done} of {step_count} actions have been carried out for this request. "
                                  "Output the next action, cannot if what it needs does not exist here, or done only if the page already is as asked.")
-                if scrolls_refused:
+                if scrolls_refused and not last_turn and step < max_steps:  # on a last turn, the hint for that one says it
                     hints.append("SCROLLING IS OFF: what you are looking for is not on this page. Click the best match you can see, search with other words, "
                                  "go back, or use done or cannot with what you know.")
                 if lacks:
                     hints.append(f"NOT DONE YET: you said done, but this is still missing or wrong: {lacks}. Get it with an action now. "
                                  "read_text or zoom if it is hard to read. If it is on screen or in your notes already, output done with everything asked for in summary. "
                                  "If it is not to be had here, output cannot, or done with a summary that says exactly that.")
-                if (last_turn or step == max_steps > 1) and step_count <= 0:
+                if last_turn and step < max_steps:
+                    hints.append("SCROLLING IS OFF, and this is your LAST turn unless your next action changes the page: what you are looking for is not in what you scrolled through. "
+                                 f"Do not scroll{', wait, read_text or zoom' if last_look else ' or wait'}. Click the best match you can see, search with other words, or go back. "
+                                 "If nothing here can help, output done with everything you found, and say plainly what you could not find or check, or cannot.")
+                elif step == max_steps > 1 and step_count <= 0:
                     hints.append("This is your LAST turn: output done with everything you found, and say plainly what you could not find or check.")
                 hints.append(world.hint(here, title, " ".join([str(page.get("h1") or ""), *(str(it.get("name") or "") for it in page.get("visible") or [])]),
                                         True if text_only and steps else None if diff is None else diff >= 2.0 or " changed: " in steps[-1][1]))
@@ -4002,9 +4013,9 @@ def run_live_cdp_goal(
                         steps.append([f"{step}. done", "not accepted, " + (f"still missing: {what}" if what else "the page was still filling in" if verdict == "look" else "see below")])
                         break
 
-                    if last_turn:
+                    if last_turn and (kind in ("scroll", "wait") or last_look and kind in ("read_text", "zoom")):
                         record("not done: it was the last turn")
-                        raise _End("stuck", "Scrolled this page without finding it, so I stopped")
+                        raise _End("stuck", STUCK)
 
                     # ---- allowed? ----
                     if mode() == "read_only" and kind not in _READ_ONLY_ACTIONS:
@@ -4091,13 +4102,19 @@ def run_live_cdp_goal(
                         steps.append([f"{step}. {kind}{f' ({why})' if why else ''}", said])
                     else:  # one entry for the whole turn, so the model finds all of it in its last step
                         steps[-1] = [f"{step}. {nth} actions", (f"1) {steps[-1][1]}" if nth == 2 else steps[-1][1]) + f"; {nth}) {said}"]
+                    if last_turn and changed:
+                        last_turn = False
+                    elif last_turn and kind in ("read_text", "zoom") and "NO_CHANGE" not in outcome:
+                        last_look = True  # these never change the page: one more turn to use what they gave
+                    elif last_turn and not stale:
+                        last_try = {"url": here, "before": before if sent else None}
                     if outcome.startswith("NO_CHANGE (not scrolled"):
                         scrolls_refused += 1
                         if scrolls_refused >= SCROLLS_REFUSED_END:
                             if lacks:
                                 give_up = True
                                 break
-                            last_turn = True
+                            last_turn, last_look = True, False
                     if step_count > 0 and t.get("already"):  # what was asked for is so
                         raise _End("no_change", t["already"], ok=True)
                     if a.get("_streamed_partial"):  # not yet one of the asked-for number
