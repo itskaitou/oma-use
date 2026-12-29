@@ -1108,21 +1108,33 @@ EOF
 
 # ---------- launch ----------
 cmd_launch() {
-  local kind="exec" wait_win=false timeout=10 json=false target=""
+  local kind="exec" wait_win=false timeout=10 json=false target="" target_ws="" cdp_port="" use_cdp=false
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --url|--webapp) kind="url"; shift ;;
       --tui)          kind="tui"; shift ;;
       --app)          kind="app"; shift ;;
+      -w|--workspace) target_ws="${2:-}"; wait_win=true; shift 2 ;;
+      --workspace=*)  target_ws="${1#*=}"; wait_win=true; shift ;;
+      --cdp)
+        use_cdp=true
+        if [[ ${2:-} =~ ^[0-9]+$ ]]; then
+          cdp_port="$2"; shift 2
+        else
+          shift
+        fi ;;
+      --cdp=*)        use_cdp=true; cdp_port="${1#*=}"; shift ;;
       --wait)         wait_win=true; shift ;;
       --timeout)      timeout="${2:-10}"; shift 2 ;;
       --timeout=*)    timeout="${1#*=}"; shift ;;
       -j|--json)      json=true; shift ;;
       -h|--help)
         cat >&2 <<'EOF'
-Usage: oma-use launch [--url|--tui|--app] [--wait] [--timeout SEC] [--json] <target>
+Usage: oma-use launch [--url|--tui|--app] [--workspace ID] [--cdp [PORT]] [--wait] [--timeout SEC] [--json] <target>
 
-Launch a command, URL (in a new browser window), TUI, or Omarchy app launcher.
+Launch a command, URL (in a new browser window), TUI, or desktop app.
+With --workspace ID, silently places the newly opened window onto workspace ID without stealing focus.
+With --cdp [PORT], appends --remote-debugging-port=<PORT> (free loopback port if omitted) for zero-seat CDP control.
 With --wait, blocks until the newly opened Hyprland window appears and prints its address and geometry.
 EOF
         exit 0 ;;
@@ -1131,16 +1143,30 @@ EOF
       *)  target="${target:+$target }$1"; shift ;;
     esac
   done
-  [[ -n $target ]] || { echo "Usage: oma-use launch [--url|--tui|--app] [--wait] <target>" >&2; exit 1; }
+  [[ -n $target ]] || { echo "Usage: oma-use launch [--url|--tui|--app] [--workspace ID] [--cdp [PORT]] [--wait] <target>" >&2; exit 1; }
 
   if [[ ${OMA_USE_NO_LIVE_LAUNCH:-0} == "1" && ${OMA_ALLOW_LIVE_DISPLAY:-0} != "1" ]]; then
     echo "oma-use launch: blocked while OMA_USE_NO_LIVE_LAUNCH=1 (use 'oma-use bg start && oma-use bg run -- ...' for the isolated hidden display, or set OMA_ALLOW_LIVE_DISPLAY=1 when explicitly requested)." >&2
     exit 126
   fi
 
-  local before_addrs=""
+  if [[ $use_cdp == true && -z $cdp_port ]]; then
+    cdp_port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
+  fi
+  if [[ -n $cdp_port ]]; then
+    if [[ ! $cdp_port =~ ^[0-9]+$ ]] || (( cdp_port < 1 || cdp_port > 65535 )); then
+      echo "oma-use launch: invalid --cdp port: $cdp_port" >&2
+      exit 1
+    fi
+  fi
+
+  local before_addrs="" prev_focus="" prev_ws=""
   if [[ $wait_win == true ]]; then
     before_addrs=$(hyprctl clients -j | jq -r '.[].address')
+  fi
+  if [[ -n $target_ws ]]; then
+    prev_focus=$(hyprctl activewindow -j 2>/dev/null | jq -r '.address // empty' || true)
+    prev_ws=$(hyprctl activeworkspace -j 2>/dev/null | jq -r '.id // empty' || true)
   fi
 
   local launch_cmd=""
@@ -1167,13 +1193,25 @@ EOF
       launch_cmd="$target" ;;
   esac
 
-  local escaped_cmd
+  if [[ -n $cdp_port && $launch_cmd != *"--remote-debugging-port"* ]]; then
+    launch_cmd="$launch_cmd --remote-debugging-port=$cdp_port"
+  fi
+
+  local escaped_cmd legacy_cmd="$launch_cmd"
+  if [[ -n $target_ws ]]; then
+    legacy_cmd="[workspace ${target_ws} silent] $launch_cmd"
+  fi
   escaped_cmd="${launch_cmd//\\/\\\\}"
   escaped_cmd="${escaped_cmd//\"/\\\"}"
-  oma_hypr_dispatch "hl.dsp.exec_cmd(\"$escaped_cmd\")" exec "$launch_cmd"
+  oma_hypr_dispatch "hl.dsp.exec_cmd(\"$escaped_cmd\")" exec "$legacy_cmd"
 
   if [[ $wait_win == false ]]; then
-    [[ $json == true ]] && jq -n --arg cmd "$launch_cmd" '{launched: true, command: $cmd}' || echo "launched"
+    if [[ $json == true ]]; then
+      jq -n --arg cmd "$launch_cmd" --arg cdp "$cdp_port" \
+        '{launched: true, command: $cmd} + (if ($cdp | length) > 0 then {cdp_port: ($cdp | tonumber)} else {} end)'
+    else
+      echo "launched"
+    fi
     return 0
   fi
 
@@ -1185,10 +1223,29 @@ EOF
       | first(.[] | select((.address as $a | $seen | index($a)) | not)) // empty
     ')
     if [[ -n $found ]]; then
+      if [[ -n $target_ws ]]; then
+        local new_addr new_ws
+        new_addr=$(jq -r '.address // empty' <<<"$found")
+        new_ws=$(jq -r '.workspace.id // empty' <<<"$found")
+        if [[ -n $new_addr && $new_ws != "$target_ws" ]]; then
+          oma_hypr_dispatch \
+            "hl.dsp.window.move({ workspace = \"$target_ws\", follow = false, window = \"address:$new_addr\" })" \
+            movetoworkspacesilent "${target_ws},address:${new_addr}" || true
+          if [[ -n $prev_focus ]]; then
+            oma_hypr_dispatch "hl.dsp.focus({ window = \"address:$prev_focus\" })" focuswindow "address:$prev_focus" || true
+          elif [[ -n $prev_ws ]]; then
+            oma_hypr_dispatch "hl.dsp.focus({ workspace = \"$prev_ws\" })" workspace "$prev_ws" || true
+          fi
+          sleep 0.1
+          found=$(hyprctl clients -j | jq -c --arg a "$new_addr" 'first(.[] | select(.address == $a)) // empty' || printf '%s' "$found")
+        fi
+      fi
       if [[ $json == true ]]; then
-        jq '{address, class, title, workspace: .workspace.id, at, size, pid}' <<<"$found"
+        jq --arg cdp "$cdp_port" \
+          '{address, class, title, workspace: .workspace.id, at, size, pid} + (if ($cdp | length) > 0 then {cdp_port: ($cdp | tonumber)} else {} end)' <<<"$found"
       else
-        jq -r '"\(.address)  ws:\(.workspace.id)  \(.at[0]),\(.at[1])  \(.size[0])x\(.size[1])  \(.class)  \(.title)"' <<<"$found"
+        jq -r --arg cdp "$cdp_port" \
+          '"\(.address)  ws:\(.workspace.id)  \(.at[0]),\(.at[1])  \(.size[0])x\(.size[1])  \(.class)  \(.title)" + (if ($cdp | length) > 0 then "  cdp:\($cdp)" else "" end)' <<<"$found"
       fi
       return 0
     fi
@@ -1255,12 +1312,28 @@ EOF
   local down_lua="hl.dsp.send_key_state({ mods = \"$mod_str\", key = \"$key\", state = \"down\"$win_lua })"
   local up_lua="hl.dsp.send_key_state({ mods = \"$mod_str\", key = \"$key\", state = \"up\"$win_lua })"
 
-  if hyprctl dispatch "$down_lua" >/dev/null 2>&1; then
+  local out="" rc=0
+  out=$(hyprctl dispatch "$down_lua" 2>&1) || rc=$?
+  if (( rc == 0 )) && [[ $out != error:* && $out != "unknown request"* ]]; then
     sleep 0.04
     hyprctl dispatch "$up_lua" >/dev/null 2>&1 || true
-  elif hyprctl dispatch sendshortcut "${mod_str},${key}${win_legacy}" >/dev/null 2>&1; then
-    :
-  elif command -v wtype >/dev/null 2>&1; then
+    return 0
+  fi
+
+  rc=0
+  out=$(hyprctl dispatch sendshortcut "${mod_str},${key}${win_legacy}" 2>&1) || rc=$?
+  if (( rc == 0 )) && [[ $out != error:* && $out != "unknown request"* ]]; then
+    return 0
+  fi
+
+  # Never fall through to unfocused seat0 wtype when --window was explicitly requested:
+  # leaking keystrokes into the user's currently focused window is worse than failing cleanly.
+  if [[ -n $target ]]; then
+    echo "oma-use key: failed to send '$combo' to window $target without stealing focus (use 'oma-use --workspace N key' for CDP windows or 'oma-use bg key' for hidden display)" >&2
+    exit 1
+  fi
+
+  if command -v wtype >/dev/null 2>&1; then
     local wargs=()
     for m in "${mods[@]}"; do
       case "$m" in
@@ -1293,12 +1366,22 @@ cmd_type() {
   [[ -n $text ]] || { echo "Usage: oma-use type [--window ADDR] <text>" >&2; exit 1; }
   command -v wtype >/dev/null 2>&1 || { echo "oma-use type: wtype is required" >&2; exit 1; }
 
-  local prev_addr="" addr=""
+  local prev_addr="" addr="" cur_addr="" tries=0
   if [[ -n $target ]]; then
     addr=$(oma_validate_addr "$target")
     prev_addr=$(hyprctl activewindow -j 2>/dev/null | jq -r '.address // empty' || true)
     if [[ $prev_addr != "$addr" ]]; then
-      oma_hypr_dispatch "hl.dsp.focus({ window = \"address:$addr\" })" focuswindow "address:$addr"
+      oma_hypr_dispatch "hl.dsp.focus({ window = \"address:$addr\" })" focuswindow "address:$addr" || true
+      while (( tries < 10 )); do
+        cur_addr=$(hyprctl activewindow -j 2>/dev/null | jq -r '.address // empty' || true)
+        [[ $cur_addr == "$addr" ]] && break
+        sleep 0.03
+        (( ++tries ))
+      done
+      if [[ $cur_addr != "$addr" ]]; then
+        echo "oma-use type: refused to type because focus did not land on target window $addr (active: ${cur_addr:-none})" >&2
+        exit 1
+      fi
     fi
   fi
 

@@ -30,6 +30,96 @@ from oma_use_runner import SafetyGuard, _load_oma_used, load_safety_policy  # no
 from oma_used_skydive import parse_workspaces  # noqa: E402
 
 
+_SPECIAL_KEYS: dict[str, tuple[str, str, int]] = {
+    "return": ("Enter", "Enter", 13),
+    "enter": ("Enter", "Enter", 13),
+    "escape": ("Escape", "Escape", 27),
+    "esc": ("Escape", "Escape", 27),
+    "tab": ("Tab", "Tab", 9),
+    "backspace": ("Backspace", "Backspace", 8),
+    "delete": ("Delete", "Delete", 46),
+    "space": (" ", "Space", 32),
+    "up": ("ArrowUp", "ArrowUp", 38),
+    "arrowup": ("ArrowUp", "ArrowUp", 38),
+    "down": ("ArrowDown", "ArrowDown", 40),
+    "arrowdown": ("ArrowDown", "ArrowDown", 40),
+    "left": ("ArrowLeft", "ArrowLeft", 37),
+    "arrowleft": ("ArrowLeft", "ArrowLeft", 37),
+    "right": ("ArrowRight", "ArrowRight", 39),
+    "arrowright": ("ArrowRight", "ArrowRight", 39),
+    "home": ("Home", "Home", 36),
+    "end": ("End", "End", 35),
+    "pageup": ("PageUp", "PageUp", 33),
+    "pagedown": ("PageDown", "PageDown", 34),
+}
+
+
+def _dispatch_cdp_key_combo(cdp: Any, combo: str) -> None:
+    """Send a keyboard shortcut or key press zero-seat over CDP Input.dispatchKeyEvent."""
+    parts = [p.strip() for p in str(combo or "").split("+") if p.strip()]
+    if not parts:
+        raise ValueError("empty key combo")
+    mods = 0
+    for mod in parts[:-1]:
+        ml = mod.lower()
+        if ml in ("alt", "option"):
+            mods |= 1
+        elif ml in ("ctrl", "control"):
+            mods |= 2
+        elif ml in ("meta", "super", "cmd", "command", "logo"):
+            mods |= 4
+        elif ml == "shift":
+            mods |= 8
+        else:
+            raise ValueError(f"unknown modifier: {mod}")
+    raw_key = parts[-1]
+    kl = raw_key.lower()
+    if kl in _SPECIAL_KEYS:
+        key, code, vk = _SPECIAL_KEYS[kl]
+        text = "\r" if key == "Enter" else (" " if key == " " else "")
+    elif len(raw_key) == 1 and raw_key.isalpha():
+        upper = raw_key.upper()
+        key = upper if (mods & 8) else raw_key.lower()
+        code = f"Key{upper}"
+        vk = ord(upper)
+        text = "" if (mods & (1 | 2 | 4)) else key
+    elif len(raw_key) == 1 and raw_key.isdigit():
+        key = raw_key
+        code = f"Digit{raw_key}"
+        vk = ord(raw_key)
+        text = "" if (mods & (1 | 2 | 4)) else key
+    else:
+        key = raw_key
+        code = raw_key
+        vk = ord(raw_key.upper()) if len(raw_key) == 1 else 0
+        text = "" if (mods & (1 | 2 | 4)) else (raw_key if len(raw_key) == 1 else "")
+
+    down: dict[str, Any] = {
+        "type": "rawKeyDown" if (mods & (1 | 2 | 4)) or not text else "keyDown",
+        "key": key,
+        "code": code,
+        "windowsVirtualKeyCode": vk,
+        "nativeVirtualKeyCode": vk,
+        "modifiers": mods,
+    }
+    if text:
+        down["text"] = text
+        down["unmodifiedText"] = text
+    cdp.call("Input.dispatchKeyEvent", down, timeout=1.5)
+    cdp.call(
+        "Input.dispatchKeyEvent",
+        {
+            "type": "keyUp",
+            "key": key,
+            "code": code,
+            "windowsVirtualKeyCode": vk,
+            "nativeVirtualKeyCode": vk,
+            "modifiers": mods,
+        },
+        timeout=1.5,
+    )
+
+
 def _cdp_base_from_ws(ws_url: str) -> str:
     import urllib.parse
     try:
@@ -365,12 +455,18 @@ def execute_ws_action(
             elif action == "type":
                 if name and target_el is None and x is None:
                     return {"ok": False, "status": "target_not_found", "error": f"control {name!r} not found", "workspace": target_ws}
-                cdp.dispatch_click(tx, ty)
+                if name or x is not None or y is not None:
+                    cdp.dispatch_click(tx, ty)
                 # Zero-clipboard text insertion via CDP Input.insertText
                 cdp.call("Input.insertText", {"text": str(text)}, timeout=1.5)
                 if enter:
                     cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13}, timeout=1.0)
                     cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13}, timeout=1.0)
+            elif action == "key":
+                combo = str(name or text or "").strip()
+                if not combo:
+                    return {"ok": False, "status": "error", "error": "key combo is required (e.g. ctrl+k, Return, Escape)", "workspace": target_ws}
+                _dispatch_cdp_key_combo(cdp, combo)
             elif action == "scroll":
                 cdp.dispatch_wheel(tx, ty, float(notches) * 120.0)
             else:
@@ -409,7 +505,7 @@ def execute_ws_action(
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="oma-use ws-act", description="Zero-seat 1-shot actions on leased live workspace(s)")
     ap.add_argument("-w", "--workspaces", "--workspace", dest="workspaces", required=True, help="Workspace id(s), e.g. 8 or 6,8")
-    ap.add_argument("action", choices=["read", "tree", "click", "type", "scroll", "open-tab", "navigate"])
+    ap.add_argument("action", choices=["read", "tree", "click", "type", "key", "scroll", "open-tab", "navigate"])
     ap.add_argument("target_arg", nargs="?", default="", help="Optional positional URL (for open-tab / navigate) or control name")
     ap.add_argument("--url", default="", help="URL for open-tab or navigate (http://, https://, file://)")
     ap.add_argument("--name", default="", help="Accessible control name to target")

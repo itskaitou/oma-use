@@ -211,22 +211,96 @@ def _cdp_base_urls() -> list[str]:
     return list(DEFAULT_LIVE_CDP_URLS)
 
 
+def _list_cdp_tabs_at(base: str, timeout: float = 0.45) -> list[dict[str, Any]]:
+    """Query one loopback CDP /json/list endpoint cleanly (returns [] if unavailable)."""
+    try:
+        with urllib.request.urlopen(f"{base.rstrip('/')}/json/list", timeout=timeout) as resp:
+            raw = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if isinstance(raw, list):
+            return [
+                t for t in raw
+                if isinstance(t, dict)
+                and t.get("type") == "page"
+                and t.get("webSocketDebuggerUrl")
+                and not str(t.get("url") or "").startswith(("chrome://", "brave://", "devtools://", "chrome-extension://"))
+            ]
+    except Exception:
+        pass
+    return []
+
+
+def _cmdline_cdp_port(pid: int) -> int | None:
+    """Inspect /proc/<pid>/cmdline (and up to 2 ancestor PIDs) for a loopback --remote-debugging-port."""
+    cur = int(pid or 0)
+    seen: set[int] = set()
+    for _ in range(3):
+        if cur <= 1 or cur in seen:
+            break
+        seen.add(cur)
+        try:
+            with open(f"/proc/{cur}/cmdline", "rb") as fh:
+                raw = fh.read()
+            argv = [a.decode("utf-8", errors="replace") for a in raw.split(b"\x00") if a]
+        except Exception:
+            argv = []
+        port: int | None = None
+        user_data_dir = ""
+        for idx, arg in enumerate(argv):
+            if arg.startswith("--remote-debugging-port="):
+                val = arg.split("=", 1)[1].strip()
+                if val.isdigit():
+                    port = int(val)
+            elif arg == "--remote-debugging-port" and idx + 1 < len(argv) and argv[idx + 1].strip().isdigit():
+                port = int(argv[idx + 1].strip())
+            elif arg.startswith("--user-data-dir="):
+                user_data_dir = arg.split("=", 1)[1].strip()
+            elif arg == "--user-data-dir" and idx + 1 < len(argv):
+                user_data_dir = argv[idx + 1].strip()
+        if port is not None:
+            if 1 <= port <= 65535:
+                return port
+            if port == 0 and user_data_dir:
+                try:
+                    with open(os.path.join(user_data_dir, "DevToolsActivePort"), encoding="utf-8") as fh:
+                        lines = fh.read().splitlines()
+                    if lines and lines[0].strip().isdigit():
+                        p = int(lines[0].strip())
+                        if 1 <= p <= 65535:
+                            return p
+                except Exception:
+                    pass
+        try:
+            with open(f"/proc/{cur}/stat", encoding="utf-8") as fh:
+                stat_txt = fh.read()
+            rparen = stat_txt.rfind(")")
+            fields = stat_txt[rparen + 2:].split() if rparen >= 0 else []
+            cur = int(fields[1]) if len(fields) > 1 else 0
+        except Exception:
+            break
+    return None
+
+
+def _window_cdp_port(win: dict[str, Any]) -> int | None:
+    """Return loopback CDP port for a window if explicitly attached or found on its process cmdline."""
+    explicit = win.get("cdp_port")
+    if explicit is not None:
+        try:
+            p = int(explicit)
+            return p if 1 <= p <= 65535 else None
+        except Exception:
+            return None
+    pid = win.get("pid")
+    if isinstance(pid, int) and pid > 1:
+        return _cmdline_cdp_port(pid)
+    return None
+
+
 def list_live_cdp_tabs(timeout: float = 0.45) -> list[dict[str, Any]]:
     """Query loopback browser CDP /json/list cleanly (returns [] if unavailable)."""
     for base in _cdp_base_urls():
-        try:
-            with urllib.request.urlopen(f"{base}/json/list", timeout=timeout) as resp:
-                raw = json.loads(resp.read().decode("utf-8", errors="replace"))
-            if isinstance(raw, list):
-                return [
-                    t for t in raw
-                    if isinstance(t, dict)
-                    and t.get("type") == "page"
-                    and t.get("webSocketDebuggerUrl")
-                    and not str(t.get("url") or "").startswith(("chrome://", "brave://", "devtools://"))
-                ]
-        except Exception:
-            continue
+        tabs = _list_cdp_tabs_at(base, timeout=timeout)
+        if tabs:
+            return tabs
     return []
 
 
@@ -377,7 +451,14 @@ def _front_tabs(
     def ws(t: dict[str, Any]) -> str:
         return str(t.get("webSocketDebuggerUrl") or "")
 
-    named = {i: [t for t in tabs if _clean_title(t.get("title")) == _clean_title(w.get("title"))] for i, w in enumerate(windows)}
+    named = {
+        i: [
+            t for t in tabs
+            if (t.get("_owner_window_addr") and str(t.get("_owner_window_addr")) == str(w.get("address") or ""))
+            or (not t.get("_owner_window_addr") and _clean_title(t.get("title")) == _clean_title(w.get("title")))
+        ]
+        for i, w in enumerate(windows)
+    }
     front = {ws(t): t for hits in named.values() for t in hits}
     seen: dict[str, str] = {}
     if visibility_fn is not None:
@@ -393,8 +474,8 @@ def _front_tabs(
         if unclear:
             seen.update(visibility_fn([t for t in tabs if ws(t) not in seen]))
         if allow_background_workspace:
-            # On an unfocused workspace, the front tab of a window matches the compositor window title even if
-            # Chromium reports document.visibilityState == "hidden". Keep title-matched front tabs alongside visible ones.
+            # On an unfocused workspace, the front tab of a window matches the compositor window title (or explicit
+            # per-window Electron CDP owner) even if Chromium reports document.visibilityState == "hidden".
             title_matched = {ws(t): t for hits in named.values() for t in hits}
             visible_tabs = {ws(t): t for t in tabs if seen.get(ws(t)) == "visible"}
             front = {**title_matched, **visible_tabs} if (title_matched or visible_tabs) else {}
@@ -405,7 +486,12 @@ def _front_tabs(
     out: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
     unplaced: list[dict[str, Any]] = []
     for t in front.values():
-        win = next((w for w in left if _clean_title(w.get("title")) == _clean_title(t.get("title"))), None)
+        owner_addr = str(t.get("_owner_window_addr") or "")
+        win = (
+            next((w for w in left if str(w.get("address") or "") == owner_addr), None)
+            if owner_addr
+            else next((w for w in left if _clean_title(w.get("title")) == _clean_title(t.get("title"))), None)
+        )
         if win is None:
             unplaced.append(t)
             continue
@@ -465,23 +551,52 @@ def find_live_cdp_tab(
     note = _append_live_log if goal else (lambda _line: None)
     if tabs is None:
         visibility_fn = visibility_fn or _tab_visibility
-    page_tabs = list_live_cdp_tabs() if tabs is None else list(tabs)
-    if not page_tabs:
-        return None
 
     gl = (goal or "").lower()
     goal_words = _normalize_words(goal)
     windows = [w for w in ((live_state or {}).get("windows") or []) if isinstance(w, dict)]
-    browser_wins = [w for w in windows if _is_browser_window(w)]
+    ws_filter: set[int] | None = {int(x) for x in workspaces} if workspaces else None
+    scoped_wins = [w for w in windows if ws_filter is None or _window_workspace(w) in ws_filter]
+
+    # Discover per-window loopback CDP ports (e.g. Electron apps launched with --remote-debugging-port=N).
+    cdp_ports_by_addr: dict[str, int] = {}
+    for w in scoped_wins:
+        addr = str(w.get("address") or "")
+        if not addr or _is_browser_window(w):
+            continue
+        p = _window_cdp_port(w)
+        if p is not None:
+            cdp_ports_by_addr[addr] = p
+
+    browser_wins = [w for w in scoped_wins if _is_browser_window(w) or str(w.get("address") or "") in cdp_ports_by_addr]
     if exclude_focused:
         browser_wins = [w for w in browser_wins if not w.get("focused")]
 
-    ws_filter: set[int] | None = {int(x) for x in workspaces} if workspaces else None
-    if ws_filter is not None:
-        browser_wins = [w for w in browser_wins if _window_workspace(w) in ws_filter]
-        if not browser_wins:
-            note(f"TAB_PICK goal={goal!r} -> none (no browser window in workspaces={sorted(ws_filter)})")
-            return None
+    if ws_filter is not None and not browser_wins:
+        note(f"TAB_PICK goal={goal!r} -> none (no browser or CDP window in workspaces={sorted(ws_filter)})")
+        return None
+
+    if tabs is None:
+        page_tabs: list[dict[str, Any]] = []
+        if ws_filter is None or any(_is_browser_window(w) for w in browser_wins):
+            page_tabs.extend(list_live_cdp_tabs())
+        queried_ports: set[int] = set()
+        for w in browser_wins:
+            addr = str(w.get("address") or "")
+            port = cdp_ports_by_addr.get(addr)
+            if port is None or port in queried_ports:
+                continue
+            queried_ports.add(port)
+            found_tabs = _list_cdp_tabs_at(f"http://127.0.0.1:{port}", timeout=0.35) or _list_cdp_tabs_at(f"http://[::1]:{port}", timeout=0.35)
+            for t in found_tabs:
+                tagged = dict(t)
+                tagged["_owner_window_addr"] = addr
+                tagged["_cdp_port"] = port
+                page_tabs.append(tagged)
+    else:
+        page_tabs = list(tabs)
+    if not page_tabs:
+        return None
 
     active_ws_ids: set[int] = set()
     for m in ((live_state or {}).get("monitors") or []):
@@ -550,7 +665,10 @@ def find_live_cdp_tab(
         elif win is not None and win.get("focused"):
             score += 50
 
-        if win is not None and _window_workspace(win) in active_ws_ids:
+        if win is not None and (
+            _window_workspace(win) in active_ws_ids
+            or (ws_filter is not None and _window_workspace(win) in ws_filter)
+        ):
             score += 20
         score += len(goal_words & _normalize_words(f"{title} {host}")) * 15
 

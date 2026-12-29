@@ -21,9 +21,18 @@ oma_hypr_batch() {
 }
 
 oma_hypr_dispatch() {
-  local lua="$1"
+  local lua="$1" out="" rc=0
   shift
-  hyprctl dispatch "$lua" >/dev/null 2>&1 || hyprctl dispatch "$@" >/dev/null
+  out=$(hyprctl dispatch "$lua" 2>&1) || rc=$?
+  if (( rc == 0 )) && [[ $out != error:* && $out != "unknown request"* ]]; then
+    return 0
+  fi
+  rc=0
+  out=$(hyprctl dispatch "$@" 2>&1) || rc=$?
+  if (( rc == 0 )) && [[ $out != error:* && $out != "unknown request"* ]]; then
+    return 0
+  fi
+  return 1
 }
 
 oma_hypr_exec_batch() {

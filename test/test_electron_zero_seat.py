@@ -1,0 +1,317 @@
+#!/usr/bin/env python3
+"""Tests for Electron zero-seat CDP discovery, ws-act key verb, seat-leak guards, and launch --workspace/--cdp."""
+from __future__ import annotations
+
+import http.server
+import json
+import os
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "lib"))
+sys.path.insert(0, os.path.join(ROOT, "test"))
+import isolate  # noqa: F401, E402
+
+from oma_use_cdp_live import (  # noqa: E402
+    _cmdline_cdp_port,
+    find_live_cdp_tab,
+)
+from oma_use_ws_act import execute_ws_action  # noqa: E402
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+class _FakeElectronCDP:
+    def __init__(self, ws_url: str) -> None:
+        self.ws_url = ws_url
+        self.calls: list[tuple[str, dict]] = []
+        self.clicks: list[tuple[float, float]] = []
+        self.focus_emulation: list[bool] = []
+
+    def connect(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+    def set_focus_emulation(self, enabled: bool) -> bool:
+        self.focus_emulation.append(bool(enabled))
+        return True
+
+    def page_map(self, **_kw):
+        return {
+            "url": "app://desktop/index.html",
+            "title": "Desktop Studio",
+            "vw": 900,
+            "vh": 700,
+            "chromeTop": 0,
+            "visible": [
+                {"id": 1, "name": "Custom frontend", "role": "menuitem", "x": 450, "y": 320, "w": 220, "h": 32},
+            ],
+            "text": "Desktop Studio",
+        }
+
+    def dispatch_click(self, x: float, y: float) -> None:
+        self.clicks.append((x, y))
+
+    def call(self, method: str, params: dict | None = None, timeout: float = 1.5):
+        self.calls.append((method, dict(params or {})))
+        return {}
+
+
+class TestElectronZeroSeatDiscovery(unittest.TestCase):
+    def test_discovers_electron_cdp_port_and_isolates_workspace(self) -> None:
+        port_ws5 = _free_port()
+        port_ws3 = _free_port()
+
+        def _make_server(port: int, title: str, url: str):
+            payload = json.dumps([
+                {
+                    "id": f"PAGE-{port}",
+                    "type": "page",
+                    "title": title,
+                    "url": url,
+                    "webSocketDebuggerUrl": f"ws://127.0.0.1:{port}/devtools/page/PAGE-{port}",
+                }
+            ]).encode("utf-8")
+
+            class Handler(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(payload)
+
+                def log_message(self, *_args):
+                    pass
+
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            return srv
+
+        s5 = _make_server(port_ws5, "Electron App HTML Title", "app://desktop/index.html")
+        s3 = _make_server(port_ws3, "Other Electron App", "app://other/index.html")
+        try:
+            live_state = {
+                "monitors": [{"name": "eDP-1", "activeWorkspace": {"id": 3}}],
+                "windows": [
+                    {
+                        "address": "0x5555",
+                        "class": "com.example.ElectronApp",
+                        "title": "Workspace Five Window (Different Title)",
+                        "workspace": {"id": 5},
+                        "at": [800, 40],
+                        "size": [780, 980],
+                        "cdp_port": port_ws5,
+                    },
+                    {
+                        "address": "0x3333",
+                        "class": "com.example.OtherApp",
+                        "title": "Other Electron App",
+                        "workspace": {"id": 3},
+                        "at": [10, 40],
+                        "size": [780, 980],
+                        "cdp_port": port_ws3,
+                        "focused": True,
+                    },
+                ],
+            }
+            tab = find_live_cdp_tab(
+                "read",
+                live_state=live_state,
+                workspaces={5},
+                visibility_fn=lambda tabs: {str(t["webSocketDebuggerUrl"]): "hidden" for t in tabs},
+            )
+            self.assertIsNotNone(tab)
+            assert tab is not None
+            self.assertEqual(tab["workspace"], 5)
+            self.assertIn(f":{port_ws5}/", tab["ws_url"])
+            self.assertEqual(tab["window"]["address"], "0x5555")
+        finally:
+            s5.shutdown()
+            s5.server_close()
+            s3.shutdown()
+            s3.server_close()
+
+    def test_cmdline_cdp_port_from_real_process(self) -> None:
+        port = _free_port()
+        proc = subprocess.Popen(
+            [sys.executable, "-u", "-c", "import time; print('ready', flush=True); time.sleep(30)", f"--remote-debugging-port={port}"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        try:
+            assert proc.stdout is not None
+            self.assertEqual(proc.stdout.readline().strip(), "ready")
+            self.assertEqual(_cmdline_cdp_port(proc.pid), port)
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+            if proc.stdout:
+                proc.stdout.close()
+
+    def test_ws_act_key_and_focused_type_zero_seat(self) -> None:
+        cdp = _FakeElectronCDP("ws://127.0.0.1:19876/devtools/page/EL5")
+        live_state = {
+            "ok": True,
+            "monitors": [{"name": "eDP-1", "activeWorkspace": {"id": 5}}],
+            "windows": [
+                {
+                    "address": "0x5555",
+                    "class": "com.example.ElectronApp",
+                    "title": "Desktop Studio",
+                    "workspace": {"id": 5},
+                    "at": [800, 40],
+                    "size": [780, 980],
+                    "cdp_port": 19876,
+                }
+            ],
+        }
+        tabs = [
+            {
+                "id": "EL5",
+                "type": "page",
+                "title": "Desktop Studio",
+                "url": "app://desktop/index.html",
+                "webSocketDebuggerUrl": cdp.ws_url,
+                "_owner_window_addr": "0x5555",
+            }
+        ]
+        rpc = lambda m, _p=None: live_state if m == "state" else {"ok": True}
+
+        r_key = execute_ws_action("key", workspaces="5", name="ctrl+k", rpc_fn=rpc, tabs=tabs, cdp_client=cdp)
+        self.assertTrue(r_key["ok"], r_key)
+        key_calls = [p for m, p in cdp.calls if m == "Input.dispatchKeyEvent"]
+        self.assertEqual(len(key_calls), 2)
+        self.assertEqual(key_calls[0]["type"], "rawKeyDown")
+        self.assertEqual(key_calls[0]["modifiers"], 2)
+        self.assertEqual(key_calls[0]["key"], "k")
+        self.assertEqual(key_calls[0]["code"], "KeyK")
+        self.assertEqual(key_calls[0]["windowsVirtualKeyCode"], 75)
+        self.assertEqual(key_calls[1]["type"], "keyUp")
+
+        cdp.calls.clear()
+        cdp.clicks.clear()
+        r_type = execute_ws_action("type", workspaces="5", text="Custom frontend", enter=True, rpc_fn=rpc, tabs=tabs, cdp_client=cdp)
+        self.assertTrue(r_type["ok"], r_type)
+        # No blind center click when typing into already-focused CDP input!
+        self.assertEqual(cdp.clicks, [])
+        self.assertTrue(any(m == "Input.insertText" and p.get("text") == "Custom frontend" for m, p in cdp.calls))
+        self.assertTrue(any(m == "Input.dispatchKeyEvent" and p.get("key") == "Enter" for m, p in cdp.calls))
+
+
+class TestSeatLeakGuardsAndWorkspaceLaunch(unittest.TestCase):
+    def _make_mock_bin(self, tmp: str, *, active_addr: str = "0x9999", launch_lands_ws: int = 3) -> tuple[dict[str, str], str, str]:
+        wtype_log = os.path.join(tmp, "wtype.log")
+        hypr_log = os.path.join(tmp, "hypr.log")
+        state_file = os.path.join(tmp, "launched")
+
+        hyprctl = os.path.join(tmp, "hyprctl")
+        with open(hyprctl, "w", encoding="utf-8") as f:
+            f.write(
+                f"""#!/usr/bin/env bash
+echo "$@" >> "{hypr_log}"
+if [[ "$1" == "clients" && "$2" == "-j" ]]; then
+  if [[ -f "{state_file}" ]]; then
+    ws=$(cat "{state_file}")
+    echo '[{{"address":"0x9999","class":"foot","title":"term","workspace":{{"id":3}},"at":[0,0],"size":[800,900],"pid":100}},{{"address":"0x1234","class":"com.example.App","title":"App","workspace":{{"id":'"$ws"'}},"at":[800,0],"size":[800,900],"pid":200}}]'
+  else
+    echo '[{{"address":"0x9999","class":"foot","title":"term","workspace":{{"id":3}},"at":[0,0],"size":[800,900],"pid":100}},{{"address":"0x1234","class":"com.example.App","title":"App","workspace":{{"id":5}},"at":[800,0],"size":[800,900],"pid":200}}]'
+  fi
+  exit 0
+fi
+if [[ "$1" == "activewindow" && "$2" == "-j" ]]; then
+  echo '{{"address":"{active_addr}","class":"foot","title":"term"}}'
+  exit 0
+fi
+if [[ "$1" == "activeworkspace" && "$2" == "-j" ]]; then
+  echo '{{"id":3}}'
+  exit 0
+fi
+if [[ "$1" == "dispatch" ]]; then
+  if [[ "$2" == hl.dsp.exec_cmd* ]]; then
+    echo "{launch_lands_ws}" > "{state_file}"
+    echo "ok"
+    exit 0
+  fi
+  if [[ "$2" == hl.dsp.window.move* ]]; then
+    echo "5" > "{state_file}"
+    echo "ok"
+    exit 0
+  fi
+  # Simulate Lua Hyprland printing error: with exit code 0!
+  echo "error: mock dispatch failed"
+  exit 0
+fi
+echo "ok"
+"""
+            )
+        os.chmod(hyprctl, os.stat(hyprctl).st_mode | stat.S_IEXEC)
+
+        wtype = os.path.join(tmp, "wtype")
+        with open(wtype, "w", encoding="utf-8") as f:
+            f.write(f'#!/usr/bin/env bash\necho "$@" >> "{wtype_log}"\n')
+        os.chmod(wtype, os.stat(wtype).st_mode | stat.S_IEXEC)
+
+        env = dict(os.environ)
+        env["PATH"] = f"{tmp}:{env.get('PATH', '')}"
+        env["OMA_ALLOW_LIVE_DISPLAY"] = "1"
+        return env, wtype_log, hypr_log
+
+    def test_key_and_type_with_window_never_leak_to_wtype(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="oma-guard-") as tmp:
+            env, wtype_log, _hypr_log = self._make_mock_bin(tmp, active_addr="0x9999")
+            oma_use = os.path.join(ROOT, "bin", "oma-use")
+
+            r_key = subprocess.run([oma_use, "key", "ctrl+k", "--window", "0x1234"], env=env, capture_output=True, text=True)
+            self.assertNotEqual(r_key.returncode, 0, "key --window must fail when targeted dispatch fails")
+            self.assertFalse(os.path.exists(wtype_log), "key --window must NEVER leak into wtype!")
+
+            r_type = subprocess.run([oma_use, "type", "--window", "0x1234", "secret"], env=env, capture_output=True, text=True)
+            self.assertNotEqual(r_type.returncode, 0, "type --window must refuse when focus stays on 0x9999")
+            self.assertFalse(os.path.exists(wtype_log), "type --window must NEVER leak into unfocused composer!")
+
+    def test_launch_workspace_and_cdp_moves_silently_to_target_workspace(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="oma-launch-") as tmp:
+            env, _wtype_log, hypr_log = self._make_mock_bin(tmp, active_addr="0x9999", launch_lands_ws=3)
+            # Initially only 0x9999 exists; exec_cmd spawns 0x1234 on ws 3, then launch moves it to ws 5.
+            hyprctl = os.path.join(tmp, "hyprctl")
+            with open(hyprctl, encoding="utf-8") as fh:
+                txt = fh.read().replace(
+                    'echo \'[{"address":"0x9999","class":"foot","title":"term","workspace":{"id":3},"at":[0,0],"size":[800,900],"pid":100},{"address":"0x1234","class":"com.example.App","title":"App","workspace":{"id":5},"at":[800,0],"size":[800,900],"pid":200}]\'',
+                    'echo \'[{"address":"0x9999","class":"foot","title":"term","workspace":{"id":3},"at":[0,0],"size":[800,900],"pid":100}]\'',
+                )
+            with open(hyprctl, "w", encoding="utf-8") as fh:
+                fh.write(txt)
+
+            oma_use = os.path.join(ROOT, "bin", "oma-use")
+            r = subprocess.run(
+                [oma_use, "launch", "--workspace", "5", "--cdp", "--json", "my-electron-app"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            data = json.loads(r.stdout)
+            self.assertEqual(data["workspace"], 5)
+            self.assertTrue(isinstance(data.get("cdp_port"), int) and data["cdp_port"] > 0)
+            with open(hypr_log, encoding="utf-8") as fh:
+                log = fh.read()
+            self.assertIn(f"--remote-debugging-port={data['cdp_port']}", log)
+            self.assertIn('hl.dsp.window.move({ workspace = "5", follow = false, window = "address:0x1234" })', log)
+
+
+if __name__ == "__main__":
+    unittest.main()
