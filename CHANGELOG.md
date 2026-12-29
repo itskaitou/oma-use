@@ -2,6 +2,21 @@
 
 All notable updates to `oma-use` are documented here so users and contributors can see what changed and why.
 
+## v0.6.3 (2026-12-28)
+
+### Multi-Action Compact Batching & Live Browser Loop
+- **Chained form actions in one turn:** Live compact mode now executes up to 6 visible in-place form actions (`click_type`, `type`, `select`, checkbox/radio `click`) per VLM turn with per-action `stop`, `SafetyGuard`, and DOM layout-shift verification, cutting multi-field form turns by 2–3× while preserving `<100 ms` mid-chain voice stop.
+- **No mid-form premature submit & radio-group fix:** Prompt guidance keeps `,submit` for single-field search boxes rather than multi-field forms, and switching between radios in a group now reports a change cleanly.
+- **Allow real non-scroll actions on `last_turn`:** After repeated refused scrolls turn scrolling off, a genuine non-scroll action (such as clicking a button already on screen) now executes instead of aborting as stuck.
+
+### Workspace-Scoped Skydive (`--workspaces` & `ws-act`)
+- **Zero-seat multi-workspace execution:** Drive unfocused Hyprland workspaces in parallel via `--workspaces N[,M]` with exclusive workspace leases, unfocused CDP focus emulation, zero-seat native AT-SPI2 lane, `--stop-before` safety boundaries, and Supervisor Receipt JSON output.
+- **Liftoff & Omarchy desktop integration:** Publishes window-local cursor telemetry (`bar-status.json`) for live Skydive cursors/ripples/glows inside Liftoff overview, adds generic local PNG sprite cursor pack loading with vector fallback, dual-layer popup/download containment, per-window human yield monitoring, and 1-click Omarchy push notifications.
+
+**Full Changelog:** https://github.com/itskaitou/oma-use/compare/v0.6.2...v0.6.3
+
+---
+
 ## v0.6.2 (2026-12-28)
 
 ### Live browser forms & reading
