@@ -1197,13 +1197,18 @@ EOF
     launch_cmd="$launch_cmd --remote-debugging-port=$cdp_port"
   fi
 
-  local escaped_cmd legacy_cmd="$launch_cmd"
+  local escaped_cmd legacy_cmd="$launch_cmd" lua_rules="" escaped_ws
   if [[ -n $target_ws ]]; then
     legacy_cmd="[workspace ${target_ws} silent] $launch_cmd"
+    escaped_ws="${target_ws//\\/\\\\}"
+    escaped_ws="${escaped_ws//\"/\\\"}"
+    # The compositor places it as it opens. Moving it afterwards (below) is only for windows the rule misses, such as a
+    # running browser that takes the launch over: until then such a window sits on the user's workspace with their focus.
+    lua_rules=", { workspace = \"$escaped_ws silent\" }"
   fi
   escaped_cmd="${launch_cmd//\\/\\\\}"
   escaped_cmd="${escaped_cmd//\"/\\\"}"
-  oma_hypr_dispatch "hl.dsp.exec_cmd(\"$escaped_cmd\")" exec "$legacy_cmd"
+  oma_hypr_dispatch "hl.dsp.exec_cmd(\"$escaped_cmd\"$lua_rules)" exec "$legacy_cmd"
 
   if [[ $wait_win == false ]]; then
     if [[ $json == true ]]; then

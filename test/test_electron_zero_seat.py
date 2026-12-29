@@ -318,6 +318,10 @@ echo "ok"
             self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
             data = json.loads(r.stdout)
             self.assertEqual(data["workspace"], 5)
+            with open(hypr_log, encoding="utf-8") as fh:
+                launched = next(ln for ln in fh if "hl.dsp.exec_cmd" in ln)
+            # Placed by the compositor as it opens, not opened on the user's workspace and moved after.
+            self.assertIn('{ workspace = "5 silent" }', launched)
             self.assertTrue(isinstance(data.get("cdp_port"), int) and data["cdp_port"] > 0)
             with open(hypr_log, encoding="utf-8") as fh:
                 log = fh.read()
