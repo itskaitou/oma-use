@@ -1228,3 +1228,169 @@ def run_live_native_goal(
     _append_live_log(f"NATIVE_{end.status.upper()} steps={len(history)} inputs={sent} total_ms={ms} {end.text[:200]!r}")
     return {"ok": ok, "status": end.status, "lane": "live_native", "model": model, "url": "", "app": app, "steps": history, "inputs": sent, "total_ms": ms,
             **({"summary" if ok else "error": end.text[:ANSWER_MAX if ok else 200]} if end.text else {}), **end.more}
+
+
+_WS_NATIVE_CLICK_RE = re.compile(r"^\s*(?:click|press|tap|toggle)\s+[\"']?([^\"']+?)[\"']?\s*$", re.I)
+_WS_NATIVE_TYPE_RE = re.compile(r"^\s*type\s+[\"']([^\"']+)[\"']\s+(?:into|in)\s+[\"']?([^\"']+?)[\"']?\s*$", re.I)
+
+
+def run_workspace_native_goal(
+    goal: str,
+    *,
+    live_state: dict[str, Any],
+    workspaces: set[int] | list[int] | tuple[int, ...],
+    rpc_fn: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
+    agent_id: str = "oma-use-live",
+    stop_before: str = "",
+    allow_categories: list[str] | tuple[str, ...] = (),
+    policy: Any = None,
+    confirm_irreversible: bool = False,
+    window_yield_fn: Callable[[], bool] | None = None,
+    atspi_act_fn: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """Zero-seat unfocused native app execution via AT-SPI2 + workspace-filtered Skydive cursor.
+
+    Never touches physical seat0 virtual pointer/keyboard and never drives auth/keyring windows.
+    Returns None when no eligible non-browser native window exists on the leased workspace(s).
+    """
+    from oma_use_cdp_live import _glide_overlay_cursor, _matches_stop_before
+
+    t0 = time.monotonic()
+    ws_set = {int(w) for w in workspaces}
+    wins = [
+        w for w in (live_state.get("windows") or [])
+        if isinstance(w, dict)
+        and _window_workspace(w) in ws_set
+        and not _shows_pages(w)
+        and not is_auth_window(w)
+    ]
+    if not wins:
+        return None
+
+    # Pick best matching native window (prefer explicit app mention in goal, else first non-terminal, else first)
+    win = next((w for w in wins if _said(goal, w)), None)
+    if win is None:
+        win = next((w for w in wins if not _TERMINAL.search(_app(w))), wins[0])
+    win_addr = str(win.get("address") or "")
+    target_ws = _window_workspace(win)
+    win_title = str(win.get("title") or "")
+    app_cls = _app(win)
+
+    if window_yield_fn is not None and window_yield_fn():
+        return {
+            "ok": False,
+            "status": "yielded_to_user",
+            "lane": "workspace_atspi",
+            "workspace": target_ws,
+            "windows_touched": [win_addr] if win_addr else [],
+            "error": "Yielded control: user interacted with the active target window",
+            "total_ms": round((time.monotonic() - t0) * 1000.0, 1),
+        }
+
+    m_type = _WS_NATIVE_TYPE_RE.match(goal or "")
+    m_click = _WS_NATIVE_CLICK_RE.match(goal or "")
+    if m_type:
+        act_kind, typed_text, ctrl_name = "type", m_type.group(1), m_type.group(2).strip()
+    elif m_click:
+        act_kind, typed_text, ctrl_name = "click", "", m_click.group(1).strip()
+    else:
+        return {
+            "ok": False,
+            "status": "no_zero_seat_plan",
+            "lane": "workspace_atspi",
+            "workspace": target_ws,
+            "app": app_cls,
+            "windows_touched": [win_addr] if win_addr else [],
+            "reason": "Zero-seat native AT-SPI2 lane supports explicit 'click <control>' or 'type \"<text>\" into <control>' goals.",
+            "total_ms": round((time.monotonic() - t0) * 1000.0, 1),
+        }
+
+    if stop_before:
+        hit = _matches_stop_before(stop_before, [ctrl_name])
+        if hit:
+            return {
+                "ok": True,
+                "status": "stopped_at_boundary",
+                "lane": "workspace_atspi",
+                "workspace": target_ws,
+                "app": app_cls,
+                "stopped_before": stop_before,
+                "target_label": hit,
+                "windows_touched": [win_addr] if win_addr else [],
+                "summary": f"Stopped before {hit!r} (matched --stop-before={stop_before!r})",
+                "total_ms": round((time.monotonic() - t0) * 1000.0, 1),
+            }
+
+    eff_policy = policy if policy is not None else load_safety_policy()
+    guard = SafetyGuard(policy=eff_policy, allow_categories=set(allow_categories), confirm_irreversible=confirm_irreversible)
+    verdict = guard.check(
+        {"action": act_kind, "name": ctrl_name, "text": typed_text},
+        target_element={"name": ctrl_name, "role": "button" if act_kind == "click" else "text"},
+        window_title=win_title,
+        window_app=app_cls,
+    )
+    if not verdict.allowed:
+        return {
+            "ok": False,
+            "status": "blocked_safety",
+            "lane": "workspace_atspi",
+            "category": verdict.category,
+            "reason": verdict.reason,
+            "workspace": target_ws,
+            "app": app_cls,
+            "windows_touched": [win_addr] if win_addr else [],
+            "total_ms": round((time.monotonic() - t0) * 1000.0, 1),
+        }
+
+    if atspi_act_fn is None:
+        import importlib.util as _iu
+        _spec = _iu.spec_from_file_location("oma_use_a11y_ws", os.path.join(_HERE, "oma-use-a11y.py"))
+        assert _spec and _spec.loader
+        _mod = _iu.module_from_spec(_spec)
+        _spec.loader.exec_module(_mod)
+        atspi_act_fn = _mod.do_atspi_action
+
+    try:
+        res = atspi_act_fn(
+            win_title or app_cls,
+            ctrl_name,
+            action_kind=act_kind,
+            text=typed_text,
+            windows=live_state.get("windows"),
+        )
+        if res.get("ok") and rpc_fn is not None and res.get("cx") is not None and res.get("cy") is not None:
+            _glide_overlay_cursor(
+                rpc_fn,
+                agent_id,
+                None,
+                (float(res["cx"]), float(res["cy"])),
+                action="click" if act_kind == "click" else "type",
+                label=agent_id,
+                workspace=target_ws,
+            )
+        if not res.get("ok"):
+            return {
+                "ok": False,
+                "status": "failed",
+                "lane": "workspace_atspi",
+                "workspace": target_ws,
+                "app": app_cls,
+                "error": res.get("error") or "AT-SPI2 action failed",
+                "windows_touched": [win_addr] if win_addr else [],
+                "total_ms": round((time.monotonic() - t0) * 1000.0, 1),
+            }
+        return {
+            "ok": True,
+            "status": "done",
+            "lane": "workspace_atspi",
+            "workspace": target_ws,
+            "app": app_cls,
+            "steps": [{"step": 1, "action": {"action": act_kind, "control": res.get("name") or ctrl_name}, "result": {"ok": True}}],
+            "lane_breakdown": {"atspi": 1, "cdp_fast": 0, "vision": 0},
+            "windows_touched": [win_addr] if win_addr else [],
+            "summary": f"AT-SPI2 {act_kind} on {res.get('name') or ctrl_name!r} in {app_cls} (ws {target_ws})",
+            "total_ms": round((time.monotonic() - t0) * 1000.0, 1),
+        }
+    finally:
+        if rpc_fn is not None:
+            _try(lambda: rpc_fn("cursor.hide", {"agent_id": agent_id}))

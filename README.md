@@ -149,6 +149,11 @@ oma-use run --bg --session work "focus Chromium then scroll down 5"
 # Opt-in live steering with hardware preemption and click-through HUD
 oma-use run --live --hud "scroll down 3"
 
+# Zero-seat workspace-scoped Skydive (drives open browser tabs on ws 8 without touching your mouse or clipboard)
+oma-use run --workspaces 8 --stop-before "Add To Bag" --json "Select options and return Est. Price"
+oma-use --workspace 8 read
+oma-use --workspace 8 click --name "Continue" --stop-before "Checkout"
+
 # Declarative safety policy ("Safe defaults out of the box. Your machine, your policy.")
 oma-use policy show                                  # inspect categories & per-domain/app allowlists
 oma-use policy allow auth localhost                  # allow login/OTP flows on localhost (127.0.0.1)

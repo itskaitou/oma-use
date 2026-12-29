@@ -61,12 +61,14 @@ from oma_used_compositor import (  # noqa: E402
 )
 from oma_used_hud import AnnotationStore, CursorStore, FenceOverlayStore, HudController  # noqa: E402
 from oma_used_skydive import (  # noqa: E402
+    LeaseConflictError,
     LiveSeatArbiter,
     ScopeManager,
     dispatch_mpris,
     post_coloring_book_cursor,
     select_execution_lane,
 )
+from oma_use_telemetry import update_bar_status  # noqa: E402
 from oma_used_wayland import (  # noqa: E402
     WaylandCaptureRing,
     WaylandVirtualInput,
@@ -600,6 +602,8 @@ class OmaUsedServer:
         self._scopes = ScopeManager()
         self._arbiter = LiveSeatArbiter(self._scopes, human_guard_ms=500.0)
         self._live_annotate_hud: HudController | None = None
+        self._cursor_expiry_timer: threading.Timer | None = None
+        self._bar_status_live_allowed: bool = False
         self.factory = FactoryManager(
             rpc_fn=lambda m, p=None: self.handle_request({"method": m, "params": p or {}}),
             close_ctx_fn=self._close_ctx,
@@ -727,6 +731,136 @@ class OmaUsedServer:
             if not ctx.retired:
                 ctx.mark_used()
                 return ctx
+
+    def _sync_hud_active_workspaces(self, hud_ctrl: HudController, live_st: dict | None = None) -> None:
+        st = live_st if isinstance(live_st, dict) else None
+        if st is None:
+            live_ctx = self._contexts.get("live")
+            if live_ctx is not None and live_ctx.compositor is not None:
+                try:
+                    st = live_ctx.compositor.state(fresh=False)
+                except Exception:
+                    st = None
+        if not isinstance(st, dict):
+            return
+        ws_map: dict[str, int] = {}
+        for m in st.get("monitors") or []:
+            if not isinstance(m, dict) or m.get("disabled"):
+                continue
+            name = str(m.get("name") or "")
+            aw = m.get("activeWorkspace") if m.get("activeWorkspace") is not None else m.get("active_workspace")
+            if isinstance(aw, dict):
+                aw = aw.get("id")
+            if name and aw is not None:
+                try:
+                    ws_id = int(aw)
+                    if ws_id > 0:
+                        ws_map[name] = ws_id
+                except (TypeError, ValueError):
+                    pass
+        if ws_map:
+            try:
+                hud_ctrl.set_active_workspaces(ws_map)
+            except Exception:
+                pass
+
+    def _schedule_cursor_expiry_publish(self, soonest_ms: int | None) -> None:
+        with self._lock:
+            if self._cursor_expiry_timer is not None:
+                try:
+                    self._cursor_expiry_timer.cancel()
+                except Exception:
+                    pass
+                self._cursor_expiry_timer = None
+            if soonest_ms is not None:
+                delay_s = max(0.15, (float(soonest_ms) / 1000.0) + 0.15)
+                t = threading.Timer(delay_s, self._publish_scope_bar_status)
+                t.daemon = True
+                self._cursor_expiry_timer = t
+                t.start()
+
+    def _publish_scope_bar_status(self, caller: dict | None = None) -> None:
+        if os.environ.get("OMA_USE_NO_LIVE_LAUNCH") == "1" and not os.environ.get("OMA_USE_BAR_STATUS_TEST"):
+            caller_allowed = (
+                self._bar_status_live_allowed
+                or (caller is not None and not caller.get("live_blocked", True))
+                or os.environ.get("OMA_ALLOW_LIVE_DISPLAY") == "1"
+                or os.environ.get("OMA_USE_ALLOW_LIVE_RUN") == "1"
+            )
+            if not caller_allowed:
+                return
+            self._bar_status_live_allowed = True
+        try:
+            leases = [l for l in self._scopes.list() if l.get("is_workspace_scoped")]
+            active_cursors = self._cursors.list()
+            now_wall = time.time()
+            by_ws: dict[str, dict] = {}
+            cursors_pub: list[dict] = []
+            soonest_ms: int | None = None
+            for cur in active_cursors:
+                ws = cur.get("workspace")
+                rem_ms = int(cur.get("remaining_ms") or 0)
+                if rem_ms > 0 and (soonest_ms is None or rem_ms < soonest_ms):
+                    soonest_ms = rem_ms
+                if ws is None:
+                    continue
+                try:
+                    ws_i = int(ws)
+                except (TypeError, ValueError):
+                    continue
+                if ws_i <= 0:
+                    continue
+                key = str(ws_i)
+                exp_at = round(now_wall + max(0.0, rem_ms / 1000.0), 3)
+                slot = by_ws.get(key)
+                lbl = str(cur.get("label") or cur.get("agent_id") or "Agent")[:32]
+                col = str(cur.get("color") or "cyan")
+                cursors_pub.append({
+                    "agent_id": str(cur.get("agent_id") or lbl),
+                    "label": lbl,
+                    "color": col,
+                    "workspace": ws_i,
+                    "window": str(cur.get("window") or ""),
+                    "x": int(cur.get("x") or 0),
+                    "y": int(cur.get("y") or 0),
+                    "wx": cur.get("wx"),
+                    "wy": cur.get("wy"),
+                    "action": str(cur.get("action") or "move"),
+                    "seq": int(cur.get("seq") or 0),
+                    "expiresAt": exp_at,
+                })
+                if slot is None:
+                    by_ws[key] = {
+                        "workspace": ws_i,
+                        "color": col,
+                        "agents": [lbl],
+                        "count": 1,
+                        "expiresAt": exp_at,
+                    }
+                else:
+                    if lbl not in slot["agents"]:
+                        slot["agents"].append(lbl)
+                    slot["count"] += 1
+                    slot["expiresAt"] = max(slot["expiresAt"], exp_at)
+            self._schedule_cursor_expiry_publish(soonest_ms)
+            cursor_ws = sorted(int(k) for k in by_ws.keys())
+            lease_ws = sorted({int(w) for l in leases for w in (l.get("workspaces") or [])})
+            if not cursor_ws and not leases:
+                update_bar_status("skydive", None)
+                return
+            update_bar_status("skydive", {
+                "active": bool(cursor_ws or leases),
+                "count": len(leases),
+                "cursorCount": sum(int(v["count"]) for v in by_ws.values()),
+                "workspaces": cursor_ws,
+                "cursorWorkspaces": cursor_ws,
+                "leaseWorkspaces": lease_ws,
+                "byWorkspace": by_ws,
+                "cursors": cursors_pub,
+                "agents": [{"agent_id": l["agent_id"], "label": l["label"], "workspaces": l.get("workspaces") or []} for l in leases],
+            })
+        except Exception:
+            pass
 
     def handle_request(self, req: dict, caller: dict | None = None) -> dict:
         looking = req.get("method") in ("ping", "status")  # asking whether it runs does not keep it running
@@ -867,6 +1001,7 @@ class OmaUsedServer:
                     color=str(params.get("color") or "cyan"),
                     ttl=float(params.get("ttl") if params.get("ttl") is not None else 5.0),
                     ann_id=str(params.get("id") or ""),
+                    workspace=params.get("workspace"),
                 )
                 rendered = False
                 note = ""
@@ -908,23 +1043,82 @@ class OmaUsedServer:
 
             # ---- Multi-monitor N-agent Skydive Cursor Stage RPCs ----
             if method == "cursor.update":
+                cur_ws = params.get("workspace")
+                if cur_ws is None:
+                    cur_lease = self._scopes.get(str(params.get("agent_id") or ""))
+                    if cur_lease is not None and cur_lease.workspaces:
+                        cur_ws = cur_lease.workspaces[0]
+                cur_x = float(params.get("x", 0))
+                cur_y = float(params.get("y", 0))
+                cur_win = str(params.get("window") or "").strip()
+                cur_wx = params.get("wx")
+                cur_wy = params.get("wy")
+                if (not cur_win or cur_wx is None or cur_wy is None) and cur_ws is not None:
+                    st_win = params.get("state") if isinstance(params.get("state"), dict) else None
+                    if st_win is None:
+                        live_ctx_w = self._contexts.get("live")
+                        if live_ctx_w is not None and live_ctx_w.compositor is not None:
+                            try:
+                                st_win = live_ctx_w.compositor.state(fresh=False)
+                            except Exception:
+                                st_win = None
+                    if isinstance(st_win, dict):
+                        for w_item in st_win.get("windows") or []:
+                            if not isinstance(w_item, dict):
+                                continue
+                            wws = w_item.get("workspace")
+                            if isinstance(wws, dict):
+                                wws = wws.get("id")
+                            try:
+                                if int(wws) != int(cur_ws):
+                                    continue
+                            except (TypeError, ValueError):
+                                continue
+                            at = w_item.get("at")
+                            sz = w_item.get("size")
+                            if isinstance(at, list) and len(at) == 2 and isinstance(sz, list) and len(sz) == 2:
+                                bx, by, bw, bh = int(at[0]), int(at[1]), int(sz[0]), int(sz[1])
+                                w_addr = str(w_item.get("address") or "").strip()
+                                if (cur_win and w_addr.lower().lstrip("0x") == cur_win.lower().lstrip("0x")) or (
+                                    not cur_win and bx <= cur_x <= bx + bw and by <= cur_y <= by + bh
+                                ):
+                                    if not cur_win:
+                                        cur_win = w_addr
+                                    if cur_wx is None:
+                                        cur_wx = max(0.0, min(float(bw), cur_x - bx))
+                                    if cur_wy is None:
+                                        cur_wy = max(0.0, min(float(bh), cur_y - by))
+                                    break
                 cur = self._cursors.update(
                     agent_id=str(params.get("agent_id") or ""),
-                    x=params.get("x", 0),
-                    y=params.get("y", 0),
+                    x=cur_x,
+                    y=cur_y,
                     label=params.get("label"),
                     color=params.get("color"),
                     action=str(params.get("action") or "move"),
                     ttl_ms=float(params.get("ttl_ms") if params.get("ttl_ms") is not None else 8000.0),
+                    workspace=cur_ws,
+                    window=cur_win or None,
+                    wx=cur_wx,
+                    wy=cur_wy,
                 )
                 rendered = False
                 hud_ctrl = self._get_live_annotate_hud(caller)
                 if hud_ctrl is not None:
+                    self._sync_hud_active_workspaces(hud_ctrl, params.get("state"))
                     if cur.get("hidden"):
                         rendered = hud_ctrl.hide_cursor(cur["agent_id"])
                     else:
                         rendered = hud_ctrl.update_cursor(cur, force_enable=True)
+                self._publish_scope_bar_status(caller)
                 return {"ok": True, "cursor": cur, "rendered": rendered, "count": len(self._cursors.list())}
+
+            if method == "hud.active_workspaces":
+                mons = params.get("monitors")
+                ws_map = dict(mons) if isinstance(mons, dict) else {}
+                hud_ctrl = self._get_live_annotate_hud(caller)
+                pushed = bool(hud_ctrl.set_active_workspaces(ws_map)) if (hud_ctrl is not None and ws_map) else False
+                return {"ok": True, "monitors": ws_map, "pushed": pushed}
 
             if method == "cursor.hide":
                 aid = params.get("agent_id")
@@ -934,6 +1128,7 @@ class OmaUsedServer:
                     hud_ctrl = (live_ctx.hud if live_ctx is not None else None) or self._live_annotate_hud
                 if hud_ctrl is not None:
                     hud_ctrl.hide_cursor(str(aid) if aid else None)
+                self._publish_scope_bar_status(caller)
                 return {"ok": True, "cleared": cleared, "count": len(self._cursors.list())}
 
             if method == "cursor.list":
@@ -953,28 +1148,44 @@ class OmaUsedServer:
                         live_st = None
                 if live_st is None and isinstance(params.get("state"), dict):
                     live_st = params["state"]
-                lease_dict = self._scopes.parse_and_set(
-                    aid,
-                    spec,
-                    monitor=str(params.get("monitor") or ""),
-                    box=params.get("box"),
-                    label=str(params.get("label") or ""),
-                    color=str(params.get("color") or "cyan"),
-                    bg_session=str(params.get("bg_session") or "default"),
-                    state=live_st,
-                )
+                try:
+                    lease_dict = self._scopes.parse_and_set(
+                        aid,
+                        spec,
+                        monitor=str(params.get("monitor") or ""),
+                        box=params.get("box"),
+                        label=str(params.get("label") or ""),
+                        color=str(params.get("color") or "cyan"),
+                        bg_session=str(params.get("bg_session") or "default"),
+                        workspaces=params.get("workspaces"),
+                        allow_seat_borrow=bool(params.get("allow_seat_borrow", False)),
+                        ttl_s=float(params.get("ttl_s") or 0.0),
+                        state=live_st,
+                    )
+                except LeaseConflictError as exc:
+                    return exc.to_dict()
                 hud_ctrl = self._get_live_annotate_hud(caller)
+                ws_list = lease_dict.get("workspaces") or []
+                primary_ws = ws_list[0] if ws_list else None
                 if lease_dict["is_live"] and lease_dict.get("box"):
-                    self._fence_overlays.set(aid, lease_dict["box"], label=lease_dict["label"], color=lease_dict["color"])
+                    self._fence_overlays.set(aid, lease_dict["box"], label=lease_dict["label"], color=lease_dict["color"], workspace=primary_ws)
                     if hud_ctrl is not None:
-                        hud_ctrl.show_fence(aid, lease_dict["box"], label=lease_dict["label"], color=lease_dict["color"])
+                        self._sync_hud_active_workspaces(hud_ctrl, live_st)
+                        hud_ctrl.show_fence(aid, lease_dict["box"], label=lease_dict["label"], color=lease_dict["color"], workspace=primary_ws)
                 else:
                     self._fence_overlays.clear(aid)
                     self._cursors.hide(aid)
                     if hud_ctrl is not None:
                         hud_ctrl.clear_fence(aid)
                         hud_ctrl.hide_cursor(aid)
+                self._publish_scope_bar_status(caller)
                 return {"ok": True, "lease": lease_dict}
+
+            if method == "scope.renew":
+                aid = str(params.get("agent_id") or "default").strip()
+                ttl_raw = params.get("ttl_s")
+                renewed = self._scopes.renew(aid, ttl_s=float(ttl_raw) if ttl_raw is not None else None)
+                return {"ok": renewed, "agent_id": aid, "renewed": renewed}
 
             if method in ("scope.clear", "scope.back_to_bg"):
                 aid = params.get("agent_id")
@@ -992,6 +1203,7 @@ class OmaUsedServer:
                 if hud_ctrl is not None:
                     hud_ctrl.clear_fence(aid_s)
                     hud_ctrl.hide_cursor(aid_s)
+                self._publish_scope_bar_status(caller)
                 return {"ok": True, "agent_id": aid_s, "lease": lease_dict, "scopes": self._scopes.list()}
 
             if method == "scope.list":
@@ -1013,6 +1225,17 @@ class OmaUsedServer:
                 aid = str(params.get("agent_id") or "agent").strip()
                 lease = self._scopes.get(aid)
                 lane = select_execution_lane(params, lease)
+                act_ws = params.get("workspace")
+                if act_ws is None and lease is not None and lease.workspaces:
+                    act_ws = lease.workspaces[0]
+                if lane == "workspace_denied_seat":
+                    return {
+                        "ok": False,
+                        "error": "seat.denied",
+                        "lane": lane,
+                        "agent_id": aid,
+                        "reason": "workspace scope forbids physical seat0 borrow (use zero-seat CDP/AT-SPI2 or pass allow_seat_borrow=true)",
+                    }
                 # Always paint visual cursor on Stage when coordinates provided
                 if params.get("x") is not None and params.get("y") is not None and lane != "bg":
                     self.handle_request({
@@ -1025,6 +1248,7 @@ class OmaUsedServer:
                             "y": params["y"],
                             "action": str(params.get("cursor_action") or ("click" if params.get("kind") == "click" else "move")),
                             "ttl_ms": params.get("ttl_ms", 8000),
+                            "workspace": act_ws,
                         },
                     }, caller)
                 if lane == "mpris":
@@ -1043,7 +1267,11 @@ class OmaUsedServer:
                         )
                     return {"ok": True, "lane": "coloring_book", "agent_id": aid, "cursor_synced": True}
                 if lane == "cdp":
-                    return {"ok": True, "lane": "cdp", "agent_id": aid, "note": "zero-seat CDP lane selected (dispatch via oma-browser)"}
+                    return {"ok": True, "lane": "cdp", "agent_id": aid, "workspace": act_ws, "note": "zero-seat CDP lane selected"}
+                if lane == "atspi":
+                    return {"ok": True, "lane": "atspi", "agent_id": aid, "workspace": act_ws, "note": "zero-seat AT-SPI2 lane selected"}
+                if lane == "oma_seat":
+                    return {"ok": True, "lane": "oma_seat", "agent_id": aid, "workspace": act_ws, "note": "zero-seat compositor plugin lane selected"}
                 if lane == "bg":
                     bg_target = str(params.get("target") or f"bg:{lease.bg_session if lease else 'default'}")
                     sub_method = str(params.get("input_method") or "input.click")
@@ -1080,6 +1308,19 @@ class OmaUsedServer:
                     restore_cursor_fn=lambda rx, ry: live_ctx.vinput.move(rx, ry, w, h, smooth=False),
                     restore_focus_fn=lambda addr: live_ctx.compositor.dispatch(f"focuswindow address:{addr}") if addr else None,
                 )
+
+            if method.startswith("input.") and target == "live" and method != "input.release_all":
+                aid = str(params.get("agent_id") or "").strip()
+                if aid:
+                    lease = self._scopes.get(aid)
+                    if lease is not None and lease.is_workspace_scoped and not lease.allow_seat_borrow:
+                        return {
+                            "ok": False,
+                            "error": "seat.denied",
+                            "method": method,
+                            "agent_id": aid,
+                            "reason": "workspace lease forbids physical seat0 input.* (keyboard/pointer); use zero-seat CDP or AT-SPI2",
+                        }
 
             ctx = self._get_ctx(target, hud=hud_flag)
             assert ctx.compositor is not None and ctx.vinput is not None and ctx.capture_ring is not None
@@ -1439,6 +1680,12 @@ class OmaUsedServer:
         except Exception:
             pass
         with self._lock:
+            if self._cursor_expiry_timer is not None:
+                try:
+                    self._cursor_expiry_timer.cancel()
+                except Exception:
+                    pass
+                self._cursor_expiry_timer = None
             if self._live_annotate_hud is not None:
                 self._live_annotate_hud.close()
                 self._live_annotate_hud = None

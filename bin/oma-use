@@ -107,8 +107,10 @@ Window & Tiling (Hyprland 0.57+ Lua & legacy compatible, zero focus theft):
 Capture, Background Desktop, Daemon & Fast-Loop Runner:
   bg <start|stop|status|run|tree|click|type|shot|record|batch|...> ...
                                                  Isolated hidden desktop (own cursor/keyboard/clipboard + AT-SPI2 tree & --som)
-  run [--bg|--live] [-S NAME] [--hud] [--show-only] [--allow CATS] [--confirm-irreversible] [--json] "<goal>"
-                                                 Background-first fast-loop runner (Tier-0 grammar + OpenAI-compatible VLM)
+  run [--bg|--live|--workspaces N[,M]] [-S NAME] [--stop-before LABEL] [--hud] [--show-only] [--allow CATS] [--json] "<goal>"
+                                                 Background-first or zero-seat workspace Skydive fast-loop runner
+  ws-act -w N[,M] <read|tree|click|type|scroll|open-tab|navigate>
+                                                 Zero-seat 1-shot control on leased workspace(s) (never steals focus or cursor)
   swarm [--tile] [--max-slots N] [submit|status|stop|config] ...
                                                  Multi-desktop parallel agent swarm (configurable concurrency + native Hyprland --tile)
   factory [...]                                  Backwards-compatible alias for `oma-use swarm`
@@ -124,6 +126,8 @@ Capture, Background Desktop, Daemon & Fast-Loop Runner:
   voice mode [ask|auto|read_only]                Safety mode for live browser runs
   annotate [--text STR] [--box X,Y,W,H] [--point X,Y] [--ttl SEC] [--clear|--list]
                                                  Click-through Wayland Layer-Shell highlight boxes, pointers & 1-line notes
+  notify [-w N] [-k done|approval|look] [--always] "<headline>" "[body]"
+                                                 High-signal Omarchy push notification with 1-click workspace jump
   policy <show|allow|deny|reset|apps|forget> ... Declarative safety allowlists ("Safe defaults. Your machine, your policy.")
   daemon <start|stop|status|ping|rpc ...>        Resident native Wayland/Hyprland daemon (oma-used: <5ms state, capture ring, virtual input)
   record <start|stop|status> ...                 Agent-safe persistent screen recording (survives across tool calls)
@@ -1510,10 +1514,19 @@ case "$sub" in
   -v|--version|version) echo "oma-use $OMA_USE_VERSION"; exit 0 ;;
   bg)              exec "$(helper_bin oma-use-bg)" "$@" ;;
   run)             exec python3 "$(lib_file oma_use_runner.py)" "$@" ;;
+  ws-act)          exec python3 "$(lib_file oma_use_ws_act.py)" "$@" ;;
+  --workspace|--workspaces|-w)
+                   ws_arg="${1:-}"; shift || true
+                   ws_sub="${1:-}"; shift || true
+                   if [[ "$ws_sub" == "run" ]]; then
+                     exec python3 "$(lib_file oma_use_runner.py)" --workspaces "$ws_arg" "$@"
+                   fi
+                   exec python3 "$(lib_file oma_use_ws_act.py)" --workspaces "$ws_arg" "$ws_sub" "$@" ;;
   swarm)           exec python3 "$(lib_file oma_used_factory.py)" --prog "oma-use swarm" "$@" ;;
   factory)         exec python3 "$(lib_file oma_used_factory.py)" --prog "oma-use factory" "$@" ;;
   voice)           exec python3 "$(lib_file oma_use_voice.py)" "$@" ;;
   annotate)        exec python3 "$(lib_file oma_used_hud.py)" --cli "$@" ;;
+  notify)          exec python3 "$(lib_file oma_use_notify.py)" "$@" ;;
   policy)          exec python3 "$(lib_file oma_use_runner.py)" policy "$@" ;;
   daemon)          exec "$(helper_bin oma-used)" "$@" ;;
   state)           cmd_state "$@" ;;

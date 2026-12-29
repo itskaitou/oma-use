@@ -2710,6 +2710,33 @@ def execute_action(
     return {"ok": False, "error": f"unsupported_action:{kind}"}
 
 
+def build_supervisor_receipt(
+    res: dict[str, Any],
+    *,
+    workspaces: tuple[int, ...] = (),
+    agent_id: str = "",
+    windows_touched: list[str] | None = None,
+    stop_before: str = "",
+) -> dict[str, Any]:
+    """Attach a standardized Supervisor Receipt envelope onto a workspace-scoped run result."""
+    steps = res.get("steps") if isinstance(res.get("steps"), list) else []
+    win_list = list(windows_touched or [])
+    if not win_list and res.get("window_address"):
+        win_list.append(str(res["window_address"]))
+    out = dict(res)
+    out["receipt_version"] = 1
+    if workspaces:
+        out["workspaces"] = list(workspaces)
+    if agent_id:
+        out["agent_id"] = agent_id
+    out["step_count"] = len(steps)
+    out.setdefault("lane_breakdown", {"cdp_fast": 0, "vision": 0})
+    out["windows_touched"] = win_list
+    if stop_before and "stopped_before" not in out:
+        out["stop_before"] = stop_before
+    return out
+
+
 def run_goal(
     goal: str,
     mode: str = "bg",
@@ -2731,6 +2758,15 @@ def run_goal(
     recorder=None,
     on_phase=None,
     show_only: bool = False,
+    workspaces: list[int] | tuple[int, ...] | set[int] | str | int | None = None,
+    stop_before: str = "",
+    agent_id: str = "",
+    allow_seat_borrow: bool = False,
+    notify: bool = True,
+    window_yield_fn=None,
+    live_cdp_tabs: list[dict] | None = None,
+    live_vlm_client: Any = None,
+    live_cdp_client: Any = None,
 ) -> dict:
     """Execute a goal via deterministic Tier-0 grammar (~1ms) or OpenAI-compatible VLM loop.
 
@@ -2748,7 +2784,10 @@ def run_goal(
         if smooth_cursor is None
         else bool(smooth_cursor)
     )
-    is_live = mode == "live"
+    from oma_used_skydive import parse_workspaces
+
+    ws_tuple: tuple[int, ...] = parse_workspaces(workspaces) if workspaces is not None and workspaces != "" else ()
+    is_live = mode == "live" or bool(ws_tuple)
     if is_live and os.environ.get("OMA_USE_NO_LIVE_LAUNCH") == "1" and os.environ.get("OMA_USE_ALLOW_LIVE_RUN") != "1":
         return {
             "ok": False,
@@ -2778,6 +2817,169 @@ def run_goal(
             allow={k: list(v) for k, v in eff_policy.allow.items() if k != "auth"},
         )
     guard_args = {"confirm_irreversible": confirm_irreversible, "policy": eff_policy, "allow_categories": run_allows}
+
+    # 0) Workspace-scoped zero-seat Skydive live path (--workspaces N[,M])
+    if ws_tuple:
+        aid = str(agent_id or f"oma-ws-{os.getpid()}").strip()
+        ws_spec = f"workspace:{ws_tuple[0]}" if len(ws_tuple) == 1 else "workspaces:" + ",".join(str(w) for w in ws_tuple)
+        live_st = rpc_fn("state", {"target": "live", "fresh": True})
+        lease_res = rpc_fn("scope.set", {
+            "agent_id": aid,
+            "scope": ws_spec,
+            "workspaces": list(ws_tuple),
+            "allow_seat_borrow": bool(allow_seat_borrow),
+            "ttl_s": 300.0,
+            "state": live_st if isinstance(live_st, dict) else None,
+        })
+        if isinstance(lease_res, dict) and not lease_res.get("ok") and lease_res.get("error") == "lease.busy":
+            return build_supervisor_receipt(
+                {
+                    "ok": False,
+                    "status": "lease_busy",
+                    "error": "lease.busy",
+                    "holder": lease_res.get("holder"),
+                    "reason": lease_res.get("reason") or f"workspace(s) {lease_res.get('workspaces')} busy",
+                    "total_ms": round((time.monotonic() - t_start) * 1000.0, 2),
+                },
+                workspaces=ws_tuple,
+                agent_id=aid,
+                stop_before=stop_before,
+            )
+        containment_guard = None
+        try:
+            from oma_used_skydive import WorkspaceContainmentGuard
+            containment_guard = WorkspaceContainmentGuard(
+                ws_tuple,
+                target_workspace=ws_tuple[0],
+                initial_state=live_st if isinstance(live_st, dict) else None,
+            )
+            containment_guard.start()
+        except Exception:
+            containment_guard = None
+
+        def _attach_contained(receipt: dict[str, Any]) -> dict[str, Any]:
+            if containment_guard is not None:
+                popups = containment_guard.contained_windows
+                if popups:
+                    receipt["contained_popups"] = popups
+            if notify:
+                try:
+                    import oma_use_notify as _ws_notify
+                    cur_st = None
+                    try:
+                        cur_st = rpc_fn("state", {"target": "live", "fresh": False})
+                    except Exception:
+                        cur_st = live_st if isinstance(live_st, dict) else None
+                    nres = _ws_notify.maybe_notify_workspace_receipt(
+                        receipt,
+                        enabled=True,
+                        live_state=cur_st if isinstance(cur_st, dict) else None,
+                    )
+                    if nres.get("sent"):
+                        receipt["notified"] = True
+                except Exception:
+                    pass
+            return receipt
+
+        try:
+            import oma_use_cdp_live as cdp_live  # imports this module
+
+            ws_set = set(ws_tuple)
+            tab = cdp_live.find_live_cdp_tab(
+                goal,
+                live_state=live_st if isinstance(live_st, dict) else None,
+                tabs=live_cdp_tabs,
+                workspaces=ws_set,
+                allow_active_fallback=True,
+            )
+            if tab is not None:
+                win_addr = str((tab.get("window") or {}).get("address") or "")
+                eff_yield_fn = window_yield_fn
+                if eff_yield_fn is None and win_addr:
+                    from oma_used_skydive import WindowYieldMonitor
+                    ym = WindowYieldMonitor(
+                        win_addr,
+                        tab.get("workspace"),
+                        state_fn=lambda: rpc_fn("state", {"target": "live", "fresh": False}),
+                        initial_state=live_st if isinstance(live_st, dict) else None,
+                    )
+                    eff_yield_fn = ym.should_yield
+                res = cdp_live.run_live_cdp_goal(
+                    goal,
+                    tab,
+                    rpc_fn=rpc_fn,
+                    allow_categories=sorted(run_allows),
+                    max_steps=24 if page_steps is None else page_steps,
+                    cancel_event=cancel_event,
+                    vlm_client=live_vlm_client,
+                    cdp_client=live_cdp_client,
+                    vlm_config=vlm_config,
+                    policy=eff_policy,
+                    confirm_irreversible=confirm_irreversible,
+                    approval_fn=approval_fn,
+                    recorder=recorder,
+                    on_phase=on_phase,
+                    workspaces=ws_set,
+                    allow_background_workspace=True,
+                    stop_before=stop_before,
+                    agent_id=aid,
+                    window_yield_fn=eff_yield_fn,
+                )
+                return _attach_contained(build_supervisor_receipt(
+                    res,
+                    workspaces=ws_tuple,
+                    agent_id=aid,
+                    windows_touched=[win_addr] if win_addr else [],
+                    stop_before=stop_before,
+                ))
+            # Zero-seat native unfocused lane (Slice 6a hook)
+            try:
+                import oma_use_native_live as native_live  # imports this module
+                if hasattr(native_live, "run_workspace_native_goal"):
+                    nat_res = native_live.run_workspace_native_goal(
+                        goal,
+                        live_state=live_st if isinstance(live_st, dict) else {},
+                        workspaces=ws_set,
+                        rpc_fn=rpc_fn,
+                        agent_id=aid,
+                        stop_before=stop_before,
+                        allow_categories=sorted(run_allows),
+                        policy=eff_policy,
+                        confirm_irreversible=confirm_irreversible,
+                        window_yield_fn=window_yield_fn,
+                    )
+                    if nat_res is not None:
+                        return _attach_contained(build_supervisor_receipt(
+                            nat_res,
+                            workspaces=ws_tuple,
+                            agent_id=aid,
+                            windows_touched=nat_res.get("windows_touched") or [],
+                            stop_before=stop_before,
+                        ))
+            except ImportError:
+                pass
+            if not allow_seat_borrow:
+                return _attach_contained(build_supervisor_receipt(
+                    {
+                        "ok": False,
+                        "status": "no_zero_seat_target",
+                        "reason": f"No zero-seat CDP browser tab or AT-SPI2 target found on workspace(s) {list(ws_tuple)} (physical seat0 borrow disabled).",
+                        "total_ms": round((time.monotonic() - t_start) * 1000.0, 2),
+                    },
+                    workspaces=ws_tuple,
+                    agent_id=aid,
+                    stop_before=stop_before,
+                ))
+        finally:
+            if containment_guard is not None:
+                try:
+                    containment_guard.stop()
+                except Exception:
+                    pass
+            try:
+                rpc_fn("scope.clear", {"agent_id": aid})
+            except Exception:
+                pass
     guard = AskingGuard(approval_fn, **guard_args) if approval_fn is not None else CarefulGuard(**guard_args)
     steps_log: list[dict] = []
 
@@ -4301,6 +4503,11 @@ def main(argv: list[str] | None = None) -> int:
     mode_grp = ap.add_mutually_exclusive_group()
     mode_grp.add_argument("--bg", action="store_true", help="Run in isolated hidden display (default)")
     mode_grp.add_argument("--live", action="store_true", help="Opt-in live Hyprland steering with preemption")
+    ap.add_argument("-w", "--workspaces", "--workspace", dest="workspaces", default="", help="Zero-seat live Skydive workspace lease (e.g. 8 or 6,8)")
+    ap.add_argument("--stop-before", dest="stop_before", default="", help="Stop cleanly before clicking a matching control (e.g. 'Add To Bag')")
+    ap.add_argument("--agent-id", dest="agent_id", default="", help="Named cursor/lease ID for this supervisor run")
+    ap.add_argument("--allow-seat-borrow", dest="allow_seat_borrow", action="store_true", help="Allow fallback to physical seat0 if no zero-seat lane exists (default off)")
+    ap.add_argument("--no-notify", dest="no_notify", action="store_true", help="Suppress desktop push notifications on completion/approval/take-a-look")
     ap.add_argument("-S", "--session", default=os.environ.get("OMA_USE_BG_SESSION", "default"), help="bg session name")
     ap.add_argument("--hud", action="store_true", help="Enable click-through layer-shell HUD (live opt-in only)")
     ap.add_argument("--max-steps", type=int, default=None, help="Step cap (default: 24 on a web page, 12 otherwise; 0 = no cap)")
@@ -4324,8 +4531,10 @@ def main(argv: list[str] | None = None) -> int:
         allow_cats.append("auth")
 
     goal_str = " ".join(args.goal).strip()
-    mode = "live" if args.live else "bg"
-    if args.live and (args.ask or args.trace):
+    if args.bg and args.workspaces:
+        ap.error("--workspaces cannot be combined with --bg")
+    mode = "live" if (args.live or args.workspaces) else "bg"
+    if mode == "live" and (args.ask or args.trace):
         ap.error("--ask and --trace are for --bg runs")
     approval_fn = recorder = None
     if args.ask:
@@ -4345,7 +4554,7 @@ def main(argv: list[str] | None = None) -> int:
         goal=goal_str,
         mode=mode,
         session=args.session,
-        hud=bool(args.hud and args.live),
+        hud=bool((args.hud or args.workspaces) and mode == "live"),
         max_steps=args.max_steps,
         confirm_irreversible=args.confirm_irreversible,
         allow_categories=allow_cats,
@@ -4354,6 +4563,11 @@ def main(argv: list[str] | None = None) -> int:
         approval_fn=approval_fn,
         recorder=recorder,
         show_only=args.show_only,
+        workspaces=args.workspaces or None,
+        stop_before=args.stop_before,
+        agent_id=args.agent_id,
+        allow_seat_borrow=args.allow_seat_borrow,
+        notify=not args.no_notify,
     )
     if recorder is not None:
         res["trace"] = recorder.stop().get("session_dir")
@@ -4363,7 +4577,9 @@ def main(argv: list[str] | None = None) -> int:
         status = res.get("status", "unknown")
         ms = res.get("total_ms", 0)
         if res.get("ok"):
-            print(f"oma-use run [{res.get('target')}] tier-{res.get('tier')} {status} ({len(res.get('steps', []))} steps, {ms}ms)")
+            lane = res.get("lane") or f"tier-{res.get('tier')}"
+            tgt = f"ws:{','.join(str(w) for w in res['workspaces'])}" if res.get("workspaces") else res.get("target")
+            print(f"oma-use run [{tgt}] {lane} {status} ({len(res.get('steps', []))} steps, {ms}ms)")
             if res.get("summary"):
                 print(res["summary"])
         else:
@@ -4372,8 +4588,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if res.get("status") == "blocked_safety":
         return 3
-    if res.get("status") == "preempted":
+    if res.get("status") in ("preempted", "yielded_to_user"):
         return 4
+    if res.get("status") == "lease_busy":
+        return 5
     return 1
 
 
