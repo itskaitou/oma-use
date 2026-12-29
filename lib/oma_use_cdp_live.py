@@ -2386,6 +2386,16 @@ class CdpPageClient:
             // Inside the viewport is not enough: a drawer or pane may clip it
             const inView = cx >= 6 && cx <= vw - 6 && reachOf(el, 10).ok;
             const dis = isOff(linkedInput || el) || isOff(el) ? { dis: true } : {};
+            const isActive = !isCheckable && !isInput && (
+              el.getAttribute('aria-selected') === 'true'
+              || el.getAttribute('aria-pressed') === 'true'
+              || (el.getAttribute('aria-current') && el.getAttribute('aria-current') !== 'false')
+              || el.getAttribute('data-selected') === 'true'
+              || el.getAttribute('data-state') === 'active'
+              || el.getAttribute('data-state') === 'selected'
+              || (el.classList && (el.classList.contains('active') || el.classList.contains('is-active') || el.classList.contains('selected') || el.classList.contains('is-selected')))
+            );
+            const act = isActive ? { act: true } : {};
             if (inView && isCheckable) {
               const at = tickPoint(el);
               // Many pages let the mouse through a box that is switched off, so there is no point that ticks it
@@ -2412,7 +2422,7 @@ class CdpPageClient:
             const giveId = () => { el.setAttribute('data-oma-id', String(nextId)); return nextId++; };
             if (inView) {
               if (!isCheckable && !hitsEl(el, cx, cy)) continue;
-              const item = { name: label, x: cx, y: cy, role, w: Math.round(r.width), h: Math.round(r.height), ...(list.list ? { id: giveId() } : {}), ...list, ...dis, ...temporal(el), ...moneyFacts(el) };
+              const item = { name: label, x: cx, y: cy, role, w: Math.round(r.width), h: Math.round(r.height), ...(list.list ? { id: giveId() } : {}), ...list, ...dis, ...act, ...temporal(el), ...moneyFacts(el) };
               const value = isInput && !secretPage ? openValue(el) : '';
               if (value && value !== label && !allSecrets.has(value)) item.value = scrub(value).slice(0, __VALUE_MAX__);
               if (isInput || isCheckable) inputs.push(item);
@@ -2471,6 +2481,14 @@ class CdpPageClient:
             const nonDismiss = dlgBtns.filter((t) => t && !/^(close|cancel|ok|okay|done|dismiss|back|got it|×|x|✕|✖|history|details|log|info|more info)$/.test(t));
             readonlyDialog = !hasEdit && nonDismiss.length === 0;
           }
+          const selectedRows = secretPage ? [] : [...document.querySelectorAll('tr.selected, tr.is-selected, tr[aria-selected="true"], li.selected, li.is-selected, li[aria-selected="true"], [role="row"].selected, [role="row"][aria-selected="true"], [role="option"][aria-selected="true"], [role="option"].selected')]
+            .filter((e) => {
+              const r = e.getBoundingClientRect();
+              return r.width >= 10 && r.height >= 10 && r.bottom > 0 && r.top < vh && getComputedStyle(e).visibility !== 'hidden';
+            })
+            .map((e) => scrub((e.innerText || e.textContent || '').replace(/\s+/g, ' ').trim()).slice(0, 100))
+            .filter((t) => t && !allSecrets.has(t))
+            .slice(0, 2);
           return {
             url: location.href,
             host: location.hostname.toLowerCase(),
@@ -2478,6 +2496,7 @@ class CdpPageClient:
             h1,
             excerpt,
             readonlyDialog,
+            selectedRows,
             vw, vh,
             dpr: window.devicePixelRatio || 1,
             chromeTop, chromeLeft,
@@ -2504,6 +2523,7 @@ class CdpPageClient:
             for o in it.get("options") or []:  # each on its own: a row of seasons is no card number
                 o["text"] = scrub_secrets(o["text"])
         res["excerpt"] = scrub_secrets(res.get("excerpt"))
+        res["selectedRows"] = [scrub_secrets(s)[:100] for s in (res.get("selectedRows") or []) if s][:2]
         res["pwRects"] = list(res.get("pwRects") or []) + self._frame_rects(
             res.pop("opaqueRects", None) or [], [res["vw"], res["vh"]] if res.get("vw") and res.get("vh") else None)
         return res
@@ -3327,13 +3347,17 @@ class _End(Exception):
 
 
 def _live_prompt(goal: str, step: int, max_steps: int, page: dict[str, Any], steps: list[list[str]], notes: list[str], tabs: list[dict[str, Any]], *hints: str,
-                 elapsed_s: float | None = None) -> str:
+                 elapsed_s: float | None = None, readonly_controls: set[str] | None = None) -> str:
     vw, vh = max(1, int(page.get("vw") or 1)), max(1, int(page.get("vh") or 1))
     mark = {"input": "[in]", "password": "[pw]", "chk_on": "[chk:on]", "chk_off": "[chk:off]"}
+    ro_set = readonly_controls or set()
 
     def kind_of(it: dict[str, Any]) -> str:
         tag = kind_on(it)
-        return tag if not it.get("dis") else f"{tag[:-1]},disabled]" if tag else "[disabled]"
+        flags = [f for f, on in (("active", it.get("act")), ("read-only", str(it.get("name") or "").lower() in ro_set), ("disabled", it.get("dis"))) if on]
+        if not flags:
+            return tag
+        return f"{tag[:-1]},{','.join(flags)}]" if tag else f"[{','.join(flags)}]"
 
     def kind_on(it: dict[str, Any]) -> str:
         if it.get("temporal") in _TEMPORAL_FORMATS and it.get("role") == "input":  # which way round it wants a date, the picture does not tell
@@ -3352,6 +3376,8 @@ def _live_prompt(goal: str, step: int, max_steps: int, page: dict[str, Any], ste
         lines.append(f"H1: {page['h1']}")
     if page.get("readonlyDialog"):
         lines.append("Dialog in front is read-only (no inputs or edit controls here — close it to make changes elsewhere).")
+    if page.get("selectedRows"):
+        lines.append("Selected: " + " | ".join(str(s) for s in page["selectedRows"][:2]))
     if step == 1 and page.get("excerpt"):
         lines.append(f"Text: {str(page['excerpt'])[:220]}")
     if len(tabs) > 1:
@@ -3602,6 +3628,9 @@ def run_live_cdp_goal(
     diff: float | None = None  # how much the last picture differs from the one before
     mark: dict[str, Any] | None = None  # which control was where when this turn's picture was taken
     moves: list[dict[str, Any]] = []  # latest actions apart from waiting, for _loop_hint
+    readonly_triggers: dict[str, set[str]] = {}  # per-URL control names that already opened a read-only dialog in this run
+    last_click_label = ""  # label of the last clicked control, to remember read-only dialog triggers
+    in_readonly_dialog_by = ""  # trigger name of the read-only dialog currently open, if any
     fresh_news = False  # the last action was a wait, and something came: what had no effect before may have one now
     recheck: Callable[[], str] | None = None  # for a chained action: why it must not go out now, or ""; asked right before its first input
     fast_lane_steps = 0
@@ -4512,8 +4541,16 @@ def run_live_cdp_goal(
                     arrived = (here, time.monotonic())
                 seen_text, seen_fields = _quiet(cdp.page_text), fields_now()
                 seen_watch = watch() if seen_text is None and callable(getattr(cdp, "watch_state", None)) else None
-                if page.get("readonlyDialog") and steps and "read-only dialog" not in steps[-1][1]:
-                    steps[-1][1] += "; opened a read-only dialog (no inputs or edit controls)"
+                if page.get("readonlyDialog"):
+                    if last_click_label:
+                        readonly_triggers.setdefault(here, set()).add(last_click_label.lower())
+                        in_readonly_dialog_by = last_click_label
+                    if steps and "read-only dialog" not in steps[-1][1]:
+                        steps[-1][1] += "; opened a read-only dialog (no inputs or edit controls)"
+                elif in_readonly_dialog_by:
+                    if steps and "read-only dialog" not in steps[-1][1]:
+                        steps[-1][1] += f"; closed read-only dialog from '{in_readonly_dialog_by}' (no edit controls there — try another section or tab)"
+                    in_readonly_dialog_by = ""
                 for _no_chg_sfx in (" -> NO_CHANGE (already active/selected)", " -> NO_CHANGE"):
                     if steps and diff is not None and diff >= 2.0 and steps[-1][1].endswith(_no_chg_sfx):  # a map or canvas: only the picture shows it
                         steps[-1][1] = steps[-1][1].removesuffix(_no_chg_sfx) + " changed: the picture"
@@ -4569,7 +4606,7 @@ def run_live_cdp_goal(
                 tell(getattr(vlm, "see", None), page)
                 more = {"zoom_bytes": zoomed[1]} if fresh.startswith("The second picture") else {}
                 fresh = ""
-                prompt = _live_prompt(goal, step, max_steps, page, steps, notes, tabs, *hints, elapsed_s=time.monotonic() - t_start)
+                prompt = _live_prompt(goal, step, max_steps, page, steps, notes, tabs, *hints, elapsed_s=time.monotonic() - t_start, readonly_controls=readonly_triggers.get(here))
                 stream_before: dict[str, Any] | None = None  # the page before typing that began while the model was still answering
                 stream_press: tuple[float, float] | None = None  # where it was clicked meanwhile, whether or not a text field took the focus
                 warmth: dict[str, Any] = {"temperature": LOOP_TEMPERATURE if looping else 0.0} if real_vlm else {}
@@ -4862,6 +4899,10 @@ def run_live_cdp_goal(
                         if reading:
                             reading["live"] = False
                     fresh_news = bool(t.get("news"))
+                    if kind in ("click", "scroll_click") and t.get("name"):
+                        last_click_label = str(t["name"])
+                    elif kind != "wait":
+                        last_click_label = ""
                     if kind != "wait" and not stale and not outcome.startswith(("NO_CHANGE (not done", "NO_CHANGE (not scrolled")):  # those were never tried
                         spot = (int(a.get("x") or 0) // 28, int(a.get("y") or 0) // 28) if t["name"] in (page.get("twins") or []) else None  # others go by that name
                         label = {"scroll": f"scroll {a.get('direction')}" + (f" in {a['to']}" if a.get("to") else ""), "key": f"key {a.get('combo') or 'Return'}",
