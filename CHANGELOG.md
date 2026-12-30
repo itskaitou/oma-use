@@ -2,6 +2,17 @@
 
 All notable updates to `oma-use` are documented here so users and contributors can see what changed and why.
 
+## Unreleased
+
+### Windows open where the agent works, not where you do
+- **`launch --workspace N` holds for a running browser too:** the window opens on N and takes no focus. Before, a page taken over by a browser that was already running opened on the focused workspace, with focus, and was moved afterwards. Hyprland now places it before it is mapped (`lib/oma-use-place.lua`).
+- **`oma-use where`**, and `launch` without `--workspace` from an agent uses it: the workspace of the terminal the agent runs in, or what `OMA_USE_WORKSPACE_CMD` prints. Never the focused one.
+- **Optional catch-all** (`place.setup({ adopt = true })` in `hyprland.lua`): windows an agent opens over ssh, with `systemd-run` or `setsid` stay off your workspace too, and an app it restarts comes back where it was.
+- Popups from a workspace-scoped click open on that workspace in the first place.
+- `launch` no longer moves an unrelated window that happens to open at the same time, and works over ssh without `HYPRLAND_INSTANCE_SIGNATURE`.
+
+---
+
 ## v0.6.4 (2026-12-28)
 
 ### Real-Time Live Monitoring & Multi-Turn Browser Agent

@@ -338,13 +338,23 @@ oma-use window focus|split|move|swap|resize|float|fullscreen|close ...
 oma-use workspace list|focus|layout|move-monitor ...
 ```
 
+### Agents' windows stay off your screen
+`oma-use launch --workspace N` is how an agent should open a window. For the ones that don't (a bare command over ssh, `systemd-run`, `setsid`), add this as the last lines of `~/.config/hypr/hyprland.lua` (Hyprland 0.55+ with a Lua config):
+```lua
+local ok, place = pcall(dofile, os.getenv("HOME") .. "/.local/lib/oma-use/oma-use-place.lua")
+if ok then place.setup({ adopt = true }) end
+```
+A window an agent's process opens then goes, without focus, to the workspace of the terminal it was started from, else where that app was last, else to an empty workspace. Your own windows are untouched. `markers = { "MY_AGENT_ENV" }` adds environment variables that mean "an agent started this".
+
 ### Persistent Recording, Launch & Live Discovery (`record`, `launch`, `key`, `type`, `find`, `doctor`)
 ```bash
 # Persistent screen recording via systemd-run --user (survives across agent tool turns)
 oma-use record start && oma-use record stop --json
 
-# Launch app/URL/TUI and block until its Hyprland window maps, returning its address
-oma-use launch --url https://omarchy.org --wait --json
+# Launch app/URL/TUI on a workspace and get its window address. It opens there directly and takes no focus, also when a
+# browser that is already running opens the page. An agent that names none gets its own workspace
+# (oma-use where); over ssh, where none is known, it is asked for one.
+oma-use launch --workspace 3 --url https://omarchy.org --json
 
 # Native Wayland input (zero root / zero ydotool — virtual pointer + send_key_state)
 oma-use click 640 400                         # --button right|middle, --double

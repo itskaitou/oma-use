@@ -71,6 +71,8 @@ install -m 0755 "$SRC_DIR/lib/oma_use_cdp_live.py" "$LIB_DIR/oma_use_cdp_live.py
 install -m 0755 "$SRC_DIR/lib/oma_use_compact.py" "$LIB_DIR/oma_use_compact.py"
 install -m 0755 "$SRC_DIR/lib/oma_use_doctor.py" "$LIB_DIR/oma_use_doctor.py"
 install -m 0755 "$SRC_DIR/lib/oma_use_endpoint.py" "$LIB_DIR/oma_use_endpoint.py"
+install -m 0644 "$SRC_DIR/lib/oma-use-place.lua" "$LIB_DIR/oma-use-place.lua"
+install -m 0755 "$SRC_DIR/lib/oma_use_place.py" "$LIB_DIR/oma_use_place.py"
 install -m 0755 "$SRC_DIR/lib/oma_use_mcp.py" "$LIB_DIR/oma_use_mcp.py"
 install -m 0755 "$SRC_DIR/lib/oma_use_native_live.py" "$LIB_DIR/oma_use_native_live.py"
 install -m 0755 "$SRC_DIR/lib/oma_use_recorder.py" "$LIB_DIR/oma_use_recorder.py"

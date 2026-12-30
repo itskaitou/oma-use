@@ -311,10 +311,10 @@ echo "ok"
             self.assertNotEqual(r_type.returncode, 0, "type --window must refuse when focus stays on 0x9999")
             self.assertFalse(os.path.exists(wtype_log), "type --window must NEVER leak into unfocused composer!")
 
-    def test_launch_workspace_and_cdp_moves_silently_to_target_workspace(self) -> None:
+    def test_launch_workspace_and_cdp_opens_there_and_leaves_other_windows_alone(self) -> None:
         with tempfile.TemporaryDirectory(prefix="oma-launch-") as tmp:
-            env, _wtype_log, hypr_log = self._make_mock_bin(tmp, active_addr="0x9999", launch_lands_ws=3)
-            # Initially only 0x9999 exists; exec_cmd spawns 0x1234 on ws 3, then launch moves it to ws 5.
+            env, _wtype_log, hypr_log = self._make_mock_bin(tmp, active_addr="0x9999", launch_lands_ws=5)
+            # Initially only 0x9999 exists; exec_cmd opens 0x1234 on ws 5.
             hyprctl = os.path.join(tmp, "hyprctl")
             with open(hyprctl, encoding="utf-8") as fh:
                 txt = fh.read().replace(
@@ -337,12 +337,24 @@ echo "ok"
             with open(hypr_log, encoding="utf-8") as fh:
                 launched = next(ln for ln in fh if "hl.dsp.exec_cmd" in ln)
             # Placed by the compositor as it opens, not opened on the user's workspace and moved after.
-            self.assertIn('{ workspace = "5 silent" }', launched)
+            self.assertIn('{ workspace = "5 silent", no_initial_focus = true }', launched)
             self.assertTrue(isinstance(data.get("cdp_port"), int) and data["cdp_port"] > 0)
             with open(hypr_log, encoding="utf-8") as fh:
                 log = fh.read()
             self.assertIn(f"--remote-debugging-port={data['cdp_port']}", log)
-            self.assertIn('hl.dsp.window.move({ workspace = "5", follow = false, window = "address:0x1234" })', log)
+            self.assertNotIn("hl.dsp.window.move", log)
+            self.assertNotIn("hl.dsp.focus", log)
+
+            # A window that opens elsewhere meanwhile and is not this command's is the user's own: never moved.
+            with open(hyprctl, encoding="utf-8") as fh:
+                txt = fh.read()
+            os.remove(os.path.join(tmp, "launched"))
+            with open(hyprctl, "w", encoding="utf-8") as fh:
+                fh.write(txt.replace(f'echo "5" > "{tmp}/launched"', f'echo "3" > "{tmp}/launched"', 1))
+            r = subprocess.run([oma_use, "launch", "--workspace", "5", "--timeout", "1", "my-electron-app"], env=env, capture_output=True, text=True)
+            self.assertEqual((r.returncode, r.stdout), (1, ""), r.stderr)
+            with open(hypr_log, encoding="utf-8") as fh:
+                self.assertNotIn("hl.dsp.window.move", fh.read())
 
     def test_containment_guard_lua_dispatch_catches_folder_picker_and_electron_child_class(self) -> None:
         self.assertEqual(

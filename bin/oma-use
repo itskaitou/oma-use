@@ -4,6 +4,20 @@
 
 set -euo pipefail
 
+# Over ssh or from a service nothing says which Hyprland: the one that is running, the user's own (the oldest) when there are more.
+if [[ -z ${HYPRLAND_INSTANCE_SIGNATURE:-} ]]; then
+  export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$UID}"
+  for lock in $(ls -tr "$XDG_RUNTIME_DIR"/hypr/*/hyprland.lock 2>/dev/null); do
+    { read -r hypr_pid && read -r hypr_display; } <"$lock" || true
+    if [[ -n ${hypr_pid:-} ]] && kill -0 "$hypr_pid" 2>/dev/null; then
+      lock=${lock%/hyprland.lock}
+      export HYPRLAND_INSTANCE_SIGNATURE="${lock##*/}"
+      break
+    fi
+  done
+  unset lock hypr_pid hypr_display
+fi
+
 # The commands agents call most, without starting an interpreter. Status 75: the core cannot answer this one, go on here.
 case "${1:-}" in
   state|windows|ls)
@@ -131,8 +145,9 @@ Capture, Background Desktop, Daemon & Fast-Loop Runner:
   policy <show|allow|deny|reset|apps|forget> ... Declarative safety allowlists ("Safe defaults. Your machine, your policy.")
   daemon <start|stop|status|ping|rpc ...>        Resident native Wayland/Hyprland daemon (oma-used: <5ms state, capture ring, virtual input)
   record <start|stop|status> ...                 Agent-safe persistent screen recording (survives across tool calls)
-  launch <target> [--url|--tui|--app] [--wait] [--timeout SEC] [--json]
-                                                 Launch app/URL/TUI and optionally wait for its window address
+  launch <target> --workspace N|mine [--url|--tui|--app] [--cdp [PORT]] [--timeout SEC] [--json]
+                                                 Open an app/URL/TUI there without taking focus; prints its window address
+  where                                          The workspace this session works on
 
 Input, Clipboard & Discovery (zero root / zero ydotool):
   click <x> <y> [--button left|right|middle] [--double]
@@ -1114,6 +1129,7 @@ cmd_launch() {
       --url|--webapp) kind="url"; shift ;;
       --tui)          kind="tui"; shift ;;
       --app)          kind="app"; shift ;;
+      --silent)       shift ;; # always: a window opened with a workspace never takes focus
       -w|--workspace) target_ws="${2:-}"; wait_win=true; shift 2 ;;
       --workspace=*)  target_ws="${1#*=}"; wait_win=true; shift ;;
       --cdp)
@@ -1130,10 +1146,11 @@ cmd_launch() {
       -j|--json)      json=true; shift ;;
       -h|--help)
         cat >&2 <<'EOF'
-Usage: oma-use launch [--url|--tui|--app] [--workspace ID] [--cdp [PORT]] [--wait] [--timeout SEC] [--json] <target>
+Usage: oma-use launch [--url|--tui|--app] [--workspace ID|mine] [--cdp [PORT]] [--wait] [--timeout SEC] [--json] <target>
 
 Launch a command, URL (in a new browser window), TUI, or desktop app.
-With --workspace ID, silently places the newly opened window onto workspace ID without stealing focus.
+With --workspace ID, the window opens on workspace ID and takes no focus, also when a running browser opens it.
+An agent that names none gets its own workspace (oma-use where), never the one the user is on.
 With --cdp [PORT], appends --remote-debugging-port=<PORT> (free loopback port if omitted) for zero-seat CDP control.
 With --wait, blocks until the newly opened Hyprland window appears and prints its address and geometry.
 EOF
@@ -1160,19 +1177,37 @@ EOF
     fi
   fi
 
-  local before_addrs="" prev_focus="" prev_ws=""
+  # An agent that names no workspace gets its own: the one it was asked from, or its terminal's. Never simply the focused
+  # one, which is where the user is working. A person's own shell is left as it was.
+  local place rc=0
+  place=$(lib_file oma_use_place.py)
+  if [[ -z $target_ws || $target_ws == mine ]]; then
+    local own=""
+    own=$(python3 "$place" where --agent) || rc=$?
+    if [[ -n $own ]]; then
+      target_ws="$own"; wait_win=true
+    elif [[ $target_ws == mine ]] || (( rc == 1 )); then
+      echo "oma-use launch: which workspace? None is known for this session; pass --workspace N (oma-use state --workspace all lists them)." >&2
+      exit 2
+    fi
+  fi
+  if [[ -n $target_ws && ! $target_ws =~ ^[A-Za-z0-9][A-Za-z0-9:_-]*$ ]]; then
+    echo "oma-use launch: invalid workspace: $target_ws" >&2
+    exit 1
+  fi
+
+  local before_addrs=""
   if [[ $wait_win == true ]]; then
     before_addrs=$(hyprctl clients -j | jq -r '.[].address')
-  fi
-  if [[ -n $target_ws ]]; then
-    prev_focus=$(hyprctl activewindow -j 2>/dev/null | jq -r '.address // empty' || true)
-    prev_ws=$(hyprctl activeworkspace -j 2>/dev/null | jq -r '.id // empty' || true)
   fi
 
   local launch_cmd=""
   case "$kind" in
     url)
-      if command -v omarchy-launch-browser >/dev/null 2>&1; then
+      if [[ -n $target_ws ]]; then
+        # Not omarchy-launch-browser: it goes on to focus the browser, wherever it is.
+        launch_cmd=$(python3 "$place" browser "$target")
+      elif command -v omarchy-launch-browser >/dev/null 2>&1; then
         launch_cmd="omarchy-launch-browser --new-window $(printf '%q' "$target")"
       else
         launch_cmd="xdg-open $(printf '%q' "$target")"
@@ -1184,7 +1219,11 @@ EOF
         launch_cmd="xdg-terminal-exec -e $target"
       fi ;;
     app)
-      if command -v omarchy-launch-or-focus >/dev/null 2>&1; then
+      if [[ -n $target_ws ]]; then
+        # Not omarchy-launch-or-focus: it takes the user to a window that is already open.
+        launch_cmd="$target"
+        command -v uwsm-app >/dev/null 2>&1 && launch_cmd="uwsm-app -- $target"
+      elif command -v omarchy-launch-or-focus >/dev/null 2>&1; then
         launch_cmd="omarchy-launch-or-focus $target"
       else
         launch_cmd="$target"
@@ -1197,16 +1236,21 @@ EOF
     launch_cmd="$launch_cmd --remote-debugging-port=$cdp_port"
   fi
 
-  local escaped_cmd legacy_cmd="$launch_cmd" lua_rules="" escaped_ws
+  local escaped_cmd legacy_cmd="$launch_cmd" launch_line="$launch_cmd" lua_rules="" takers="" launch_id="launch-$$-$RANDOM"
   if [[ -n $target_ws ]]; then
     legacy_cmd="[workspace ${target_ws} silent] $launch_cmd"
-    escaped_ws="${target_ws//\\/\\\\}"
-    escaped_ws="${escaped_ws//\"/\\\"}"
-    # The compositor places it as it opens. Moving it afterwards (below) is only for windows the rule misses, such as a
-    # running browser that takes the launch over: until then such a window sits on the user's workspace with their focus.
-    lua_rules=", { workspace = \"$escaped_ws silent\" }"
+    # The compositor places it as it opens, by a rule on the process it starts. A browser that is already running opens the
+    # page itself, so that window is waited for in Hyprland (oma-use-place.lua). One such launch at a time: the next one
+    # would take the other's window.
+    lua_rules=", { workspace = \"$target_ws silent\", no_initial_focus = true }"
+    exec 9>"${XDG_RUNTIME_DIR:-/tmp}/oma-use-launch.lock"
+    flock -w 30 9 || true
+    takers=$(python3 "$place" expect "$launch_id" "$target_ws" "$timeout" -- "$launch_cmd") || takers=""
+    [[ -n $takers ]] || exec 9>&-
+    before_addrs=$(hyprctl clients -j | jq -r '.[].address')
+    launch_line="export OMA_USE_AGENT=1 OMA_USE_WORKSPACE=$target_ws; $launch_cmd"
   fi
-  escaped_cmd="${launch_cmd//\\/\\\\}"
+  escaped_cmd="${launch_line//\\/\\\\}"
   escaped_cmd="${escaped_cmd//\"/\\\"}"
   oma_hypr_dispatch "hl.dsp.exec_cmd(\"$escaped_cmd\"$lua_rules)" exec "$legacy_cmd"
 
@@ -1223,26 +1267,39 @@ EOF
   local deadline=$(( $(date +%s) + timeout ))
   local found=""
   while (( $(date +%s) <= deadline )); do
-    found=$(hyprctl clients -j | jq -c --arg before "$before_addrs" '
+    # With a workspace: the new window there. One elsewhere is ours only when its process is one we waited for, or runs this
+    # command (a Hyprland without Lua, an app started through D-Bus); any other is the user's own and is never touched.
+    found=$(hyprctl clients -j | jq -c --arg before "$before_addrs" --arg ws "$target_ws" --arg takers "$takers" '
       ($before | split("\n") | map(select(length > 0))) as $seen
-      | first(.[] | select((.address as $a | $seen | index($a)) | not)) // empty
+      | ($takers | split(" ")) as $takers
+      | [.[] | select((.address as $a | $seen | index($a)) | not)] as $new
+      | if $ws == "" then $new[0]
+        else ([$new[] | select((.workspace.id | tostring) == $ws or .workspace.name == $ws or ("name:" + .workspace.name) == $ws)][0]
+              // [$new[] | select((.pid | tostring) as $p | $takers | index($p))][0]
+              // ($new[0] | if . then . + {stranger: true} else empty end)) end // empty
     ')
+    if [[ $found == *'"stranger":true'* ]] && ! python3 "$place" ours "$(jq -r '.pid' <<<"$found")" -- "$launch_cmd"; then
+      before_addrs+=$'\n'$(jq -r '.address' <<<"$found")
+      continue
+    fi
     if [[ -n $found ]]; then
+      [[ -z $takers ]] || python3 "$place" forget "$launch_id" || true
       if [[ -n $target_ws ]]; then
-        local new_addr new_ws
+        local new_addr
         new_addr=$(jq -r '.address // empty' <<<"$found")
-        new_ws=$(jq -r '.workspace.id // empty' <<<"$found")
-        if [[ -n $new_addr && $new_ws != "$target_ws" ]]; then
+        if ! jq -e --arg ws "$target_ws" '(.workspace.id | tostring) == $ws or .workspace.name == $ws or ("name:" + .workspace.name) == $ws' <<<"$found" >/dev/null; then
+          local prev_focus
+          prev_focus=$(hyprctl clients -j | jq -r --arg a "$new_addr" '[.[] | select(.address != $a and (.focusHistoryID // -1) >= 0)] | min_by(.focusHistoryID) | .address // empty' || true)
           oma_hypr_dispatch \
             "hl.dsp.window.move({ workspace = \"$target_ws\", follow = false, window = \"address:$new_addr\" })" \
             movetoworkspacesilent "${target_ws},address:${new_addr}" || true
-          if [[ -n $prev_focus ]]; then
-            oma_hypr_dispatch "hl.dsp.focus({ window = \"address:$prev_focus\" })" focuswindow "address:$prev_focus" || true
-          elif [[ -n $prev_ws ]]; then
-            oma_hypr_dispatch "hl.dsp.focus({ workspace = \"$prev_ws\" })" workspace "$prev_ws" || true
-          fi
+          [[ -z $prev_focus ]] || oma_hypr_dispatch "hl.dsp.focus({ window = \"address:$prev_focus\" })" focuswindow "address:$prev_focus" || true
           sleep 0.1
           found=$(hyprctl clients -j | jq -c --arg a "$new_addr" 'first(.[] | select(.address == $a)) // empty' || printf '%s' "$found")
+        fi
+        # An app of its own: whatever it opens later stays with it. Not for a browser the user also uses.
+        if [[ " $takers " != *" $(jq -r '.pid' <<<"$found") "* ]]; then
+          oma_hypr_dispatch "hl.dsp.window.tag({ tag = \"+oma-use-agent\", window = \"address:$new_addr\" })" tagwindow "+oma-use-agent address:$new_addr" || true
         fi
       fi
       if [[ $json == true ]]; then
@@ -1257,6 +1314,7 @@ EOF
     sleep 0.1
   done
 
+  [[ -z $takers ]] || python3 "$place" forget "$launch_id" || true
   echo "oma-use launch: timed out after ${timeout}s waiting for new window" >&2
   return 1
 }
@@ -1630,6 +1688,7 @@ case "$sub" in
   shot|screenshot) cmd_shot "$@" ;;
   record|rec)      cmd_record "$@" ;;
   launch|open)     cmd_launch "$@" ;;
+  where)           exec python3 "$(lib_file oma_use_place.py)" where ;;
   click)           cmd_click "$@" ;;
   scroll)          cmd_scroll "$@" ;;
   drag)            cmd_drag "$@" ;;

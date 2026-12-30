@@ -1160,8 +1160,26 @@ class WorkspaceContainmentGuard:
         if not s2_path or not os.path.exists(s2_path):
             return False
         self._stop.clear()
+        # Real session only: have Hyprland open these processes' windows on the leased workspace in the first place. The
+        # loop below then only sees what that missed (a portal, a process it did not know).
+        place = None
+        if self.leased_pids and self._dispatch_fn is None and self._socket2_path is None:
+            try:
+                import oma_use_place as place
+            except ImportError:
+                place = None
+        placing = f"contain-{os.getpid()}-{id(self):x}"
+
+        def _place() -> float:
+            # Short and renewed, so a run that is killed leaves nothing behind.
+            if place is not None:
+                place.expect(placing, str(self.target_workspace), self.leased_pids, 8, once=False)
+            return time.monotonic() + 4
+
+        renew = _place()
 
         def _loop() -> None:
+            nonlocal renew
             import socket as _sock
             s = None
             try:
@@ -1170,6 +1188,8 @@ class WorkspaceContainmentGuard:
                 s.settimeout(0.25)
                 buf = ""
                 while not self._stop.is_set():
+                    if place is not None and time.monotonic() > renew:
+                        renew = _place()
                     try:
                         chunk = s.recv(4096)
                         if not chunk:
@@ -1183,6 +1203,8 @@ class WorkspaceContainmentGuard:
             except Exception:
                 pass
             finally:
+                if place is not None:
+                    place.forget(placing)
                 if s is not None:
                     try:
                         s.close()
