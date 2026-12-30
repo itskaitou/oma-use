@@ -651,6 +651,24 @@ class Loops(H.Browser):
         self.assertNotIn("Dialog in front is read-only", vlm.prompts[2])
         self.assertNotIn("Dialog in front is read-only", vlm.prompts[3])
 
+    def test_scrollable_doc_dialog_not_flagged_readonly_and_read_text_notes_above(self):
+        self.open("/readonly-modal")
+        self.js("""(() => {
+          const d = document.createElement('div');
+          d.setAttribute('role', 'dialog');
+          d.style.cssText = 'position:fixed;inset:40px;background:#fff;overflow-y:auto;z-index:999;padding:20px';
+          d.innerHTML = '<h2>Reference</h2>' + Array.from({length: 40}, (_, i) => `<p>Section ${i}: detailed command syntax reference line.</p>`).join('') + '<button>Close</button>';
+          document.body.appendChild(d);
+          window._docDlg = d;
+        })()""")
+        pm = self.cdp.page_map()
+        self.assertFalse(pm["readonlyDialog"])
+        top_read = self.cdp.read_text()
+        self.assertFalse(top_read.get("skippedAbove"))
+        self.js("window._docDlg.scrollTop = window._docDlg.scrollHeight")
+        bot_read = self.cdp.read_text()
+        self.assertTrue(bot_read.get("skippedAbove"))
+
 
 class Panels(H.Browser):
     def tops(self):

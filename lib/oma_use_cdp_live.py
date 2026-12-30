@@ -139,9 +139,9 @@ def _tool_spec(name: str, description: str, properties: dict[str, Any], required
     }
 
 _LIVE_TOOL_SPECS: list[dict[str, Any]] = [
-    _tool_spec("click", "Click a visible control or point at normalized coordinates (0..1000).", {
-        "x": {"type": "integer", "description": "Normalized X coordinate (0..1000)."},
-        "y": {"type": "integer", "description": "Normalized Y coordinate (0..1000)."},
+    _tool_spec("click", "Click a visible control or point at normalized coordinates (0..1000). When a control is listed in UI:, copy its exact (x, y) directly — UI coordinates are already 0..1000, not pixels.", {
+        "x": {"type": "integer", "description": "Normalized X coordinate (0..1000). Copy from UI: when listed."},
+        "y": {"type": "integer", "description": "Normalized Y coordinate (0..1000). Copy from UI: when listed; do not scale to image height."},
     }, ["x", "y"]),
     _tool_spec("scroll_click", "Scroll to and click a control listed under Offscreen by its numeric ID.", {
         "id": {"type": "integer", "description": "Numeric ID from Offscreen: [ID]."},
@@ -1767,13 +1767,13 @@ _READ_JS = "((want) => {" + _SECRET_FIELDS_JS + r"""
     const flow = (e) => { if (!show.has(e)) show.set(e, getComputedStyle(e).display); return show.get(e); };
     const block = (e) => { while (e !== root && e.parentElement && /^(inline|contents)/.test(flow(e))) e = e.parentElement; return e; };
     const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
-    let out = '', last = null, lastEl = null;
+    let out = '', last = null, lastEl = null, skippedAbove = false;
     for (let n = walk.nextNode(); n && out.length < 60000; n = walk.nextNode()) {
       const el = n.nodeType === 3 ? n.parentElement : n;
       let t = n.nodeType === 3 ? n.data.replace(/\s+/g, ' ') : n.tagName === 'BR' ? '\n' : n.matches('[role=img][aria-label]') ? ` ${n.getAttribute('aria-label')} ` : '';
       if (!t || !shown(el)) continue;
       if (from) { if (!from.contains(n) && !(from.compareDocumentPosition(n) & Node.DOCUMENT_POSITION_FOLLOWING)) continue; }
-      else if (t.trim()) { range.selectNode(n); const r = range.getBoundingClientRect(); if (r.height > 0 && r.bottom <= top) continue; }
+      else if (t.trim()) { range.selectNode(n); const r = range.getBoundingClientRect(); if (r.height > 0 && r.bottom <= top) { skippedAbove = true; continue; } }
       if (!t.trim() && t !== '\n') { if (out && !/\s$/.test(out)) out += ' '; continue; }
       const b = block(el);
       if (last && b !== last) {
@@ -1782,13 +1782,13 @@ _READ_JS = "((want) => {" + _SECRET_FIELDS_JS + r"""
       } else if (lastEl && el !== lastEl && /^inline-/.test(flow(el))) out += ' ';
       out += t; last = b; lastEl = el;
     }
-    return out.split('\n').map(one).filter((l) => /[^\s|]/.test(l)).join('\n');
+    return { text: out.split('\n').map(one).filter((l) => /[^\s|]/.test(l)).join('\n'), skippedAbove };
   };
   const main = [...document.querySelectorAll('main, [role=main]')].find((m) => m.getClientRects().length && (!from || m.contains(from)));
   const root = !from && box || main || document.body;
-  let text = read(root);
-  if (text.length < 200 && root !== document.body && root !== box) text = read(document.body);
-  return { text };
+  let res = read(root);
+  if (res.text.length < 200 && root !== document.body && root !== box) res = read(document.body);
+  return res;
 })"""
 
 # Started before a page's own scripts, in a world they cannot see: a field that stops being type=password is marked as
@@ -2770,7 +2770,10 @@ class CdpPageClient:
               .filter((e) => e.getClientRects().length > 0 && !isOff(e))
               .map((e) => (textOf(e) || e.value || '').replace(/\s+/g, ' ').trim().toLowerCase());
             const nonDismiss = dlgBtns.filter((t) => t && !/^(close|cancel|ok|okay|done|dismiss|back|got it|×|x|✕|✖|history|details|log|info|more info)$/.test(t));
-            readonlyDialog = !hasEdit && nonDismiss.length === 0;
+            const dlgScrollable = dlgEl.scrollHeight > dlgEl.clientHeight + 60
+              || [...dlgEl.querySelectorAll('*')].some((e) => e.scrollHeight > e.clientHeight + 60 && /(auto|scroll)/.test(getComputedStyle(e).overflowY));
+            const dlgTextLen = ((dlgEl.innerText || '').trim()).length;
+            readonlyDialog = !hasEdit && nonDismiss.length === 0 && !dlgScrollable && dlgTextLen <= 600;
           }
           const selectedRows = secretPage ? [] : [...document.querySelectorAll('[aria-selected="true"], [data-selected="true"], .selected, .is-selected')]
             .filter((e) => {
@@ -4510,8 +4513,9 @@ def run_live_cdp_goal(
             reading["live"] = True  # it is there again
             return "NO_CHANGE (you have that text already, see below" + ("; that is all there is)" if go_on_at >= len(text) else "; scroll on, or read from another heading)")
         end = len(text) if len(text) - go_on_at <= READ_MAX else max(text.rfind("\n", go_on_at + READ_MAX // 2, go_on_at + READ_MAX), go_on_at + READ_MAX // 2)
+        above_note = " (from current scroll position; earlier text is above)" if got.get("skippedAbove") else ""
         reading.update({"url": here, "live": True, "by_secret": bool(page.get("pwRects") or page.get("pwThere")), "from": (here, heading.lower()), "end": end, "text": (reading["text"] if go_on_at else "") + text[go_on_at:end], "head":
-                        f"Text of the page{f' from {heading!r} on' if heading else ''}, {end} of {len(text)} characters" + (", read_text again goes on" if end < len(text) else ", all of it")})
+                        f"Text of the page{f' from {heading!r} on' if heading else ''}{above_note}, {end} of {len(text)} characters" + (", read_text again goes on" if end < len(text) else ", all of it from here down" if above_note else ", all of it")})
         return f"read {end - go_on_at} characters, see below"
 
     def watch() -> dict[str, Any] | None:
