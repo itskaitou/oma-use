@@ -95,6 +95,7 @@ class VLMConfig:
     live_compact_actions: bool = True  # compact «action!args» wire format (3-5x fewer decode tokens than JSON)
     live_stream_actions: bool = True   # stream SSE action tokens live (types text while decoding)
     live_history: bool = True          # send the latest turns along as a conversation, the last two with their picture
+    live_temperature: float = 0.0      # sampling temperature for live CUA turns (0.0..1.5; thinking VLMs often prefer 0.6..1.0)
     live_max_tokens: int = 224      # room for one live CUA action, long navigate URLs included
     verify_done: bool = False       # enabled by default via load_vlm_config() for real runs
     macro_reflex: bool = True       # 2-tier streaming: planner macro-plan once -> batched Reflex grounder
@@ -209,11 +210,18 @@ def load_vlm_config(config_path: str | None = None, env: dict[str, str] | None =
     ).strip().lower()
 
     try:
-        live_max_tokens = max(96, min(1024, int(environ.get("OMA_USE_LIVE_MAX_TOKENS") or vlm_tbl.get("live_max_tokens") or 224)))
+        live_max_tokens = max(96, min(4096, int(environ.get("OMA_USE_LIVE_MAX_TOKENS") or vlm_tbl.get("live_max_tokens") or 224)))
     except (TypeError, ValueError):
         live_max_tokens = 224
 
     live_tbl = parsed.get("live") if isinstance(parsed.get("live"), dict) else {}
+    raw_temp = environ.get("OMA_USE_LIVE_TEMPERATURE")
+    if raw_temp is None or raw_temp == "":
+        raw_temp = live_tbl.get("temperature") if live_tbl.get("temperature") is not None else vlm_tbl.get("temperature")
+    try:
+        live_temperature = max(0.0, min(1.5, float(raw_temp))) if raw_temp is not None and str(raw_temp).strip() != "" else 0.0
+    except (TypeError, ValueError):
+        live_temperature = 0.0
 
     def _live_effort(key: str, default: str) -> str:
         raw = str(environ.get("OMA_USE_LIVE_" + key.upper()) or live_tbl.get(key, default)).strip().lower()
@@ -267,6 +275,7 @@ def load_vlm_config(config_path: str | None = None, env: dict[str, str] | None =
         live_compact_actions=raw_compact not in ("0", "false", "no", "off", "none"),
         live_stream_actions=raw_stream not in ("0", "false", "no", "off", "none"),
         live_history=raw_history not in ("0", "false", "no", "off", "none"),
+        live_temperature=live_temperature,
         live_max_tokens=live_max_tokens,
         verify_done=verify_done,
         macro_reflex=macro_reflex,

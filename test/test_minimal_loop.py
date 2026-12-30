@@ -438,8 +438,8 @@ class Remembering(unittest.TestCase):
         self.assertEqual(res["status"], "done", res)
         return seen
 
-    def test_a_long_run_keeps_ten_turns_and_two_pictures(self):
-        n = 40
+    def test_a_long_run_keeps_history_turns_and_two_pictures(self):
+        n = L.HISTORY_TURNS + 10
         seen = self.run_with([f"\u00abclick!{20 * i},500\u00bb" for i in range(1, n)] + ['\u00abdone!"ok"\u00bb'])
         self.assertEqual(len(seen), n)
         for turn, body in enumerate(seen, 1):
@@ -452,10 +452,10 @@ class Remembering(unittest.TestCase):
             self.assertEqual([m["content"] for m in past[1::2]], [f"\u00abclick!{20 * i},500\u00bb" for i in range(turn - kept, turn)])
             self.assertEqual(texts_and_pictures(now)[1], 1)
             self.assertRegex(texts_and_pictures(now)[0], rf"\nTurn {turn} of {n} \| Elapsed: \d+\.\ds \| Today: ")
-        self.assertRegex(users[0][0], r"^Earlier turn 30: https://example\.com/ \| Example \| outcome: clicked .*NO_CHANGE$")
+        self.assertRegex(users[0][0], rf"^Earlier turn {n - L.HISTORY_TURNS}: https://example\.com/ \| Example \| outcome: clicked .*NO_CHANGE$")
         shots = [base64.b64decode(p["image_url"]["url"].split(",")[1])[2:5] for m in seen[-1]["messages"][1:] if isinstance(m["content"], list)
                  for p in m["content"] if p["type"] == "image_url"]
-        self.assertEqual(shots, [b"038", b"039", b"040"])
+        self.assertEqual(shots, [f"{i:03d}".encode() for i in range(n - 2, n + 1)])
 
     def test_a_zoom_takes_the_place_of_a_picture(self):
         page = FakeCdp()
@@ -493,6 +493,19 @@ class Remembering(unittest.TestCase):
         seen = self.run_with([same, same, "\u00abclick!200,500\u00bb", "\u00abclick!300,500\u00bb", '\u00abdone!"ok"\u00bb'])
         self.assertEqual([b["temperature"] for b in seen], [0.0, 0.0, L.LOOP_TEMPERATURE, 0.0, 0.0])
         self.assertEqual(["Repeated NO_CHANGE" in texts_and_pictures(b["messages"][-1])[0] for b in seen], [False, False, True, False, False])
+
+    def test_configured_live_temperature_and_token_headroom(self):
+        same = "\u00abclick!100,500\u00bb"
+        seen = self.run_with([same, same, "\u00abclick!200,500\u00bb", '\u00abdone!"ok"\u00bb'], live_temperature=0.6)
+        self.assertEqual([b["temperature"] for b in seen], [0.6, 0.6, 0.8, 0.6])
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "c.toml")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("[vlm]\nlive_max_tokens = 2048\ntemperature = 0.7\n")
+            cfg = load_vlm_config(path, {})
+            self.assertEqual(cfg.live_max_tokens, 2048)
+            self.assertAlmostEqual(cfg.live_temperature, 0.7)
+            self.assertAlmostEqual(load_vlm_config(path, {"OMA_USE_LIVE_TEMPERATURE": "1.0"}).live_temperature, 1.0)
 
 
 class NoFilm(unittest.TestCase):

@@ -155,7 +155,7 @@ ZOOM_W, ZOOM_H = 480, 300  # the part of the page a zoom shows, in page pixels
 SCROLLS_MAX = 8  # single scrolls in a row before the loop stops carrying them out
 SCROLLS_REFUSED_END = 3  # and after this many more tries only something else than scrolling is carried out, and it has to work
 STUCK = "Scrolled this page without finding it, so I stopped"
-HISTORY_TURNS = 10  # earlier turns that are sent along as a conversation
+HISTORY_TURNS = 40  # earlier turns sent along as collapsed text history (only the latest HISTORY_IMAGES keep pictures)
 HISTORY_IMAGES = 2  # and of those, the latest that keep their picture; a zoom in this turn takes the place of one
 LOOP_TEMPERATURE = 0.6  # for a turn after the run was told that it repeats itself: at 0 it would think the same again
 MOVES_KEPT = 40  # latest actions looked through for repeating sequences (up to two 15-step cycles with looks in between)
@@ -4613,7 +4613,9 @@ def run_live_cdp_goal(
                 prompt = _live_prompt(goal, step, max_steps, page, steps, notes, tabs, *hints, elapsed_s=time.monotonic() - t_start, readonly_controls=readonly_triggers.get(here))
                 stream_before: dict[str, Any] | None = None  # the page before typing that began while the model was still answering
                 stream_press: tuple[float, float] | None = None  # where it was clicked meanwhile, whether or not a text field took the focus
-                warmth: dict[str, Any] = {"temperature": LOOP_TEMPERATURE if looping else 0.0} if real_vlm else {}
+                base_temp = max(0.0, min(1.5, float(getattr(cfg, "live_temperature", 0.0) or 0.0)))
+                loop_temp = max(LOOP_TEMPERATURE, min(1.2, round(base_temp + 0.2, 2)))
+                warmth: dict[str, Any] = {"temperature": loop_temp if looping else base_temp} if real_vlm else {}
                 asked_on = {"step": step, "url": here, "h1": str(page.get("h1") or title)}
                 tell(on_phase, "thinking")
                 try:
