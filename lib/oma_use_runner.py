@@ -93,6 +93,7 @@ class VLMConfig:
     live_step_thinking: str = "none"  # the same for one spoken step or a counted number of them, where speed counts
     live_text_fast_lane: bool = True  # such a step is asked for without a picture first, and with one when the text does not settle it
     live_compact_actions: bool = True  # compact «action!args» wire format (3-5x fewer decode tokens than JSON)
+    live_tool_calls: bool = False      # native OpenAI tools=[...] function calling for live CUA turns
     live_stream_actions: bool = True   # stream SSE action tokens live (types text while decoding)
     live_history: bool = True          # send the latest turns along as a conversation, the last two with their picture
     live_temperature: float = 0.0      # sampling temperature for live CUA turns (0.0..1.5; thinking VLMs often prefer 0.6..1.0)
@@ -229,6 +230,7 @@ def load_vlm_config(config_path: str | None = None, env: dict[str, str] | None =
 
     raw_lane = str(environ.get("OMA_USE_LIVE_TEXT_FAST_LANE") or live_tbl.get("text_fast_lane", VLMConfig.live_text_fast_lane)).strip().lower()
     raw_compact = str(environ.get("OMA_USE_LIVE_COMPACT") if environ.get("OMA_USE_LIVE_COMPACT") is not None else live_tbl.get("compact_actions", VLMConfig.live_compact_actions)).strip().lower()
+    raw_tool_calls = str(environ.get("OMA_USE_LIVE_TOOL_CALLS") if environ.get("OMA_USE_LIVE_TOOL_CALLS") is not None else live_tbl.get("tool_calls", VLMConfig.live_tool_calls)).strip().lower()
     raw_stream = str(environ.get("OMA_USE_LIVE_STREAM") if environ.get("OMA_USE_LIVE_STREAM") is not None else live_tbl.get("stream_actions", VLMConfig.live_stream_actions)).strip().lower()
     raw_history = str(environ.get("OMA_USE_LIVE_HISTORY") if environ.get("OMA_USE_LIVE_HISTORY") is not None else live_tbl.get("history", VLMConfig.live_history)).strip().lower()
 
@@ -273,6 +275,7 @@ def load_vlm_config(config_path: str | None = None, env: dict[str, str] | None =
         live_step_thinking=_live_effort("step_thinking", VLMConfig.live_step_thinking),
         live_text_fast_lane=raw_lane not in ("0", "false", "no", "off", "none"),
         live_compact_actions=raw_compact not in ("0", "false", "no", "off", "none"),
+        live_tool_calls=raw_tool_calls in ("1", "true", "yes", "on"),
         live_stream_actions=raw_stream not in ("0", "false", "no", "off", "none"),
         live_history=raw_history not in ("0", "false", "no", "off", "none"),
         live_temperature=live_temperature,

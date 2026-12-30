@@ -546,5 +546,102 @@ class NoFilm(unittest.TestCase):
             self.assertFalse(os.path.exists(rec.video_path))
 
 
+class ToolCallsMode(unittest.TestCase):
+    """Native OpenAI tools=[...] function calling, role=tool history, SSE deltas, fallback, and secret hygiene."""
+
+    def setUp(self):
+        L.LiveCuaVlmClient._no_tools.clear()
+        L.LiveCuaVlmClient._no_history.clear()
+
+    def test_config_flag_and_env_override(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "c.toml")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("[live]\ntool_calls = true\n")
+            self.assertTrue(load_vlm_config(path, {}).live_tool_calls)
+            self.assertFalse(load_vlm_config(path, {"OMA_USE_LIVE_TOOL_CALLS": "0"}).live_tool_calls)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("[live]\ntool_calls = false\n")
+            self.assertFalse(load_vlm_config(path, {}).live_tool_calls)
+            self.assertTrue(load_vlm_config(path, {"OMA_USE_LIVE_TOOL_CALLS": "1"}).live_tool_calls)
+
+    def test_tool_calls_multi_turn_history_and_password_scrubbing(self):
+        seen: list[dict] = []
+        replies = iter([
+            {"content": "Clicking password field.", "tool_calls": [{"id": "tc_1", "type": "function", "function": {"name": "click_type", "arguments": '{"x":500,"y":500,"text":"hunter22","note":"pw hunter22"}'}}]},
+            {"content": "", "tool_calls": [{"id": "tc_2", "type": "function", "function": {"name": "click", "arguments": '{"x":200,"y":500,"note":"token sk-1234567890abcdefghijklmnop"}'}}]},
+            {"content": "", "tool_calls": [{"id": "tc_3", "type": "function", "function": {"name": "done", "arguments": '{"summary":"all set"}'}}]},
+        ])
+        vlm = L.LiveCuaVlmClient("http://fake", "m", compact=True, stream=False, tool_calls=True)
+        def _fake_post(body):
+            if body["messages"][0]["role"] != "system":
+                return {"choices": [{"message": {"content": '{"asked":"none","missing":"none"}'}}]}, 1.0
+            seen.append(json.loads(json.dumps(body)))
+            return {"choices": [{"message": next(replies), "finish_reason": "tool_calls"}]}, 1.0
+        vlm._post_chat = _fake_post
+        cdp = FakeCdp()
+        cdp.action_target = lambda x=None, y=None, el_id=None: {"name": f"Field {x}", "role": "password" if (x is not None and x > 300) else "input"}
+        cfg = VLMConfig(live_compact_actions=True, live_tool_calls=True, live_stream_actions=False, live_history=True, live_max_tokens=1024)
+        with mock.patch.multiple(L, EFFECT_S=0.01, LINK_WAIT_S=0.01, SLOW_EFFECT_S=0.01):
+            res = L.run_live_cdp_goal("sign in", {"ws_url": "ws://x", "url": cdp.url, "title": "t"},
+                                    cdp_client=cdp, vlm_client=vlm, vlm_config=cfg, isolated=True, max_steps=6, allow_categories=["auth"])
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(len(seen), 3)
+        # First turn sends OpenAI tools + tool_choice=auto
+        self.assertIn("tools", seen[0])
+        self.assertEqual(seen[0]["tool_choice"], "auto")
+        self.assertGreaterEqual(len(seen[0]["tools"]), 10)
+        # Second turn includes native assistant(tool_calls) + role=tool message, with password redacted
+        turn2_msgs = seen[1]["messages"]
+        self.assertEqual([m["role"] for m in turn2_msgs], ["system", "user", "assistant", "tool", "user"])
+        self.assertEqual(turn2_msgs[2]["tool_calls"][0]["id"], "tc_1")
+        self.assertEqual(turn2_msgs[3]["tool_call_id"], "tc_1")
+        self.assertNotIn("hunter22", json.dumps(turn2_msgs))
+        self.assertIn("<typed>", turn2_msgs[2]["tool_calls"][0]["function"]["arguments"])
+        # Third turn scrubs API key inside tool_calls arguments
+        turn3_dump = json.dumps(seen[2]["messages"])
+        self.assertNotIn("sk-1234567890abcdefghijklmnop", turn3_dump)
+        self.assertNotIn("hunter22", turn3_dump)
+
+    def test_sse_tool_call_deltas_and_chained_calls(self):
+        acc: dict = {}
+        L._merge_tool_call_deltas(acc, [{"index": 0, "id": "call_a", "type": "function", "function": {"name": "click_type", "arguments": '{"x":500,'}}])
+        L._merge_tool_call_deltas(acc, [{"index": 0, "function": {"arguments": '"y":400,"text":"hello"}'}}])
+        L._merge_tool_call_deltas(acc, [{"index": 1, "id": "call_b", "type": "function", "function": {"name": "click", "arguments": '{"x":700,"y":400}'}}])
+        tcs = L._finalize_tool_calls(acc)
+        pairs = L._tool_calls_to_actions(tcs)
+        self.assertEqual(len(pairs), 2)
+        self.assertEqual(pairs[0][1]["action"], "click_type")
+        self.assertEqual(pairs[0][1]["text"], "hello")
+        self.assertEqual(pairs[1][1]["action"], "click")
+
+    def test_retry_on_plain_text_and_fallback_on_http_400(self):
+        # 1) Plain text reply triggers retry with tool_choice=required
+        seen: list[dict] = []
+        replies = iter([
+            {"choices": [{"message": {"content": "I should click the button."}, "finish_reason": "stop"}]},
+            {"choices": [{"message": {"content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "click", "arguments": '{"x":500,"y":400}'}}]}, "finish_reason": "tool_calls"}]},
+        ])
+        vlm = L.LiveCuaVlmClient("http://fake-retry", "m", compact=True, stream=False, tool_calls=True)
+        vlm._post_chat = lambda body: (seen.append(body) or next(replies), 1.0)
+        act = vlm.next_action("Goal: click", b"IMG", 1000, 1000)
+        self.assertEqual(act["action"], "click")
+        self.assertEqual(seen[1]["tool_choice"], "required")
+
+        # 2) Server rejecting tools with HTTP 400 falls back to compact mode and remembers _no_tools
+        seen2: list[dict] = []
+        def _reject_tools(body):
+            seen2.append(body)
+            if "tools" in body:
+                raise RuntimeError("HTTP 400: tools unsupported")
+            return {"choices": [{"message": {"content": "\u00abclick!500,400\u00bb"}, "finish_reason": "stop"}]}, 1.0
+        vlm2 = L.LiveCuaVlmClient("http://fake-notools", "m", compact=True, stream=False, tool_calls=True)
+        vlm2._post_chat = _reject_tools
+        act2 = vlm2.next_action("Goal: click", b"IMG", 1000, 1000)
+        self.assertEqual(act2["action"], "click")
+        self.assertIn(("http://fake-notools", "m"), L.LiveCuaVlmClient._no_tools)
+        self.assertNotIn("tools", seen2[-1])
+
+
 if __name__ == "__main__":
     unittest.main()

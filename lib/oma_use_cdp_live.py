@@ -107,6 +107,210 @@ Rules:
 - If the goal cannot be done here (no such control, no result, a date in the past), use cannot and say why. Never press something else instead.
 - Never answer a "prove you are human" check."""
 
+_TOOL_CALLS_SYSTEM_PROMPT = """You control one live browser tab to carry out the user's goal. Each turn you get the page (a picture, its controls, your last steps with what they really did, your notes) and call one of the provided browser tools.
+You forget a page once you scroll or leave it; only your notes stay. Put any new facts now on screen that the goal asks about or sets a condition on (which item, its rating, price, time, date...) into the tool's `note` argument — facts only, never where things are on screen or what you will do next.
+Rules:
+- x and y run from 0 to 1000 across the picture. Take them from UI when the control is listed there. ="..." after a field is all the text in it, also what the picture cuts off.
+- Do exactly what was asked and no more. A request for one step ("next", "scroll down", "add one") is done after one step that worked.
+- Before calling done, check every part of the goal against your notes and what you see: each condition met, each fact read from the page itself. If the page is still loading or a part is missing, keep going.
+- What is latest, trending, on offer or available is what the page shows, never what you remember. Copy names and numbers exactly as shown, and never add a detail you did not read.
+- If the goal asks for information, summary must contain all of it, in full but under 120 words. Otherwise say what is now on screen.
+- If something you tried did not help, or the click hit another control than you meant, try something different.
+- When the goal depends on something that has not happened yet (a status change, alert, countdown, incoming message, price or metric reaching a value, a slot opening), call wait with 3 to 10 seconds to watch the page: it ends early when something changes. Do not click unrelated controls, scroll a panel that is at its edge, or give up with cannot instead.
+- When a click or scroll says NO_CHANGE twice in a row (say, a tab that is already active, or the end of a live feed), stop repeating it: look at what is already shown, try a different control, or wait.
+- Controls tagged [disabled] cannot be clicked: stop trying to click them. A disabled Save button, for example, usually means the changes are already saved or a required field is missing.
+- On time-sensitive goals, verify the exact condition asked for (say, a last or current value and not a quote, or open and not closed) before acting. When a required cleanup or follow-up action is visible, carry it out immediately, before re-checking history or extra tabs.
+- If the goal cannot be done here (no such control, no result, a date in the past), call cannot and say why. Never press something else instead.
+- Never answer a "prove you are human" check."""
+
+def _tool_spec(name: str, description: str, properties: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
+    props = {
+        **properties,
+        "why": {"type": "string", "description": "Short reason for this action."},
+        "note": {"type": "string", "description": "New facts on screen to remember for the goal (omit if none)."},
+    }
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {"type": "object", "properties": props, **({"required": required} if required else {})},
+        },
+    }
+
+_LIVE_TOOL_SPECS: list[dict[str, Any]] = [
+    _tool_spec("click", "Click a visible control or point at normalized coordinates (0..1000).", {
+        "x": {"type": "integer", "description": "Normalized X coordinate (0..1000)."},
+        "y": {"type": "integer", "description": "Normalized Y coordinate (0..1000)."},
+    }, ["x", "y"]),
+    _tool_spec("scroll_click", "Scroll to and click a control listed under Offscreen by its numeric ID.", {
+        "id": {"type": "integer", "description": "Numeric ID from Offscreen: [ID]."},
+    }, ["id"]),
+    _tool_spec("click_type", "Click an input field at (x, y) and type text into it. Replaces existing text unless clear is false. Set submit=true only for a single-field search box; never submit multi-field forms.", {
+        "x": {"type": "integer", "description": "Normalized X coordinate (0..1000)."},
+        "y": {"type": "integer", "description": "Normalized Y coordinate (0..1000)."},
+        "text": {"type": "string", "description": "Text to type into the field."},
+        "submit": {"type": "boolean", "description": "Press Return after typing (only for standalone search boxes)."},
+        "clear": {"type": "boolean", "description": "Clear existing text first (default true)."},
+    }, ["x", "y", "text"]),
+    _tool_spec("select", "Choose an option from a [list] dropdown control by its numeric ID.", {
+        "id": {"type": "integer", "description": "Numeric ID of the [list] control."},
+        "option": {"type": "string", "description": "Exact option text to pick."},
+    }, ["id", "option"]),
+    _tool_spec("scroll", "Scroll the page or a scrollable panel down/up, or jump directly to a heading listed under Headings off the picture.", {
+        "direction": {"type": "string", "enum": ["down", "up"], "description": "Scroll direction."},
+        "to": {"type": "string", "description": "Heading name from Headings off the picture to jump directly to."},
+        "x": {"type": "integer", "description": "Optional X coordinate (0..1000) inside a scrollable panel."},
+        "y": {"type": "integer", "description": "Optional Y coordinate (0..1000) inside a scrollable panel."},
+        "notches": {"type": "integer", "description": "Number of 120px notches (default 5, max 12)."},
+        "to_end": {"type": "boolean", "description": "Scroll all the way to the top or bottom."},
+    }),
+    _tool_spec("read_text", "Read ~3500 characters of page text from the current position (or from a heading). Call again right after to continue reading.", {
+        "to": {"type": "string", "description": "Optional heading name to start reading from."},
+    }),
+    _tool_spec("zoom", "Inspect a region around (x, y) at full resolution on the next turn (for tiny digits or small print).", {
+        "x": {"type": "integer", "description": "Normalized X coordinate (0..1000)."},
+        "y": {"type": "integer", "description": "Normalized Y coordinate (0..1000)."},
+    }, ["x", "y"]),
+    _tool_spec("key", "Press a keyboard key or shortcut (e.g. Escape, Return, Tab, Control+a).", {
+        "combo": {"type": "string", "description": "Key or key combination."},
+    }, ["combo"]),
+    _tool_spec("back", "Go back one entry in browser history.", {}),
+    _tool_spec("navigate", "Navigate the current tab to a URL.", {
+        "url": {"type": "string", "description": "Destination URL."},
+    }, ["url"]),
+    _tool_spec("switch_tab", "Switch to another open tab listed under Tabs.", {
+        "tab": {"type": "integer", "description": "Tab number from Tabs:."},
+    }, ["tab"]),
+    _tool_spec("wait", "Wait and watch the page for 1 to 10 seconds; ends early as soon as something changes.", {
+        "seconds": {"type": "number", "description": "Seconds to wait (1..10)."},
+    }, ["seconds"]),
+    _tool_spec("done", "Finish the task once every condition in the goal is verified on the page or in your notes.", {
+        "summary": {"type": "string", "description": "Complete answer or summary of what is now on screen."},
+    }, ["summary"]),
+    _tool_spec("cannot", "Stop when the goal cannot be carried out on this page (missing control, no match, etc.).", {
+        "why": {"type": "string", "description": "What is missing or why it cannot be done."},
+    }, ["why"]),
+]
+
+_TOOL_ACTION_NAMES = frozenset({
+    "click", "scroll_click", "click_type", "type", "select", "scroll", "read_text",
+    "zoom", "key", "back", "navigate", "switch_tab", "wait", "done", "cannot",
+})
+
+
+def _merge_tool_call_deltas(acc: dict[int, dict[str, Any]], deltas: Any) -> None:
+    """Assemble OpenAI SSE delta.tool_calls chunks by index."""
+    if not isinstance(deltas, list):
+        return
+    for pos, d in enumerate(deltas):
+        if not isinstance(d, dict):
+            continue
+        idx = int(d.get("index", pos))
+        slot = acc.setdefault(idx, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+        if d.get("id"):
+            slot["id"] = str(d["id"])
+        if d.get("type"):
+            slot["type"] = str(d["type"])
+        fn = d.get("function")
+        if isinstance(fn, dict):
+            if fn.get("name"):
+                slot["function"]["name"] += str(fn["name"])
+            if fn.get("arguments") is not None:
+                slot["function"]["arguments"] += str(fn["arguments"])
+
+
+def _finalize_tool_calls(raw: Any) -> list[dict[str, Any]]:
+    """Normalize a list or index-map of OpenAI tool_calls into canonical dicts with non-empty ids."""
+    items = [raw[k] for k in sorted(raw)] if isinstance(raw, dict) else list(raw) if isinstance(raw, list) else []
+    out: list[dict[str, Any]] = []
+    for i, tc in enumerate(items):
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+        name = str(fn.get("name") or "").strip()
+        if not name:
+            continue
+        args = fn.get("arguments")
+        if isinstance(args, dict):
+            args_str = json.dumps(args, ensure_ascii=False, separators=(",", ":"))
+        else:
+            args_str = str(args if args is not None else "{}")
+        tc_id = str(tc.get("id") or f"call_{i}")
+        out.append({"id": tc_id, "type": "function", "function": {"name": name, "arguments": args_str}})
+    return out
+
+
+def _tool_calls_to_actions(tool_calls: list[dict[str, Any]]) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """Convert canonical OpenAI tool_calls into (tool_call, oma-use action dict) pairs."""
+    pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for tc in tool_calls:
+        fn = tc.get("function") or {}
+        name = str(fn.get("name") or "").strip().lower()
+        if name not in _TOOL_ACTION_NAMES:
+            continue
+        raw_args = fn.get("arguments")
+        args: dict[str, Any] = {}
+        if isinstance(raw_args, dict):
+            args = dict(raw_args)
+        elif isinstance(raw_args, str) and raw_args.strip():
+            try:
+                loaded = json.loads(raw_args)
+                if isinstance(loaded, dict):
+                    args = loaded
+            except json.JSONDecodeError:
+                loaded = extract_json_object(raw_args)
+                if isinstance(loaded, dict):
+                    args = loaded
+        act: dict[str, Any] = {**args, "action": name}
+        if name in ("click_type", "type"):
+            if "value" in act and "text" not in act:
+                act["text"] = act.pop("value")
+            if "enter" in act and "submit" not in act:
+                act["submit"] = act.pop("enter")
+        elif name == "select" and "option" not in act and "value" in act:
+            act["option"] = act["value"]
+        pairs.append((tc, act))
+    return pairs
+
+
+def _sanitize_tool_calls(tool_calls: list[dict[str, Any]] | None, hide_typed: bool = False) -> list[dict[str, Any]]:
+    """Scrub secrets (and typed password/secret text when hide_typed=True) from tool_calls before history storage."""
+    if not tool_calls:
+        return []
+    def _clean(val: Any) -> Any:
+        if isinstance(val, str):
+            return scrub_secrets(val)
+        if isinstance(val, list):
+            return [_clean(v) for v in val]
+        if isinstance(val, dict):
+            return {k: _clean(v) for k, v in val.items()}
+        return val
+    out: list[dict[str, Any]] = []
+    for tc in tool_calls:
+        fn = tc.get("function") or {}
+        name = str(fn.get("name") or "").strip()
+        raw_args = str(fn.get("arguments") or "{}")
+        clean_args_str = "{}"
+        try:
+            parsed = json.loads(raw_args)
+            if isinstance(parsed, dict):
+                cleaned = _clean(parsed)
+                if hide_typed and name.lower() in ("click_type", "type"):
+                    for k in ("text", "value"):
+                        if k in cleaned:
+                            cleaned[k] = "<typed>"
+                    for k in ("note", "why"):
+                        if k in cleaned:
+                            cleaned[k] = ""
+                clean_args_str = json.dumps(cleaned, ensure_ascii=False, separators=(",", ":"))
+            else:
+                clean_args_str = json.dumps(_clean(parsed), ensure_ascii=False, separators=(",", ":"))
+        except json.JSONDecodeError:
+            clean_args_str = _loggable_reply(raw_args) if hide_typed else scrub_secrets(raw_args)
+        out.append({"id": str(tc.get("id") or "call_0"), "type": "function", "function": {"name": name, "arguments": clean_args_str}})
+    return out
+
 # For one turn of a counted step without a picture. The picture follows when the answer is need_vision, or not an action on the control it names
 _TEXT_ONLY_PROMPT = """You carry out one step of the user's goal in a live browser tab without seeing it; when the goal asks for several, do only the next one. You get its text, the controls in view (UI, with their x,y) and those further down (Offscreen). Reply with ONLY one JSON object.
 When the goal means exactly one listed control, give that control's name exactly as listed before anything else about it, and last in at most 6 words how it fits the goal:
@@ -784,15 +988,18 @@ class LiveCuaVlmClient:
     text_prompt = _TEXT_ONLY_PROMPT
     compact_system_prompt = COMPACT_CDP_SYSTEM_PROMPT
     compact_text_prompt = COMPACT_TEXT_ONLY_PROMPT
+    tool_calls_system_prompt = _TOOL_CALLS_SYSTEM_PROMPT
 
     _no_effort: set[tuple[str, str]] = set()  # servers and models that refused reasoning_effort
     _no_reasoning_off: set[tuple[str, str]] = set()  # servers and models that refused reasoning={"enabled": False}
     _no_history: set[tuple[str, str]] = set()  # servers and models that refused earlier turns, for example more than one picture
+    _no_tools: set[tuple[str, str]] = set()  # servers and models that refused OpenAI tools=[...]
     last_reply = ""  # what next_action() read its action from, as the model wrote it: may hold a typed password, so never log it
 
     def __init__(
         self, base_url: str, model: str, api_key: str = "", max_tokens: int = 224, timeout_s: float = 30.0,
         reasoning_effort: str = "none", compact: bool = False, stream: bool = False, fallback: endpoint.Server | None = None,
+        tool_calls: bool = False,
     ) -> None:
         """fallback answers while the server itself is still waking up, and when it can't."""
         self._abandoned = False
@@ -803,7 +1010,10 @@ class LiveCuaVlmClient:
         self.timeout_s = float(timeout_s)
         self.reasoning_effort = reasoning_effort
         self.compact = bool(compact)
+        self.tool_calls = bool(tool_calls)
         self.stream = bool(stream)
+        self._reply_tool_calls: list[dict[str, Any]] = []
+        self.last_tool_calls: list[dict[str, Any]] = []
         self._conn: http.client.HTTPConnection | None = None
         self._first, self._fallback = endpoint.Server(self.base_url, self.model, self.api_key), fallback
         self._replying = False  # a reply has begun, and part of it may have been acted on
@@ -916,6 +1126,7 @@ class LiveCuaVlmClient:
 
     def _post_chat_stream(self, body: dict[str, Any], on_delta: Callable[[str], None] | None = None) -> tuple[str, str, float, float]:
         """POST /v1/chat/completions with SSE streaming. Returns (content, finish_reason, total_ms, ttft_ms)."""
+        self._reply_tool_calls = []
         scheme, host, port, path = self._parse_url(self.base_url)
         payload = json.dumps({**body, "stream": True}, separators=(",", ":")).encode("utf-8")
         headers = {"Content-Type": "application/json", "Accept": "text/event-stream", "Connection": "keep-alive"}
@@ -941,12 +1152,15 @@ class LiveCuaVlmClient:
                     data = resp.read()
                     raw = json.loads(data.decode("utf-8", errors="replace"))
                     choice = (raw.get("choices") or [{}])[0]
-                    content = str((choice.get("message") or {}).get("content") or "")
+                    msg = choice.get("message") or {}
+                    self._reply_tool_calls = _finalize_tool_calls(msg.get("tool_calls"))
+                    content = str(msg.get("content") or "")
                     ms = round((time.monotonic() - t0) * 1000.0, 2)
                     if content and on_delta is not None:
                         on_delta(content)
                     return content, str(choice.get("finish_reason") or ""), ms, ms
                 parts: list[str] = []
+                tc_acc: dict[int, dict[str, Any]] = {}
                 finish = ""
                 ttft_ms = 0.0
                 while True:
@@ -971,6 +1185,10 @@ class LiveCuaVlmClient:
                     if choice.get("finish_reason"):
                         finish = str(choice["finish_reason"])
                     delta = choice.get("delta") or {}
+                    if delta.get("tool_calls"):
+                        if not ttft_ms:
+                            ttft_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                        _merge_tool_call_deltas(tc_acc, delta["tool_calls"])
                     tok = delta.get("content")
                     if tok:
                         if not ttft_ms:
@@ -979,6 +1197,7 @@ class LiveCuaVlmClient:
                         if on_delta is not None:
                             on_delta(tok)
                 total_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                self._reply_tool_calls = _finalize_tool_calls(tc_acc)
                 self._finish_stream(conn, resp)
                 return "".join(parts), finish, total_ms, ttft_ms or total_ms
             except Exception as exc:
@@ -1017,7 +1236,9 @@ class LiveCuaVlmClient:
         else:
             raw, ms = self._call(self._post_chat, body)
         choice = (raw.get("choices") or [{}])[0]
-        content = str((choice.get("message") or {}).get("content") or "").strip()
+        msg = choice.get("message") or {}
+        self._reply_tool_calls = _finalize_tool_calls(msg.get("tool_calls"))
+        content = str(msg.get("content") or "").strip()
         return re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip(), str(choice.get("finish_reason") or ""), ms
 
     def _ask_stream(
@@ -1070,9 +1291,16 @@ class LiveCuaVlmClient:
         """chain: when a compact reply has more actions after the first, they come along as "_batch", each scaled as the first is.
         history: messages of earlier turns, put before this one and never changed. A server that refuses them is asked without from then on."""
         self.last_reply = ""
+        self.last_tool_calls = []
+        self._reply_tool_calls = []
         if (self.base_url, self.model) in self._no_history:
             history = None
-        sys_prompt = (self.compact_system_prompt if image_bytes else self.compact_text_prompt) if self.compact else (self.system_prompt if image_bytes else self.text_prompt)
+        use_tools = bool(self.tool_calls and image_bytes and (self.base_url, self.model) not in self._no_tools)
+        sys_prompt = (
+            self.tool_calls_system_prompt if use_tools
+            else (self.compact_system_prompt if image_bytes else self.compact_text_prompt) if self.compact
+            else (self.system_prompt if image_bytes else self.text_prompt)
+        )
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": sys_prompt},
             *(history or []),
@@ -1081,7 +1309,7 @@ class LiveCuaVlmClient:
         room = self.max_tokens if self.reasoning_effort == "none" else max(2400, self.max_tokens)
         # What the callbacks have sent to the page so far; "over": the reply's action is complete, so whatever follows it is not carried out
         stream_state: dict[str, Any] = {"active": False, "clicked": False, "chars": 0, "prefix": {}, "text": "", "over": False}
-        reader = CompactStreamReader() if (self.compact and (self.stream or on_text_chunk is not None)) else None
+        reader = CompactStreamReader() if (not use_tools and self.compact and (self.stream or on_text_chunk is not None)) else None
 
         def _on_delta(tok: str) -> None:
             if reader is None or (on_type_start is None and on_text_chunk is None):
@@ -1105,42 +1333,76 @@ class LiveCuaVlmClient:
                 elif ev_kind == "event" and payload["action"] != "note":
                     stream_state["over"] = True
 
-        def _first_reply() -> tuple[str, str, float, float]:
+        def _first_reply(with_tools: bool) -> tuple[str, str, float, float]:
+            extra: dict[str, Any] = {"tools": _LIVE_TOOL_SPECS, "tool_choice": "auto"} if with_tools else {}
             if self.stream:
-                return self._ask_stream(messages, room, self.reasoning_effort, on_delta=_on_delta, temperature=temperature)
-            said, why, took = self._ask(messages, room, self.reasoning_effort, temperature=temperature)
+                return self._ask_stream(messages, room, self.reasoning_effort, on_delta=None if with_tools else _on_delta, temperature=temperature, **extra)
+            said, why, took = self._ask(messages, room, self.reasoning_effort, temperature=temperature, **extra)
             return said, why, took, took
 
         try:
-            content, ended, ms, ttft_ms = _first_reply()
+            content, ended, ms, ttft_ms = _first_reply(use_tools)
         except RuntimeError as exc:
-            if not history or not re.match(r"HTTP 4(00|13|22)\b", str(exc)):
+            if not re.match(r"HTTP 4(00|13|22)\b", str(exc)):
                 raise
-            messages = [messages[0], messages[-1]]
-            content, ended, ms, ttft_ms = _first_reply()
-            self._no_history.add((self.base_url, self.model))
-            _append_live_log(f"VLM_NO_HISTORY {str(exc)[:80]}")
+            if history:
+                messages = [messages[0], messages[-1]]
+                try:
+                    content, ended, ms, ttft_ms = _first_reply(use_tools)
+                    self._no_history.add((self.base_url, self.model))
+                    _append_live_log(f"VLM_NO_HISTORY {str(exc)[:80]}")
+                except RuntimeError as exc2:
+                    if not use_tools or not re.match(r"HTTP 4(00|13|22)\b", str(exc2)):
+                        raise
+                    use_tools = False
+                    self._no_tools.add((self.base_url, self.model))
+                    messages[0] = {"role": "system", "content": self.compact_system_prompt if self.compact else self.system_prompt}
+                    reader = CompactStreamReader() if (self.compact and (self.stream or on_text_chunk is not None)) else None
+                    content, ended, ms, ttft_ms = _first_reply(False)
+                    _append_live_log(f"VLM_NO_TOOLS {str(exc2)[:80]}")
+            elif use_tools:
+                use_tools = False
+                self._no_tools.add((self.base_url, self.model))
+                messages[0] = {"role": "system", "content": self.compact_system_prompt if self.compact else self.system_prompt}
+                reader = CompactStreamReader() if (self.compact and (self.stream or on_text_chunk is not None)) else None
+                content, ended, ms, ttft_ms = _first_reply(False)
+                _append_live_log(f"VLM_NO_TOOLS {str(exc)[:80]}")
+            else:
+                raise
         self.last_reply = content
         truncated = ended == "length"
-        parsed = reader.result(truncated=truncated) if reader is not None else None
-        if parsed is None and reader is not None and (stream_state["chars"] or stream_state["clicked"]):
-            # The page already has a part of this: asked again, with the picture from before that, the model would do it twice.
-            # So what was sent is the action, and the next turn looks at what is there now. Its x and y are scaled already.
-            _append_live_log(f"VLM_PARTIAL ended={ended} chars={stream_state['chars']} clicked={stream_state['clicked']} raw={_loggable_reply(content)[:180]!r}")
-            partial = {**stream_state["prefix"], "text": stream_state["text"], "enter": False, "submit": False,
-                       "_streamed_chars": stream_state["chars"], "_streamed_clicked": stream_state["clicked"], "_streamed_partial": True,
-                       "_vlm_ms": ms, "_ttft_ms": ttft_ms, "_model": self.model, "_raw_vlm": content[:400]}
-            note = reader.only_note(truncated=truncated)
-            return {**partial, "note": note} if note else partial
-        parsed = parsed or _read_action(content, truncated=truncated)
-        batch = _read_chain(content, parsed, truncated) if chain and self.compact else []
+        parsed: dict[str, Any] | None = None
+        batch: list[dict[str, Any]] = []
+        used_tool_calls: list[dict[str, Any]] = []
+        if use_tools and self._reply_tool_calls:
+            pairs = _tool_calls_to_actions(self._reply_tool_calls)
+            if pairs:
+                parsed = pairs[0][1]
+                used_pairs = pairs if chain else pairs[:1]
+                used_tool_calls = [tc for tc, _ in used_pairs]
+                batch = [act for _, act in used_pairs[1:]]
+        if parsed is None:
+            parsed = reader.result(truncated=truncated) if reader is not None else None
+            if parsed is None and reader is not None and (stream_state["chars"] or stream_state["clicked"]):
+                # The page already has a part of this: asked again, with the picture from before that, the model would do it twice.
+                # So what was sent is the action, and the next turn looks at what is there now. Its x and y are scaled already.
+                _append_live_log(f"VLM_PARTIAL ended={ended} chars={stream_state['chars']} clicked={stream_state['clicked']} raw={_loggable_reply(content)[:180]!r}")
+                partial = {**stream_state["prefix"], "text": stream_state["text"], "enter": False, "submit": False,
+                           "_streamed_chars": stream_state["chars"], "_streamed_clicked": stream_state["clicked"], "_streamed_partial": True,
+                           "_vlm_ms": ms, "_ttft_ms": ttft_ms, "_model": self.model, "_raw_vlm": content[:400]}
+                note = reader.only_note(truncated=truncated)
+                return {**partial, "note": note} if note else partial
+            parsed = parsed or _read_action(content, truncated=truncated)
+            batch = _read_chain(content, parsed, truncated) if chain and self.compact and not use_tools else []
         cut_answer = parsed if parsed and parsed["action"] == "done" and ended == "length" else None
         saved_note = ""
         if not parsed or cut_answer:
-            _append_live_log(f"VLM_RETRY compact={self.compact} ended={ended} cut={bool(cut_answer)} raw={_loggable_reply(content)[:180]!r}")
-            if self.compact and not parsed:
+            _append_live_log(f"VLM_RETRY compact={self.compact} tools={use_tools} ended={ended} cut={bool(cut_answer)} raw={_loggable_reply(content)[:180]!r}")
+            if self.compact and not use_tools and not parsed:
                 saved_note = extract_compact_note(content, truncated=truncated)
-            if saved_note:  # told so, the model does not write it again: it is put on the retried action below
+            if use_tools:
+                fix = "Call one of the provided browser tools now to carry out the next step. Do not reply with plain text only."
+            elif saved_note:  # told so, the model does not write it again: it is put on the retried action below
                 fix = 'Your note was saved. Now output ONLY the next action command inside «...» (for example «click!500,400» or «navigate!"https://..."»). No prose.'
             elif self.compact:
                 fix = 'Output ONLY one valid compact command inside «...» (for example «click!500,400» or «done!"..."»). No prose.'
@@ -1152,7 +1414,14 @@ class LiveCuaVlmClient:
                     " Keep the summary complete, in under 150 words." if cut_answer else " Use the page's own controls or a short URL.")
                 room = max(768, room)
             messages += [{"role": "assistant", "content": content[:140]}, {"role": "user", "content": fix}]
-            if self.compact:
+            if use_tools:
+                try:
+                    content, ended, ms2 = self._ask(messages, room, temperature=temperature, tools=_LIVE_TOOL_SPECS, tool_choice="required")
+                except RuntimeError as exc:
+                    if not str(exc).startswith("HTTP 4"):
+                        raise
+                    content, ended, ms2 = self._ask(messages, room, temperature=temperature, tools=_LIVE_TOOL_SPECS, tool_choice="auto")
+            elif self.compact:
                 content, ended, ms2 = self._ask(messages, room, temperature=temperature)
             else:
                 try:  # held to JSON and without thinking: a model that thinks aloud tends to go on doing so when only told not to
@@ -1162,23 +1431,40 @@ class LiveCuaVlmClient:
                         raise
                     content, ended, ms2 = self._ask(messages, room, temperature=temperature)  # a server without JSON mode
             ms = round(ms + ms2, 2)
-            again = _read_action(content, truncated=ended == "length")
+            again = None
+            if use_tools and self._reply_tool_calls:
+                pairs = _tool_calls_to_actions(self._reply_tool_calls)
+                if pairs:
+                    again = pairs[0][1]
+                    used_pairs = pairs if chain else pairs[:1]
+                    used_tool_calls = [tc for tc, _ in used_pairs]
+                    batch = [act for _, act in used_pairs[1:]]
+            if again is None:
+                again = _read_action(content, truncated=ended == "length")
+                used_tool_calls = []
+                batch = _read_chain(content, again, ended == "length") if chain and self.compact and not use_tools else []
             self.last_reply = content if again else self.last_reply
-            batch = _read_chain(content, again, ended == "length") if chain and self.compact else []
             parsed = again or cut_answer
         if not parsed:
             raise NoAction(f"LiveCuaVLM returned non-JSON: {_loggable_reply(content)[:180]!r}")  # this gets logged too
+        self.last_tool_calls = used_tool_calls
         if saved_note:
             note = str(parsed.get("note") or "").strip()
             parsed["note"] = note if saved_note in note else saved_note if note in saved_note else f"{saved_note}; {note}"
         if isinstance(parsed.get("id"), str):  # "[13]" is how Offscreen: shows it
             parsed["id"] = re.sub(r"\D", "", parsed["id"])
-        out = {**_rescale_norm_action(parsed, scr_w, scr_h), "_vlm_ms": ms, "_ttft_ms": ttft_ms, "_model": self.model, "_raw_vlm": content[:400]}
+        raw_log = (
+            json.dumps([{"tool": tc["function"]["name"], "args": tc["function"]["arguments"]} for tc in used_tool_calls], ensure_ascii=False)[:400]
+            if used_tool_calls else content[:400]
+        )
+        out = {**_rescale_norm_action(parsed, scr_w, scr_h), "_vlm_ms": ms, "_ttft_ms": ttft_ms, "_model": self.model, "_raw_vlm": raw_log}
+        if used_tool_calls:
+            out["_tool_calls"] = used_tool_calls
         if stream_state["chars"] or stream_state["clicked"]:
             out["_streamed_chars"] = stream_state["chars"]
             out["_streamed_clicked"] = stream_state["clicked"]
         if batch:  # one of them may type a password, so what this action is logged with has none of the texts
-            out.update(_batch=[_rescale_norm_action(b, scr_w, scr_h) for b in batch], _raw_vlm=_loggable_reply(content)[:400])
+            out.update(_batch=[_rescale_norm_action(b, scr_w, scr_h) for b in batch], _raw_vlm=_loggable_reply(raw_log)[:400])
         return out
 
     def carried_out(self, goal: str, did: str, times: int = 1) -> bool:
@@ -3394,13 +3680,23 @@ def _live_prompt(goal: str, step: int, max_steps: int, page: dict[str, Any], ste
 
 
 def _history_messages(turns: list[dict[str, Any]], images: int = HISTORY_IMAGES) -> list[dict[str, Any]]:
-    """Earlier turns as user and assistant messages: what each was about and led to in one line, and for the latest ones the picture too.
-    turns: step, url, h1, image, reply (already without secrets), and entry, the line in steps whose outcome may still be added to."""
+    """Earlier turns as user and assistant messages (plus tool results when tool_calls were used): what each was about and led to in one line, and for the latest ones the picture too.
+    turns: step, url, h1, image, reply (already without secrets), optional tool_calls (already scrubbed), and entry, the line in steps whose outcome may still be added to."""
     out: list[dict[str, Any]] = []
     for nth, t in enumerate(turns[-HISTORY_TURNS:], max(0, len(turns) - HISTORY_TURNS)):
-        said = f"Earlier turn {t['step']}: " + " | ".join([scrub_secrets(t["url"])[:200], scrub_secrets(t["h1"])[:80], f"outcome: {scrub_secrets(t['entry'][1])[:300]}"])
-        out += [{"role": "user", "content": [{"type": "text", "text": said}, *([_picture(t["image"])] if t["image"] and nth >= len(turns) - images else [])]},
-                {"role": "assistant", "content": t["reply"]}]
+        keep_img = bool(t["image"] and nth >= len(turns) - images)
+        url_s, h1_s, outcome_s = scrub_secrets(t["url"])[:200], scrub_secrets(t["h1"])[:80], scrub_secrets(t["entry"][1])[:300]
+        tcs = t.get("tool_calls") or []
+        if tcs:
+            said = f"Earlier turn {t['step']}: " + " | ".join([url_s, h1_s])
+            out.append({"role": "user", "content": [{"type": "text", "text": said}, *([_picture(t["image"])] if keep_img else [])]})
+            out.append({"role": "assistant", "content": t.get("reply_text") or "", "tool_calls": tcs})
+            for idx, tc in enumerate(tcs):
+                out.append({"role": "tool", "tool_call_id": tc["id"], "content": outcome_s if idx == 0 else "chained in same turn (see first tool outcome)"})
+        else:
+            said = f"Earlier turn {t['step']}: " + " | ".join([url_s, h1_s, f"outcome: {outcome_s}"])
+            out += [{"role": "user", "content": [{"type": "text", "text": said}, *([_picture(t["image"])] if keep_img else [])]},
+                    {"role": "assistant", "content": t["reply"]}]
     return out
 
 
@@ -3568,11 +3864,12 @@ def run_live_cdp_goal(
     if not url and vlm_client is None:
         return {"ok": False, "status": "no_vlm_configured", "error": "No VLM endpoint configured"}
     vlm = vlm_client or LiveCuaVlmClient(
-        base_url=url, model=model, api_key=key, max_tokens=max(CHAIN_TOKENS, cfg.live_max_tokens) if cfg.live_compact_actions else cfg.live_max_tokens,
+        base_url=url, model=model, api_key=key, max_tokens=max(CHAIN_TOKENS, cfg.live_max_tokens) if (cfg.live_compact_actions or cfg.live_tool_calls) else cfg.live_max_tokens,
         timeout_s=min(float(cfg.timeout_s or 45.0), 30.0) if effort == "none" else 60.0,
         reasoning_effort=effort, compact=cfg.live_compact_actions, stream=cfg.live_stream_actions, fallback=endpoint.live_fallback(cfg, url),
+        tool_calls=bool(getattr(cfg, "live_tool_calls", False)),
     )
-    may_chain = step_count <= 0 and show_fn is None and bool(getattr(vlm, "compact", False))  # several actions of one reply
+    may_chain = step_count <= 0 and show_fn is None and bool(getattr(vlm, "compact", False) or getattr(vlm, "tool_calls", False))  # several actions of one reply
     real_vlm, own_cdp = isinstance(vlm, LiveCuaVlmClient), cdp_client is None
     remembers = real_vlm and getattr(cfg, "live_history", True)
     cdp: Any = cdp_client or CdpPageClient(tab_match["ws_url"])
@@ -4637,7 +4934,7 @@ def run_live_cdp_goal(
                             stream_kw["history"] = _history_messages(turns, HISTORY_IMAGES - len(more))
                         if real_vlm and mark is not None:
                             stream_kw["chain"] = True
-                        if real_vlm and vlm.compact and vlm.stream and show_fn is None and second_fn is None and mode() != "read_only" and not page.get("pwRects"):
+                        if real_vlm and vlm.compact and not getattr(vlm, "tool_calls", False) and vlm.stream and show_fn is None and second_fn is None and mode() != "read_only" and not page.get("pwRects"):
                             _st_els: list[Any] = []
                             _st_buf = ""
 
@@ -4711,10 +5008,14 @@ def run_live_cdp_goal(
                 go_on()
                 todo = [a]  # what this reply asks for, one after another
                 chained = a.pop("_batch", None)
+                turn_tool_calls = a.pop("_tool_calls", None)
+                turn_prose = str(getattr(vlm, "last_reply", "") or "") if turn_tool_calls else ""
                 if chained and may_chain and mark is not None and not by_text:
                     todo += [{**b, "action": "click_type" if b["action"] == "type" and b.get("x") is not None else b["action"]} for b in chained]
                     if any(b.get("text") and b["action"] != "select" and "password" in str((_quiet(lambda: cdp.action_target(b.get("x"), b.get("y"))) or {}).get("role") or "") for b in todo[1:]):
                         a["note"] = a["why"] = ""  # they may repeat it
+                if turn_tool_calls and len(turn_tool_calls) > len(todo):
+                    turn_tool_calls = turn_tool_calls[:len(todo)]
                 tabs_then: set[str] | None = None  # tabs opened from this one before the first of them
                 give_up = False
                 reply = str(getattr(vlm, "last_reply", "") or a.get("_raw_vlm") or json.dumps({k: v for k, v in a.items() if not k.startswith("_")}, ensure_ascii=False))
@@ -5000,7 +5301,11 @@ def run_live_cdp_goal(
                         break
                 recheck = None
                 if remembers:
-                    turns.append({**asked_on, "image": image, "entry": steps[-1], "reply": (_loggable_reply(reply) if untold > 0 else scrub_secrets(reply))[:1200]})
+                    turn_rec: dict[str, Any] = {**asked_on, "image": image, "entry": steps[-1], "reply": (_loggable_reply(reply) if untold > 0 else scrub_secrets(reply))[:1200]}
+                    if turn_tool_calls:
+                        turn_rec["tool_calls"] = _sanitize_tool_calls(turn_tool_calls, hide_typed=untold > 0)
+                        turn_rec["reply_text"] = "" if untold > 0 else scrub_secrets(turn_prose)[:400]
+                    turns.append(turn_rec)
                     del turns[:-HISTORY_TURNS]
                     for t_old in turns[:-HISTORY_IMAGES]:
                         t_old["image"] = b""
