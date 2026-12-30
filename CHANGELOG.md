@@ -2,7 +2,14 @@
 
 All notable updates to `oma-use` are documented here so users and contributors can see what changed and why.
 
-## Unreleased
+## v0.6.5 (2026-12-30)
+
+### Native OpenAI Tool-Calling & Live Browser Agent Reliability
+- **Native OpenAI `tools=[...]` function calling:** Opt-in `[live] tool_calls = true` (`OMA_USE_LIVE_TOOL_CALLS=1`) lets frontier VLMs drive live browser sessions via standard OpenAI tool schemas, SSE `delta.tool_calls` streaming assembly, native `assistant(tool_calls)` + `role: "tool"` multi-turn history, `tool_choice="required"` plain-text retry, automatic `HTTP 4xx` fallback, and strict password/secret redaction in tool arguments.
+- **40-turn collapsed text history, configurable sampling temperature & 4096 token headroom:** Expands live conversation history from 10 to 40 turns (retaining screenshots on the latest 2 turns), adds `[live] temperature` / `OMA_USE_LIVE_TEMPERATURE` (`0.0..1.5`, default `0.0`), and raises `live_max_tokens` ceiling from `1024` to `4096`.
+- **Richer `UI:` discovery & accurate `0..1000` feedback:** Dynamically shares the 130-control `UI:` budget between buttons and links (preventing button-heavy SaaS tables from truncating at 45 buttons), lists up to 6 distinct duplicate-label visible controls per label while keeping nested `<label>`+`<input>` dedup and `twins` disambiguation intact, skips empty `<label>` wrappers around named checkboxes, and reports unnamed click outcomes in normalized `0..1000` coordinates instead of raw viewport pixels.
+- **Live page awareness, selection state & read-only dialogs:** Surfaces unsolicited non-clock page updates between turns (`Live update on page:`), tags `[active]` / `[read-only]` controls and `Selected:` rows (including compact `<div>` rows), keeps full 900-char compact `Text:` across turns on short non-secret pages (and beside empty non-login code boxes while strictly suppressing on filled secrets, login/payment pages, or card inputs), keeps scrollable documentation dialogs readable (not flagged read-only), notes `skippedAbove` when `read_text()` starts below the top of a scroll container, and preserves up to 5 changed lines in `_news()` / `PrevResult`.
+- **Countdown keypad diff & macro-loop breakout:** Matches unchanged line indices first so numeric keypads never scramble countdown diffs during `wait`, extends macro-loop cycle detection to 40 moves (`n = 2..15`, dead-click resilient), and tightens post-action settle polling.
 
 ### Windows open where the agent works, not where you do
 - **`launch --workspace N` holds for a running browser too:** the window opens on N and takes no focus. Before, a page taken over by a browser that was already running opened on the focused workspace, with focus, and was moved afterwards. Hyprland now places it before it is mapped (`lib/oma-use-place.lua`).
@@ -10,6 +17,9 @@ All notable updates to `oma-use` are documented here so users and contributors c
 - **Optional catch-all** (`place.setup({ adopt = true })` in `hyprland.lua`): windows an agent opens over ssh, with `systemd-run` or `setsid` stay off your workspace too, and an app it restarts comes back where it was.
 - Popups from a workspace-scoped click open on that workspace in the first place.
 - `launch` no longer moves an unrelated window that happens to open at the same time, and works over ssh without `HYPRLAND_INSTANCE_SIGNATURE`.
+- **Electron & workspace CDP discovery:** Parses space-joined `/proc/<pid>/cmdline` CDP ports and adds zero-seat CDP discovery, `ws-act` key verb, seat-leak guards, and `launch --workspace`/`--cdp`.
+
+**Full Changelog:** https://github.com/itskaitou/oma-use/compare/v0.6.4...v0.6.5
 
 ---
 
