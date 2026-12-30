@@ -105,9 +105,20 @@ class Lane(H.Browser):
 
     def test_only_controls_that_are_really_two_are_twins(self):
         self.open("/lane")
-        self.assertEqual(self.cdp.page_map()["twins"], ["Choose"])
+        pm = self.cdp.page_map()
+        self.assertEqual(pm["twins"], ["Choose"])
+        chooses = [v for v in pm["visible"] if v["name"] == "Choose"]
+        self.assertEqual(len(chooses), 2)
+        self.assertNotEqual(chooses[0]["x"], chooses[1]["x"])
+        self.assertEqual(sum(1 for v in pm["visible"] if v["name"] == "Dark mode"), 1)
+        self.assertEqual(sum(1 for v in pm["visible"] if v["name"] == "Read"), 1)
         self.assertEqual(self.lane(press("Dark mode", 670), SHOW)[2], "t")
         self.assertEqual(self.lane(press("Read", 780), SHOW)[2], "t")
+        # Stress cap: 20 identical visible buttons cap at 6 in UI: and mark the label as a twin
+        self.js("for (let i = 0; i < 20; i++) { const b = document.createElement('button'); b.textContent = 'Delete'; b.style.cssText = `position:absolute;left:${20 + (i % 5) * 90}px;top:${360 + Math.floor(i / 5) * 45}px;width:80px;height:36px`; document.body.appendChild(b); }")
+        pm2 = self.cdp.page_map()
+        self.assertIn("Delete", pm2["twins"])
+        self.assertEqual(sum(1 for v in pm2["visible"] if v["name"] == "Delete"), 6)
 
     def test_one_further_down_by_its_id(self):
         self.open("/lane")

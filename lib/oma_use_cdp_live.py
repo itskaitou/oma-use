@@ -2691,13 +2691,18 @@ class CdpPageClient:
             const it = linkedInput || el;
             const place = (inView ? 'v:' : 'o:') + label.toLowerCase() + (secret || tag === 'select' || !says(label) ? `@${cx},${cy}` : '');
             // One that is switched off must not hide another of its name that works
-            const key = place + (dis.dis ? '|off' : ''), first = seen.get(key), other = seen.get(place + (dis.dis ? '' : '|off'));
-            if (other && !other.contains(it) && !it.contains(other)) twins.add(label);
-            if (first) {  // listed once; a tick box and its label, or a button in a link, are one control
-              if (first !== it && !first.contains(it) && !it.contains(first)) twins.add(label);
-              continue;
+            const key = place + (dis.dis ? '|off' : ''), prevList = seen.get(key), otherList = seen.get(place + (dis.dis ? '' : '|off'));
+            const sameControl = (list) => list && list.some((p) => p === it || p.contains(it) || it.contains(p));
+            if (otherList && !sameControl(otherList)) twins.add(label);
+            if (prevList) {
+              if (sameControl(prevList)) continue;  // a tick box and its label, or a button in a link, are one control
+              twins.add(label);
+              // Keep distinct visible controls with the same label (e.g. multiple Edit/Delete/row buttons), capped so huge tables don't flood UI
+              if (!inView || prevList.length >= 6) continue;
+              prevList.push(it);
+            } else {
+              seen.set(key, [it]);
             }
-            seen.set(key, it);
             const checked = isCheckable ? Boolean((linkedInput ? linkedInput.checked : el.checked) || el.getAttribute('aria-checked') === 'true') : false;
             const role = isPw(el) ? 'password' : (isCheckable ? (checked ? 'chk_on' : 'chk_off') : (isInput ? 'input' : (tag === 'button' || el.getAttribute('role') === 'button' ? 'btn' : 'link')));
             const list = isList(el) ? { list: true } : {};
