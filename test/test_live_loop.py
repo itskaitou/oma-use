@@ -350,13 +350,21 @@ class Changes(unittest.TestCase):
         self.assertIn("\nTurn 2 of 5 | Today: ", L._live_prompt("g", 2, 5, {}, [], [], []))
         self.assertIn("\nTurn 12 of 250 | Elapsed: 36.4s | Today: ", L._live_prompt("g", 12, 250, {}, [], [], [], "a hint", elapsed_s=36.44))
         self.assertIn(" | Elapsed: 0.0s | ", L._live_prompt("g", 1, 5, {}, [], [], [], elapsed_s=0.0))
-        # Compact non-secret pages keep Text: visible on turn 2+, while long or password pages stay turn-1 only
-        short_page = {"excerpt": "Status: Ready Panel B " * 15, "domLen": 400}
+        # Compact non-secret pages keep full Text: (up to 900 chars) on turn 2+, while long or password pages stay turn-1 only
+        short_page = {"excerpt": ("Status: Ready Panel B " * 35) + "BOTTOM_FEED_EVENT", "domLen": 800}
         long_page = {"excerpt": "Long article " * 40, "domLen": 3500}
         pw_page = {"excerpt": "PIN pad", "domLen": 200, "pwThere": True}
-        self.assertIn("\nText: Status: Ready Panel B", L._live_prompt("g", 3, 10, short_page, [], [], []))
+        short_prompt = L._live_prompt("g", 3, 10, short_page, [], [], [])
+        self.assertIn("\nText: Status: Ready Panel B", short_prompt)
+        self.assertIn("BOTTOM_FEED_EVENT", short_prompt)
         self.assertNotIn("\nText: ", L._live_prompt("g", 3, 10, long_page, [], [], []))
         self.assertNotIn("\nText: ", L._live_prompt("g", 3, 10, pw_page, [], [], []))
+        # Simultaneous UI + live-feed updates keep up to 4-5 lines without clipping the tail event
+        pairs = [("Row A", "Row B"), ("Tab 1", "Tab 2"), ("Meta old", "Meta new"), ("", "Live alert: delivery arrived at front gate")]
+        desc = L._describe_change(pairs)
+        self.assertIn("Live alert: delivery arrived at front gate", desc)
+        news = L._news(["a", "b", "c", "d"], ["a2", "b2", "c2", "Live alert: delivery arrived at front gate"])
+        self.assertIn("Live alert: delivery arrived at front gate", news)
 
     def test_secrets_are_not_told(self):
         for lines in (["Your password is hunter2"], ["x" * 50 + " sk-abcdefghijklmnop1234"], ["API key", "Zk81"]):

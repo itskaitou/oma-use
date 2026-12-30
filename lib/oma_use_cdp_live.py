@@ -2754,7 +2754,7 @@ class CdpPageClient:
           const sections = [...document.querySelectorAll('h1,h2,h3')].slice(0, 200).map((el) => ({ el, r: el.getBoundingClientRect() }))
             .filter(({ r }) => r.width > 1 && r.height > 1).map(({ el, r }) => ({ name: scrub((el.innerText || '').replace(/\s+/g, ' ').trim()).slice(0, 40).trim(), dy: Math.round(r.top) }))
             .filter(({ name }) => name);
-          const excerpt = scrub(((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').trim()).slice(0, 650);
+          const excerpt = scrub(((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').trim()).slice(0, 900);
           const midEl = document.elementFromPoint(Math.floor(vw / 2), Math.floor(vh / 2));
           const dlgEl = midEl && midEl.closest('dialog, [role="dialog"], [role="alertdialog"], [aria-modal="true"]');
           let readonlyDialog = false;
@@ -3421,11 +3421,11 @@ def _news(before: list[str], after: list[str]) -> str:
             return bool(o and n and o[2] == n[2] and (not n[2] or _COUNTS_TO.search(n[2])) and 0 < int(n[1]) < int(o[1]) <= int(n[1]) + 5)
         if all(_is_tick(gone[i], came[i]) for i in came):
             return ""  # a countdown ticking down (18 -> 17), bare or before what it is for; hitting 0 still wakes
-    if came and len(came) <= 2 and came.keys() == gone.keys():
-        return "; ".join(f'"{gone[i][:60]}" became "{n[:60]}"' for i, n in came.items())
+    if came and len(came) <= 4 and came.keys() == gone.keys():
+        return "; ".join(f'"{gone[i][:80]}" became "{n[:80]}"' for i, n in came.items())
     if came:
-        return "now shows " + ", ".join(f'"{n[:60]}"' for n in list(came.values())[:3])
-    return "gone: " + ", ".join(f'"{o[:60]}"' for o in list(gone.values())[:3]) if gone else "its lines are in another order"
+        return "now shows " + ", ".join(f'"{n[:80]}"' for n in list(came.values())[:5])
+    return "gone: " + ", ".join(f'"{o[:80]}"' for o in list(gone.values())[:5]) if gone else "its lines are in another order"
 
 
 def _find_pane(panes: list[dict[str, Any]], name: str) -> dict[str, Any] | None:
@@ -3482,10 +3482,10 @@ def _loop_hint(moves: list[dict[str, Any]]) -> str:
 def _describe_change(pairs: list[tuple[str, str]]) -> str:
     """Short proof of what changed on screen, for the prompt."""
     text = [(o, n) for o, n in pairs if not (o or n).startswith("\0")]
-    parts = [f'"{o[:50]}" became "{n[:50]}"' for o, n in text if o and n][:3]
+    parts = [f'"{o[:75]}" became "{n[:75]}"' for o, n in text if o and n][:5]
     came = [n for o, n in text if not o]
-    if came and len(parts) < 3:
-        parts.append("now shows " + ", ".join(f'"{n[:40]}"' for n in came[:3]))
+    if came and len(parts) < 5:
+        parts.append("now shows " + ", ".join(f'"{n[:75]}"' for n in came[:4]))
     elif not parts and text:
         parts.append("gone: " + ", ".join(f'"{o[:40]}"' for o, _ in text[:3]))
     if len(text) < len(pairs):
@@ -3660,7 +3660,7 @@ def _live_prompt(goal: str, step: int, max_steps: int, page: dict[str, Any], ste
     if excerpt and not has_reading:
         dom_len = int(page.get("domLen") or len(excerpt))
         if dom_len <= 900 and not page.get("pwRects") and not page.get("pwThere"):
-            lines.append(f"Text: {excerpt[:650]}")
+            lines.append(f"Text: {excerpt[:900]}")
         elif step == 1:
             lines.append(f"Text: {excerpt[:220]}")
     if len(tabs) > 1:
