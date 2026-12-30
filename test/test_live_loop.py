@@ -688,6 +688,34 @@ class Loops(H.Browser):
         prompt2 = L._live_prompt("g", 3, 10, pm2, [], [], [])
         self.assertNotIn("\nText: ", prompt2)
         self.assertNotIn("1234", prompt2)
+        # Adversarial: login page with EMPTY password box must still set hasSecret=True and suppress Text:
+        self.js("""(() => {
+          document.body.innerHTML = '<h1>Sign in</h1><p>Account notice</p><form><input type=email aria-label="Email"><input type=password aria-label="Password"><button>Log in</button></form>';
+        })()""")
+        pm3 = self.cdp.page_map()
+        self.assertTrue(pm3["hasSecret"])
+        self.assertNotIn("\nText: ", L._live_prompt("g", 3, 10, pm3, [], [], []))
+        # Adversarial: payment page with EMPTY card input must still set hasSecret=True and suppress Text:
+        self.js("""(() => {
+          document.body.innerHTML = '<h1>Checkout Payment</h1><p>Card details</p><form><input autocomplete="cc-number" aria-label="Card number"><button>Pay</button></form>';
+        })()""")
+        pm4 = self.cdp.page_map()
+        self.assertTrue(pm4["hasSecret"])
+        self.assertNotIn("\nText: ", L._live_prompt("g", 3, 10, pm4, [], [], []))
+
+    def test_button_heavy_page_uses_unused_link_budget_beyond_45(self):
+        self.open("/readonly-modal")
+        self.js("""(() => {
+          document.body.style.margin = '0';
+          document.body.innerHTML = Array.from({length: 80}, (_, i) =>
+            `<button style="position:absolute;left:${(i % 8) * 95 + 5}px;top:${Math.floor(i / 8) * 42 + 5}px;width:88px;height:36px">Item ${i + 1}</button>`
+          ).join('');
+        })()""")
+        names = [v["name"] for v in self.cdp.page_map()["visible"]]
+        self.assertIn("Item 1", names)
+        self.assertIn("Item 50", names)
+        self.assertIn("Item 80", names)
+        self.assertGreaterEqual(len(names), 80)
 
 
 class Panels(H.Browser):

@@ -2724,7 +2724,10 @@ class CdpPageClient:
               offscreenAll.push({ id: giveId(), name: label, dy: Math.round(cy - vh / 2), role, ...list, ...dis, ...temporal(el), ...moneyFacts(el) });
             }
           }
-          const visible = inputs.slice(0, 70).concat(buttons.slice(0, 45), links.slice(0, 60)).slice(0, 150);
+          const rem = Math.max(0, 130 - Math.min(inputs.length, 60));
+          const linkBudget = Math.min(links.length, Math.max(40, rem - buttons.length));
+          const btnBudget = Math.min(buttons.length, Math.max(45, rem - linkBudget));
+          const visible = inputs.slice(0, 60).concat(buttons.slice(0, btnBudget), links.slice(0, linkBudget)).slice(0, 130);
           offscreenAll.sort((a, b) => Math.abs(a.dy) - Math.abs(b.dy));
           const paneName = (n) => {
             const host = n.closest('[aria-label], [aria-labelledby]');
@@ -2806,7 +2809,7 @@ class CdpPageClient:
             scrollables,
             pwRects: secretRects(secrets),
             pwThere: secrets.some(({ el, frame }) => !frame && el.getClientRects().length > 0),  // also out of the picture
-            hasSecret: Boolean(holdsSecret(secrets) || (secretPage && secrets.some((f) => !f.frame))),
+            hasSecret: Boolean(holdsSecret(secrets) || ((secretPage || PAGE_CUE.test(words(h1))) && secrets.some((f) => !f.frame)) || secrets.some(({ el, frame }) => !frame && /(^|\s)cc-/i.test(el.getAttribute('autocomplete') || ''))),
             pwWhy: secrets.filter((f) => secretRects([f]).length).slice(0, 4).map(secretWhy),
             opaqueRects: secretRects(opaque),
             offscreen: offscreenAll.slice(0, 55),__STAMP__
