@@ -669,6 +669,26 @@ class Loops(H.Browser):
         bot_read = self.cdp.read_text()
         self.assertTrue(bot_read.get("skippedAbove"))
 
+    def test_empty_pin_box_keeps_compact_text_and_empty_label_wrapper_deduped(self):
+        self.open("/readonly-modal")
+        self.js("""(() => {
+          document.body.innerHTML = '<h1>Panel</h1><p>Sensor A: Open</p><input id=pin type=password aria-label="Code" style="width:120px;height:30px"><label style="display:inline-block"><input type=checkbox aria-label="Select row 1"></label>';
+        })()""")
+        pm = self.cdp.page_map()
+        self.assertFalse(pm["hasSecret"])
+        prompt = L._live_prompt("g", 3, 10, pm, [], [], [])
+        self.assertIn("Sensor A: Open", prompt)
+        names = [v["name"] for v in pm["visible"]]
+        self.assertIn("Select row 1", names)
+        self.assertNotIn("label", names)
+        # Once a code is typed into the password box, hasSecret flips True and Text: is suppressed
+        self.js("document.getElementById('pin').value = '1234'")
+        pm2 = self.cdp.page_map()
+        self.assertTrue(pm2["hasSecret"])
+        prompt2 = L._live_prompt("g", 3, 10, pm2, [], [], [])
+        self.assertNotIn("\nText: ", prompt2)
+        self.assertNotIn("1234", prompt2)
+
 
 class Panels(H.Browser):
     def tops(self):

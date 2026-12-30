@@ -2666,6 +2666,7 @@ class CdpPageClient:
             const secret = isSecret(el);
             const rawText = scrub((secret ? secretLabel(el) : (textOf(el) || (isCheckable ? '' : isInput && !/^(submit|button|reset)$/.test(el.type) ? openValue(el) : el.value) || '')).replace(/\s+/g, ' ').trim());
             if (!rawText && !isInput && !isCheckable) continue;
+            if (tag === 'label' && !rawText && linkedInput && isUsable(linkedInput)) continue;
             const label = (rawText || (isCheckable && scrub(tickName(el).replace(/\s+/g, ' '))) || tag).slice(0, 48);
             let cx = Math.round(r.left + r.width / 2);
             let cy = Math.round(r.top + r.height / 2);
@@ -2805,6 +2806,7 @@ class CdpPageClient:
             scrollables,
             pwRects: secretRects(secrets),
             pwThere: secrets.some(({ el, frame }) => !frame && el.getClientRects().length > 0),  // also out of the picture
+            hasSecret: Boolean(holdsSecret(secrets) || (secretPage && secrets.some((f) => !f.frame))),
             pwWhy: secrets.filter((f) => secretRects([f]).length).slice(0, 4).map(secretWhy),
             opaqueRects: secretRects(opaque),
             offscreen: offscreenAll.slice(0, 55),__STAMP__
@@ -3667,7 +3669,8 @@ def _live_prompt(goal: str, step: int, max_steps: int, page: dict[str, Any], ste
     excerpt = str(page.get("excerpt") or "")
     if excerpt and not has_reading:
         dom_len = int(page.get("domLen") or len(excerpt))
-        if dom_len <= 900 and not page.get("pwRects") and not page.get("pwThere"):
+        secret_now = bool(page["hasSecret"]) if "hasSecret" in page else bool(page.get("pwRects") or page.get("pwThere"))
+        if dom_len <= 900 and not secret_now:
             lines.append(f"Text: {excerpt[:900]}")
         elif step == 1:
             lines.append(f"Text: {excerpt[:220]}")
