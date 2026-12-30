@@ -4190,7 +4190,7 @@ def run_live_cdp_goal(
         brief: another action follows, and looks for itself whether the page is still as it was."""
         end, last, at, still, moved = time.monotonic() + longest, None, None, 0, before is None
         latest = end + FILL_S
-        stop.wait(0.02 if brief else 0.04)
+        stop.wait(0.015 if brief else 0.025)
         while time.monotonic() < end and not stop.is_set():
             now = cdp.load_state()
             if now and before and not moved and change(before, fields=fields):
@@ -4201,10 +4201,11 @@ def run_live_cdp_goal(
             if at is not None and y != at:  # a jump to another part of the page glides there
                 end = min(latest, max(end, time.monotonic() + 0.3))
             still = still + 1 if now and now == last and y == at and not now[1] and not (blank and (now[0] == "about:blank" or not now[2])) else 0
-            if moved and still >= (1 if brief else 2):
+            same_page = bool(before and now and now[0] == before["sig"][0])
+            if moved and still >= (1 if (brief or same_page) else 2):
                 return
             last, at = now, y
-            stop.wait(0.02 if brief else 0.03)
+            stop.wait(0.02)
 
     def pace(since: float) -> None:
         while step_delay_fn is not None and not stop.is_set():
