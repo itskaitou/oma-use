@@ -552,6 +552,7 @@ class ToolCallsMode(unittest.TestCase):
     def setUp(self):
         L.LiveCuaVlmClient._no_tools.clear()
         L.LiveCuaVlmClient._no_history.clear()
+        L.LiveCuaVlmClient._no_reasoning_history.clear()
 
     def test_config_flag_and_env_override(self):
         with tempfile.TemporaryDirectory() as td:
@@ -641,6 +642,61 @@ class ToolCallsMode(unittest.TestCase):
         cdp.call = lambda m, p=None, timeout=0.8: {"currentIndex": 1, "entries": [{"url": "https://app.example/a"}, {"url": "https://app.example/b"}]}
         self.assertTrue(cdp.go_history(-1))
         self.assertEqual(evals, ["history.go(-1)"])
+
+    def test_reasoning_history_preserved_scrubbed_omitted_on_password_and_fallback(self):
+        seen: list[dict] = []
+        replies = iter([
+            {"content": "", "reasoning": "Check tab A before typing sk-1234567890abcdefghijklmnop",
+             "reasoning_details": [{"type": "reasoning.text", "text": "Check tab A before typing sk-1234567890abcdefghijklmnop", "index": 0}],
+             "tool_calls": [{"id": "r1", "type": "function", "function": {"name": "click", "arguments": '{"x":150,"y":500}'}}]},
+            {"content": "", "reasoning": "Typing password hunter22 into box",
+             "reasoning_details": [{"type": "reasoning.text", "text": "Typing password hunter22 into box", "index": 0}],
+             "tool_calls": [{"id": "r2", "type": "function", "function": {"name": "click_type", "arguments": '{"x":500,"y":500,"text":"hunter22"}'}}]},
+            {"content": "", "reasoning": "All done now.", "tool_calls": [{"id": "r3", "type": "function", "function": {"name": "done", "arguments": '{"summary":"ok"}'}}]},
+        ])
+        vlm = L.LiveCuaVlmClient("http://fake-r", "m", compact=True, stream=False, tool_calls=True)
+        def _fake_post(body):
+            if body["messages"][0]["role"] != "system":
+                return {"choices": [{"message": {"content": '{"asked":"none","missing":"none"}'}}]}, 1.0
+            seen.append(json.loads(json.dumps(body)))
+            return {"choices": [{"message": next(replies), "finish_reason": "tool_calls"}]}, 1.0
+        vlm._post_chat = _fake_post
+        cdp = FakeCdp()
+        cdp.action_target = lambda x=None, y=None, el_id=None: {"name": f"Field {x}", "role": "password" if (x is not None and x > 300) else "input"}
+        cfg = VLMConfig(live_compact_actions=True, live_tool_calls=True, live_stream_actions=False, live_history=True, live_max_tokens=1024)
+        with mock.patch.multiple(L, EFFECT_S=0.01, LINK_WAIT_S=0.01, SLOW_EFFECT_S=0.01):
+            res = L.run_live_cdp_goal("sign in", {"ws_url": "ws://x", "url": cdp.url, "title": "t"},
+                                    cdp_client=cdp, vlm_client=vlm, vlm_config=cfg, isolated=True, max_steps=5, allow_categories=["auth"])
+        self.assertTrue(res["ok"], res)
+        # Turn 2 preserves scrubbed reasoning from Turn 1
+        asst1 = seen[1]["messages"][2]
+        self.assertIn("Check tab A", asst1["reasoning"])
+        self.assertNotIn("sk-1234567890abcdefghijklmnop", json.dumps(asst1))
+        self.assertEqual(asst1["reasoning_details"][0]["type"], "reasoning.text")
+        # Turn 3 completely omits reasoning from Turn 2 (password turn)
+        asst2 = seen[2]["messages"][5]
+        self.assertNotIn("reasoning", asst2)
+        self.assertNotIn("reasoning_details", asst2)
+        self.assertNotIn("hunter22", json.dumps(seen[2]["messages"]))
+
+        # HTTP 400 rejection of reasoning_details falls back cleanly while keeping history
+        seen_fb: list[dict] = []
+        def _reject_r(body):
+            seen_fb.append(json.loads(json.dumps(body)))
+            if any("reasoning_details" in m for m in body["messages"]):
+                raise RuntimeError("HTTP 400: unsupported reasoning_details")
+            return {"choices": [{"message": {"content": "", "tool_calls": [{"id": "c9", "type": "function", "function": {"name": "click", "arguments": '{"x":200,"y":200}'}}]}, "finish_reason": "tool_calls"}]}, 1.0
+        vlm2 = L.LiveCuaVlmClient("http://fake-no-r", "m", compact=True, stream=False, tool_calls=True)
+        vlm2._post_chat = _reject_r
+        hist = [
+            {"role": "user", "content": [{"type": "text", "text": "Earlier turn 1"}]},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "c0", "type": "function", "function": {"name": "click", "arguments": '{"x":100,"y":100}'}}], "reasoning_details": [{"type": "reasoning.text", "text": "x"}]},
+            {"role": "tool", "tool_call_id": "c0", "content": "ok"},
+        ]
+        act = vlm2.next_action("Goal", b"IMG", 1000, 1000, history=hist)
+        self.assertEqual(act["action"], "click")
+        self.assertIn(("http://fake-no-r", "m"), L.LiveCuaVlmClient._no_reasoning_history)
+        self.assertEqual(len(seen_fb[-1]["messages"]), 5)  # history kept, only reasoning_details stripped
 
     def test_sse_tool_call_deltas_and_chained_calls(self):
         acc: dict = {}

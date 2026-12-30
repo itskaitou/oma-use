@@ -311,6 +311,59 @@ def _sanitize_tool_calls(tool_calls: list[dict[str, Any]] | None, hide_typed: bo
         out.append({"id": str(tc.get("id") or "call_0"), "type": "function", "function": {"name": name, "arguments": clean_args_str}})
     return out
 
+
+def _merge_reasoning_deltas(acc: dict[int, dict[str, Any]], deltas: Any) -> None:
+    """Assemble OpenAI/OpenRouter SSE delta.reasoning_details chunks by index."""
+    if not isinstance(deltas, list):
+        return
+    for pos, d in enumerate(deltas):
+        if not isinstance(d, dict):
+            continue
+        idx = int(d.get("index", pos))
+        slot = acc.setdefault(idx, {"type": str(d.get("type") or "reasoning.text"), "index": idx})
+        for k in ("type", "format", "id", "signature", "data"):
+            if d.get(k) is not None:
+                slot[k] = d[k]
+        for k in ("text", "summary"):
+            if isinstance(d.get(k), str):
+                slot[k] = str(slot.get(k) or "") + d[k]
+
+
+def _extract_reasoning_payload(msg: dict[str, Any]) -> dict[str, Any]:
+    """Capture whichever reasoning field(s) a provider returned on a message."""
+    out: dict[str, Any] = {}
+    for k in ("reasoning", "reasoning_content"):
+        if isinstance(msg.get(k), str) and msg[k].strip():
+            out[k] = msg[k]
+    if isinstance(msg.get("reasoning_details"), list) and msg["reasoning_details"]:
+        out["reasoning_details"] = [dict(x) for x in msg["reasoning_details"] if isinstance(x, dict)]
+    return out
+
+
+def _sanitize_reasoning(payload: dict[str, Any] | None, hide_typed: bool = False) -> dict[str, Any]:
+    """Scrub secrets from provider reasoning fields; drop completely on password/secret turns."""
+    if not payload or hide_typed:
+        return {}
+    out: dict[str, Any] = {}
+    for k in ("reasoning", "reasoning_content"):
+        if isinstance(payload.get(k), str) and payload[k].strip():
+            cleaned = scrub_secrets(payload[k])[:REASONING_MAX]
+            if cleaned:
+                out[k] = cleaned
+    if isinstance(payload.get("reasoning_details"), list):
+        details: list[dict[str, Any]] = []
+        for item in payload["reasoning_details"]:
+            if not isinstance(item, dict):
+                continue
+            d = dict(item)
+            for tk in ("text", "summary"):
+                if isinstance(d.get(tk), str):
+                    d[tk] = scrub_secrets(d[tk])[:REASONING_MAX]
+            details.append(d)
+        if details:
+            out["reasoning_details"] = details
+    return out
+
 # For one turn of a counted step without a picture. The picture follows when the answer is need_vision, or not an action on the control it names
 _TEXT_ONLY_PROMPT = """You carry out one step of the user's goal in a live browser tab without seeing it; when the goal asks for several, do only the next one. You get its text, the controls in view (UI, with their x,y) and those further down (Offscreen). Reply with ONLY one JSON object.
 When the goal means exactly one listed control, give that control's name exactly as listed before anything else about it, and last in at most 6 words how it fits the goal:
@@ -361,6 +414,8 @@ SCROLLS_REFUSED_END = 3  # and after this many more tries only something else th
 STUCK = "Scrolled this page without finding it, so I stopped"
 HISTORY_TURNS = 40  # earlier turns sent along as collapsed text history (only the latest HISTORY_IMAGES keep pictures)
 HISTORY_IMAGES = 2  # and of those, the latest that keep their picture; a zoom in this turn takes the place of one
+HISTORY_REASONING_TURNS = 12  # latest turns that preserve sanitized provider reasoning fields across multi-turn tool calls
+REASONING_MAX = 1600  # max characters of reasoning text kept per turn in history
 LOOP_TEMPERATURE = 0.6  # for a turn after the run was told that it repeats itself: at 0 it would think the same again
 MOVES_KEPT = 40  # latest actions looked through for repeating sequences (up to two 15-step cycles with looks in between)
 NEW_TAB_S = 4.0  # for a tab our own click opened to show its page
@@ -993,6 +1048,7 @@ class LiveCuaVlmClient:
     _no_effort: set[tuple[str, str]] = set()  # servers and models that refused reasoning_effort
     _no_reasoning_off: set[tuple[str, str]] = set()  # servers and models that refused reasoning={"enabled": False}
     _no_history: set[tuple[str, str]] = set()  # servers and models that refused earlier turns, for example more than one picture
+    _no_reasoning_history: set[tuple[str, str]] = set()  # servers and models that refused reasoning fields in history
     _no_tools: set[tuple[str, str]] = set()  # servers and models that refused OpenAI tools=[...]
     last_reply = ""  # what next_action() read its action from, as the model wrote it: may hold a typed password, so never log it
 
@@ -1013,7 +1069,9 @@ class LiveCuaVlmClient:
         self.tool_calls = bool(tool_calls)
         self.stream = bool(stream)
         self._reply_tool_calls: list[dict[str, Any]] = []
+        self._reply_reasoning: dict[str, Any] = {}
         self.last_tool_calls: list[dict[str, Any]] = []
+        self.last_reasoning: dict[str, Any] = {}
         self._conn: http.client.HTTPConnection | None = None
         self._first, self._fallback = endpoint.Server(self.base_url, self.model, self.api_key), fallback
         self._replying = False  # a reply has begun, and part of it may have been acted on
@@ -1127,6 +1185,7 @@ class LiveCuaVlmClient:
     def _post_chat_stream(self, body: dict[str, Any], on_delta: Callable[[str], None] | None = None) -> tuple[str, str, float, float]:
         """POST /v1/chat/completions with SSE streaming. Returns (content, finish_reason, total_ms, ttft_ms)."""
         self._reply_tool_calls = []
+        self._reply_reasoning = {}
         scheme, host, port, path = self._parse_url(self.base_url)
         payload = json.dumps({**body, "stream": True}, separators=(",", ":")).encode("utf-8")
         headers = {"Content-Type": "application/json", "Accept": "text/event-stream", "Connection": "keep-alive"}
@@ -1154,6 +1213,7 @@ class LiveCuaVlmClient:
                     choice = (raw.get("choices") or [{}])[0]
                     msg = choice.get("message") or {}
                     self._reply_tool_calls = _finalize_tool_calls(msg.get("tool_calls"))
+                    self._reply_reasoning = _extract_reasoning_payload(msg)
                     content = str(msg.get("content") or "")
                     ms = round((time.monotonic() - t0) * 1000.0, 2)
                     if content and on_delta is not None:
@@ -1161,6 +1221,9 @@ class LiveCuaVlmClient:
                     return content, str(choice.get("finish_reason") or ""), ms, ms
                 parts: list[str] = []
                 tc_acc: dict[int, dict[str, Any]] = {}
+                r_parts: list[str] = []
+                rc_parts: list[str] = []
+                rd_acc: dict[int, dict[str, Any]] = {}
                 finish = ""
                 ttft_ms = 0.0
                 while True:
@@ -1185,6 +1248,12 @@ class LiveCuaVlmClient:
                     if choice.get("finish_reason"):
                         finish = str(choice["finish_reason"])
                     delta = choice.get("delta") or {}
+                    if isinstance(delta.get("reasoning"), str) and delta["reasoning"]:
+                        r_parts.append(delta["reasoning"])
+                    if isinstance(delta.get("reasoning_content"), str) and delta["reasoning_content"]:
+                        rc_parts.append(delta["reasoning_content"])
+                    if delta.get("reasoning_details"):
+                        _merge_reasoning_deltas(rd_acc, delta["reasoning_details"])
                     if delta.get("tool_calls"):
                         if not ttft_ms:
                             ttft_ms = round((time.monotonic() - t0) * 1000.0, 2)
@@ -1198,6 +1267,14 @@ class LiveCuaVlmClient:
                             on_delta(tok)
                 total_ms = round((time.monotonic() - t0) * 1000.0, 2)
                 self._reply_tool_calls = _finalize_tool_calls(tc_acc)
+                r_pay: dict[str, Any] = {}
+                if r_parts:
+                    r_pay["reasoning"] = "".join(r_parts)
+                if rc_parts:
+                    r_pay["reasoning_content"] = "".join(rc_parts)
+                if rd_acc:
+                    r_pay["reasoning_details"] = [rd_acc[k] for k in sorted(rd_acc)]
+                self._reply_reasoning = r_pay
                 self._finish_stream(conn, resp)
                 return "".join(parts), finish, total_ms, ttft_ms or total_ms
             except Exception as exc:
@@ -1238,6 +1315,7 @@ class LiveCuaVlmClient:
         choice = (raw.get("choices") or [{}])[0]
         msg = choice.get("message") or {}
         self._reply_tool_calls = _finalize_tool_calls(msg.get("tool_calls"))
+        self._reply_reasoning = _extract_reasoning_payload(msg)
         content = str(msg.get("content") or "").strip()
         return re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip(), str(choice.get("finish_reason") or ""), ms
 
@@ -1292,7 +1370,9 @@ class LiveCuaVlmClient:
         history: messages of earlier turns, put before this one and never changed. A server that refuses them is asked without from then on."""
         self.last_reply = ""
         self.last_tool_calls = []
+        self.last_reasoning = {}
         self._reply_tool_calls = []
+        self._reply_reasoning = {}
         if (self.base_url, self.model) in self._no_history:
             history = None
         use_tools = bool(self.tool_calls and image_bytes and (self.base_url, self.model) not in self._no_tools)
@@ -1345,30 +1425,41 @@ class LiveCuaVlmClient:
         except RuntimeError as exc:
             if not re.match(r"HTTP 4(00|13|22)\b", str(exc)):
                 raise
-            if history:
-                messages = [messages[0], messages[-1]]
+            has_hist_r = bool(history and any(k in m for m in history for k in ("reasoning", "reasoning_content", "reasoning_details")))
+            if has_hist_r:
+                messages = [messages[0], *[{k: v for k, v in m.items() if k not in ("reasoning", "reasoning_content", "reasoning_details")} for m in history], messages[-1]]
                 try:
                     content, ended, ms, ttft_ms = _first_reply(use_tools)
-                    self._no_history.add((self.base_url, self.model))
-                    _append_live_log(f"VLM_NO_HISTORY {str(exc)[:80]}")
-                except RuntimeError as exc2:
-                    if not use_tools or not re.match(r"HTTP 4(00|13|22)\b", str(exc2)):
-                        raise
+                    self._no_reasoning_history.add((self.base_url, self.model))
+                    _append_live_log(f"VLM_NO_REASONING_HISTORY {str(exc)[:80]}")
+                except RuntimeError as exc_r:
+                    exc = exc_r
+                    has_hist_r = False
+            if not has_hist_r:
+                if history:
+                    messages = [messages[0], messages[-1]]
+                    try:
+                        content, ended, ms, ttft_ms = _first_reply(use_tools)
+                        self._no_history.add((self.base_url, self.model))
+                        _append_live_log(f"VLM_NO_HISTORY {str(exc)[:80]}")
+                    except RuntimeError as exc2:
+                        if not use_tools or not re.match(r"HTTP 4(00|13|22)\b", str(exc2)):
+                            raise
+                        use_tools = False
+                        self._no_tools.add((self.base_url, self.model))
+                        messages[0] = {"role": "system", "content": self.compact_system_prompt if self.compact else self.system_prompt}
+                        reader = CompactStreamReader() if (self.compact and (self.stream or on_text_chunk is not None)) else None
+                        content, ended, ms, ttft_ms = _first_reply(False)
+                        _append_live_log(f"VLM_NO_TOOLS {str(exc2)[:80]}")
+                elif use_tools:
                     use_tools = False
                     self._no_tools.add((self.base_url, self.model))
                     messages[0] = {"role": "system", "content": self.compact_system_prompt if self.compact else self.system_prompt}
                     reader = CompactStreamReader() if (self.compact and (self.stream or on_text_chunk is not None)) else None
                     content, ended, ms, ttft_ms = _first_reply(False)
-                    _append_live_log(f"VLM_NO_TOOLS {str(exc2)[:80]}")
-            elif use_tools:
-                use_tools = False
-                self._no_tools.add((self.base_url, self.model))
-                messages[0] = {"role": "system", "content": self.compact_system_prompt if self.compact else self.system_prompt}
-                reader = CompactStreamReader() if (self.compact and (self.stream or on_text_chunk is not None)) else None
-                content, ended, ms, ttft_ms = _first_reply(False)
-                _append_live_log(f"VLM_NO_TOOLS {str(exc)[:80]}")
-            else:
-                raise
+                    _append_live_log(f"VLM_NO_TOOLS {str(exc)[:80]}")
+                else:
+                    raise
         self.last_reply = content
         truncated = ended == "length"
         parsed: dict[str, Any] | None = None
@@ -1448,6 +1539,7 @@ class LiveCuaVlmClient:
         if not parsed:
             raise NoAction(f"LiveCuaVLM returned non-JSON: {_loggable_reply(content)[:180]!r}")  # this gets logged too
         self.last_tool_calls = used_tool_calls
+        self.last_reasoning = dict(self._reply_reasoning)
         if saved_note:
             note = str(parsed.get("note") or "").strip()
             parsed["note"] = note if saved_note in note else saved_note if note in saved_note else f"{saved_note}; {note}"
@@ -1460,6 +1552,8 @@ class LiveCuaVlmClient:
         out = {**_rescale_norm_action(parsed, scr_w, scr_h), "_vlm_ms": ms, "_ttft_ms": ttft_ms, "_model": self.model, "_raw_vlm": raw_log}
         if used_tool_calls:
             out["_tool_calls"] = used_tool_calls
+        if self.last_reasoning:
+            out["_reasoning"] = self.last_reasoning
         if stream_state["chars"] or stream_state["clicked"]:
             out["_streamed_chars"] = stream_state["chars"]
             out["_streamed_clicked"] = stream_state["clicked"]
@@ -3700,24 +3794,26 @@ def _live_prompt(goal: str, step: int, max_steps: int, page: dict[str, Any], ste
     return "\n".join(lines)
 
 
-def _history_messages(turns: list[dict[str, Any]], images: int = HISTORY_IMAGES) -> list[dict[str, Any]]:
+def _history_messages(turns: list[dict[str, Any]], images: int = HISTORY_IMAGES, include_reasoning: bool = True) -> list[dict[str, Any]]:
     """Earlier turns as user and assistant messages (plus tool results when tool_calls were used): what each was about and led to in one line, and for the latest ones the picture too.
-    turns: step, url, h1, image, reply (already without secrets), optional tool_calls (already scrubbed), and entry, the line in steps whose outcome may still be added to."""
+    turns: step, url, h1, image, reply (already without secrets), optional tool_calls/reasoning (already scrubbed), and entry, the line in steps whose outcome may still be added to."""
     out: list[dict[str, Any]] = []
     for nth, t in enumerate(turns[-HISTORY_TURNS:], max(0, len(turns) - HISTORY_TURNS)):
         keep_img = bool(t["image"] and nth >= len(turns) - images)
+        keep_r = bool(include_reasoning and t.get("reasoning") and nth >= len(turns) - HISTORY_REASONING_TURNS)
         url_s, h1_s, outcome_s = scrub_secrets(t["url"])[:200], scrub_secrets(t["h1"])[:80], scrub_secrets(t["entry"][1])[:300]
         tcs = t.get("tool_calls") or []
+        r_fields = t["reasoning"] if keep_r else {}
         if tcs:
             said = f"Earlier turn {t['step']}: " + " | ".join([url_s, h1_s])
             out.append({"role": "user", "content": [{"type": "text", "text": said}, *([_picture(t["image"])] if keep_img else [])]})
-            out.append({"role": "assistant", "content": t.get("reply_text") or "", "tool_calls": tcs})
+            out.append({"role": "assistant", "content": t.get("reply_text") or "", "tool_calls": tcs, **r_fields})
             for idx, tc in enumerate(tcs):
                 out.append({"role": "tool", "tool_call_id": tc["id"], "content": outcome_s if idx == 0 else "chained in same turn (see first tool outcome)"})
         else:
             said = f"Earlier turn {t['step']}: " + " | ".join([url_s, h1_s, f"outcome: {outcome_s}"])
             out += [{"role": "user", "content": [{"type": "text", "text": said}, *([_picture(t["image"])] if keep_img else [])]},
-                    {"role": "assistant", "content": t["reply"]}]
+                    {"role": "assistant", "content": t["reply"], **r_fields}]
     return out
 
 
@@ -4954,7 +5050,7 @@ def run_live_cdp_goal(
                         text_only, blind_ms = False, float(a.get("_vlm_ms") or 0)
                         stream_kw: dict[str, Any] = dict(warmth)
                         if remembers and turns:
-                            stream_kw["history"] = _history_messages(turns, HISTORY_IMAGES - len(more))
+                            stream_kw["history"] = _history_messages(turns, HISTORY_IMAGES - len(more), include_reasoning=(vlm.base_url, vlm.model) not in vlm._no_reasoning_history)
                         if real_vlm and mark is not None:
                             stream_kw["chain"] = True
                         if real_vlm and vlm.compact and not getattr(vlm, "tool_calls", False) and vlm.stream and show_fn is None and second_fn is None and mode() != "read_only" and not page.get("pwRects"):
@@ -5032,6 +5128,7 @@ def run_live_cdp_goal(
                 todo = [a]  # what this reply asks for, one after another
                 chained = a.pop("_batch", None)
                 turn_tool_calls = a.pop("_tool_calls", None)
+                turn_reasoning = a.pop("_reasoning", None)
                 turn_prose = str(getattr(vlm, "last_reply", "") or "") if turn_tool_calls else ""
                 if chained and may_chain and mark is not None and not by_text:
                     todo += [{**b, "action": "click_type" if b["action"] == "type" and b.get("x") is not None else b["action"]} for b in chained]
@@ -5328,6 +5425,9 @@ def run_live_cdp_goal(
                     if turn_tool_calls:
                         turn_rec["tool_calls"] = _sanitize_tool_calls(turn_tool_calls, hide_typed=untold > 0)
                         turn_rec["reply_text"] = "" if untold > 0 else scrub_secrets(turn_prose)[:400]
+                    safe_r = _sanitize_reasoning(turn_reasoning, hide_typed=untold > 0)
+                    if safe_r:
+                        turn_rec["reasoning"] = safe_r
                     turns.append(turn_rec)
                     del turns[:-HISTORY_TURNS]
                     for t_old in turns[:-HISTORY_IMAGES]:
