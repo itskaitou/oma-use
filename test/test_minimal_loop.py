@@ -698,6 +698,24 @@ class ToolCallsMode(unittest.TestCase):
         self.assertIn(("http://fake-no-r", "m"), L.LiveCuaVlmClient._no_reasoning_history)
         self.assertEqual(len(seen_fb[-1]["messages"]), 5)  # history kept, only reasoning_details stripped
 
+    def test_snap_to_control_fixes_coordinate_slips_without_breaking_twins(self):
+        page = {"visible": [
+            {"name": "Add Responders", "x": 1040, "y": 643},
+            {"name": "Delete", "x": 300, "y": 200},
+            {"name": "Delete", "x": 300, "y": 400},
+        ]}
+        # Unique match snaps even when y was aspect-ratio-shifted (e.g. *0.71)
+        s1 = L._snap_to_control({"action": "click", "x": 1040, "y": 456, "control": "Add Responders"}, page)
+        self.assertEqual((s1["x"], s1["y"]), (1040.0, 643.0))
+        # Prefixed tag from UI: is stripped cleanly
+        s2 = L._snap_to_control({"action": "click", "x": 10, "y": 10, "control": "[active]Add Responders"}, page)
+        self.assertEqual((s2["x"], s2["y"]), (1040.0, 643.0))
+        # Twin within 45px snaps to the right twin; distant twin does not mis-snap
+        s3 = L._snap_to_control({"action": "click", "x": 310, "y": 385, "control": "Delete"}, page)
+        self.assertEqual((s3["x"], s3["y"]), (300.0, 400.0))
+        s4 = L._snap_to_control({"action": "click", "x": 300, "y": 300, "control": "Delete"}, page)
+        self.assertEqual((s4["x"], s4["y"]), (300, 300))
+
     def test_sse_tool_call_deltas_and_chained_calls(self):
         acc: dict = {}
         L._merge_tool_call_deltas(acc, [{"index": 0, "id": "call_a", "type": "function", "function": {"name": "click_type", "arguments": '{"x":500,'}}])

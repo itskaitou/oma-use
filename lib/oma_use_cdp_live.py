@@ -139,9 +139,10 @@ def _tool_spec(name: str, description: str, properties: dict[str, Any], required
     }
 
 _LIVE_TOOL_SPECS: list[dict[str, Any]] = [
-    _tool_spec("click", "Click a visible control or point at normalized coordinates (0..1000). When a control is listed in UI:, copy its exact (x, y) directly — UI coordinates are already 0..1000, not pixels.", {
+    _tool_spec("click", "Click a visible control or point at normalized coordinates (0..1000). When clicking a control listed in UI:, pass its exact label in `control` as well as its (x, y) from UI: (already 0..1000, not pixels).", {
         "x": {"type": "integer", "description": "Normalized X coordinate (0..1000). Copy from UI: when listed."},
         "y": {"type": "integer", "description": "Normalized Y coordinate (0..1000). Copy from UI: when listed; do not scale to image height."},
+        "control": {"type": "string", "description": "Exact label of the UI: control to click (optional; prevents coordinate slips)."},
     }, ["x", "y"]),
     _tool_spec("scroll_click", "Scroll to and click a control listed under Offscreen by its numeric ID.", {
         "id": {"type": "integer", "description": "Numeric ID from Offscreen: [ID]."},
@@ -150,6 +151,7 @@ _LIVE_TOOL_SPECS: list[dict[str, Any]] = [
         "x": {"type": "integer", "description": "Normalized X coordinate (0..1000)."},
         "y": {"type": "integer", "description": "Normalized Y coordinate (0..1000)."},
         "text": {"type": "string", "description": "Text to type into the field."},
+        "control": {"type": "string", "description": "Exact label of the UI: input field (optional; prevents coordinate slips)."},
         "submit": {"type": "boolean", "description": "Press Return after typing (only for standalone search boxes)."},
         "clear": {"type": "boolean", "description": "Clear existing text first (default true)."},
     }, ["x", "y", "text"]),
@@ -3794,6 +3796,30 @@ def _live_prompt(goal: str, step: int, max_steps: int, page: dict[str, Any], ste
     return "\n".join(lines)
 
 
+def _snap_to_control(a: dict[str, Any], page: dict[str, Any]) -> dict[str, Any]:
+    """When a click/click_type names a listed UI control, snap to its exact viewport center (unique match, or twin within 45 px)."""
+    raw = str(a.get("control") or "").strip()
+    if not raw:
+        return a
+    want = re.sub(r"^(?:\[[^\]]+\])+", "", raw).strip().casefold()
+    if not want:
+        return a
+    hits = [
+        it for it in (page.get("visible") or [])
+        if str(it.get("name") or "").strip().casefold() == want and it.get("x") is not None and it.get("y") is not None
+    ]
+    if len(hits) == 1:
+        out = {**a, "x": float(hits[0]["x"]), "y": float(hits[0]["y"])}
+        out.pop("_bad_xy", None)
+        return out
+    if len(hits) > 1 and a.get("x") is not None and a.get("y") is not None and not a.get("_bad_xy"):
+        ax, ay = float(a["x"]), float(a["y"])
+        best = min(hits, key=lambda it: ((float(it["x"]) - ax) ** 2 + (float(it["y"]) - ay) ** 2) ** 0.5)
+        if ((float(best["x"]) - ax) ** 2 + (float(best["y"]) - ay) ** 2) ** 0.5 <= 45.0:
+            return {**a, "x": float(best["x"]), "y": float(best["y"])}
+    return a
+
+
 def _history_messages(turns: list[dict[str, Any]], images: int = HISTORY_IMAGES, include_reasoning: bool = True) -> list[dict[str, Any]]:
     """Earlier turns as user and assistant messages (plus tool results when tool_calls were used): what each was about and led to in one line, and for the latest ones the picture too.
     turns: step, url, h1, image, reply (already without secrets), optional tool_calls/reasoning (already scrubbed), and entry, the line in steps whose outcome may still be added to."""
@@ -5144,6 +5170,8 @@ def run_live_cdp_goal(
                 for nth, a in enumerate(todo, 1):
                     a = {**a, "action": str(a.get("action") or "").strip().lower()}
                     kind = a["action"] = "click_type" if a["action"] == "type" and a.get("x") is not None else a["action"]
+                    if nth == 1 and not by_text and kind in ("click", "click_type") and a.get("control"):
+                        a = _snap_to_control(a, page)
                     if stream_press and nth == 1 and kind == "click_type" and (a.get("x"), a.get("y")) == stream_press:
                         a["_click_sent"] = True
                     why = str(a.get("why") or by_text and a.get("control") or "")[:90]
