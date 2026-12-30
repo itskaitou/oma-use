@@ -2,6 +2,18 @@
 
 All notable updates to `oma-use` are documented here so users and contributors can see what changed and why.
 
+## v0.6.6 (2026-12-30)
+
+### Multi-Turn Reasoning Continuity, Control Snapping & Faster SPA Settle
+- **Sanitized multi-turn provider reasoning continuity:** Captures and echoes sanitized provider `reasoning` / `reasoning_details` / `reasoning_content` across the latest 12 tool-calling turns (capped at 1600 chars, SSE delta assembly supported, strictly omitted on password/secret turns, with automatic `HTTP 4xx` strip & fallback for providers that reject echoed reasoning fields).
+- **Optional `control` label snapping on `click` / `click_type`:** Adds an optional `control` parameter on `click` and `click_type` tools (and prompt guidance to pass the exact listed `UI:` label) so unique visible controls—or duplicate-label twins within 45 px—snap to exact element centers, preventing aspect-ratio coordinate slips.
+- **Faster same-page SPA settle polling:** Tightens post-action settle intervals (`25 ms` initial / `20 ms` poll) and settles same-URL in-page mutations at `still >= 1` (while preserving `still >= 2` + fill grace for cross-page navigations), roughly cutting per-click local overhead in half.
+- **Blank-tab `back()` guard & expanded compact `Text:`:** Prevents `back()` from stepping off an `http(s)://` SPA onto `about:blank` or `chrome://newtab/` / `edge://newtab/` history entries, and expands compact `Text:` excerpts on short non-secret pages to `1400` characters.
+
+**Full Changelog:** https://github.com/itskaitou/oma-use/compare/v0.6.5...v0.6.6
+
+---
+
 ## v0.6.5 (2026-12-30)
 
 ### Native OpenAI Tool-Calling & Live Browser Agent Reliability
