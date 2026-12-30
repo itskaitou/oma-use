@@ -2763,7 +2763,7 @@ class CdpPageClient:
           const sections = [...document.querySelectorAll('h1,h2,h3')].slice(0, 200).map((el) => ({ el, r: el.getBoundingClientRect() }))
             .filter(({ r }) => r.width > 1 && r.height > 1).map(({ el, r }) => ({ name: scrub((el.innerText || '').replace(/\s+/g, ' ').trim()).slice(0, 40).trim(), dy: Math.round(r.top) }))
             .filter(({ name }) => name);
-          const excerpt = scrub(((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').trim()).slice(0, 900);
+          const excerpt = scrub(((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').trim()).slice(0, 1400);
           const midEl = document.elementFromPoint(Math.floor(vw / 2), Math.floor(vh / 2));
           const dlgEl = midEl && midEl.closest('dialog, [role="dialog"], [role="alertdialog"], [aria-modal="true"]');
           let readonlyDialog = false;
@@ -3134,11 +3134,18 @@ class CdpPageClient:
             self.call("Page.navigate", {"url": u}, timeout=4.0)
 
     def go_history(self, step: int) -> bool:
-        """One page back (-1) or forward (1). False when there is none."""
+        """One page back (-1) or forward (1). False when there is none, or when stepping back from a real page would land on a blank/newtab entry."""
         got = self.call("Page.getNavigationHistory", {}, timeout=0.8)
         entries = got.get("entries") if isinstance(got, dict) else None
-        if entries and not 0 <= int(got.get("currentIndex") or 0) + step < len(entries):
-            return False
+        if entries:
+            cur = int(got.get("currentIndex") or 0)
+            target = cur + step
+            if not 0 <= target < len(entries):
+                return False
+            cur_url = str((entries[cur] or {}).get("url") or "").strip().lower()
+            target_url = str((entries[target] or {}).get("url") or "").strip().lower()
+            if step < 0 and cur_url.startswith(("http://", "https://")) and target_url in ("", "about:blank", "chrome://newtab/", "edge://newtab/"):
+                return False
         if self.gate is not None:
             self.gate()
         self.eval_js(f"history.go({int(step)})", timeout=0.8)
@@ -3673,8 +3680,8 @@ def _live_prompt(goal: str, step: int, max_steps: int, page: dict[str, Any], ste
     if excerpt and not has_reading:
         dom_len = int(page.get("domLen") or len(excerpt))
         secret_now = bool(page["hasSecret"]) if "hasSecret" in page else bool(page.get("pwRects") or page.get("pwThere"))
-        if dom_len <= 900 and not secret_now:
-            lines.append(f"Text: {excerpt[:900]}")
+        if dom_len <= 1400 and not secret_now:
+            lines.append(f"Text: {excerpt[:1400]}")
         elif step == 1:
             lines.append(f"Text: {excerpt[:220]}")
     if len(tabs) > 1:

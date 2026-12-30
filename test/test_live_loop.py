@@ -350,8 +350,8 @@ class Changes(unittest.TestCase):
         self.assertIn("\nTurn 2 of 5 | Today: ", L._live_prompt("g", 2, 5, {}, [], [], []))
         self.assertIn("\nTurn 12 of 250 | Elapsed: 36.4s | Today: ", L._live_prompt("g", 12, 250, {}, [], [], [], "a hint", elapsed_s=36.44))
         self.assertIn(" | Elapsed: 0.0s | ", L._live_prompt("g", 1, 5, {}, [], [], [], elapsed_s=0.0))
-        # Compact non-secret pages keep full Text: (up to 900 chars) on turn 2+, while long or password pages stay turn-1 only
-        short_page = {"excerpt": ("Status: Ready Panel B " * 35) + "BOTTOM_FEED_EVENT", "domLen": 800}
+        # Compact non-secret pages keep full Text: (up to 1400 chars) on turn 2+, while long or password pages stay turn-1 only
+        short_page = {"excerpt": ("Status: Ready Panel B " * 55) + "BOTTOM_FEED_EVENT", "domLen": 1350}
         long_page = {"excerpt": "Long article " * 40, "domLen": 3500}
         pw_page = {"excerpt": "PIN pad", "domLen": 200, "pwThere": True}
         short_prompt = L._live_prompt("g", 3, 10, short_page, [], [], [])

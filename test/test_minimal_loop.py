@@ -629,6 +629,19 @@ class ToolCallsMode(unittest.TestCase):
         self.assertIn("clicked (250,500)", tool_msg)
         self.assertNotIn("(350,400)", tool_msg)
 
+    def test_go_history_refuses_stepping_back_to_blank_tab(self):
+        cdp = L.CdpPageClient("ws://unused")
+        evals = []
+        cdp.eval_js = lambda expr, timeout=0.8: evals.append(expr)
+        # Stepping back from https://app.example to about:blank is refused
+        cdp.call = lambda m, p=None, timeout=0.8: {"currentIndex": 1, "entries": [{"url": "about:blank"}, {"url": "https://app.example/"}]}
+        self.assertFalse(cdp.go_history(-1))
+        self.assertEqual(evals, [])
+        # Stepping back from https://app.example/b to https://app.example/a succeeds
+        cdp.call = lambda m, p=None, timeout=0.8: {"currentIndex": 1, "entries": [{"url": "https://app.example/a"}, {"url": "https://app.example/b"}]}
+        self.assertTrue(cdp.go_history(-1))
+        self.assertEqual(evals, ["history.go(-1)"])
+
     def test_sse_tool_call_deltas_and_chained_calls(self):
         acc: dict = {}
         L._merge_tool_call_deltas(acc, [{"index": 0, "id": "call_a", "type": "function", "function": {"name": "click_type", "arguments": '{"x":500,'}}])
