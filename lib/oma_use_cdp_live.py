@@ -2481,13 +2481,14 @@ class CdpPageClient:
             const nonDismiss = dlgBtns.filter((t) => t && !/^(close|cancel|ok|okay|done|dismiss|back|got it|×|x|✕|✖|history|details|log|info|more info)$/.test(t));
             readonlyDialog = !hasEdit && nonDismiss.length === 0;
           }
-          const selectedRows = secretPage ? [] : [...document.querySelectorAll('tr.selected, tr.is-selected, tr[aria-selected="true"], li.selected, li.is-selected, li[aria-selected="true"], [role="row"].selected, [role="row"][aria-selected="true"], [role="option"][aria-selected="true"], [role="option"].selected')]
+          const selectedRows = secretPage ? [] : [...document.querySelectorAll('[aria-selected="true"], [data-selected="true"], .selected, .is-selected')]
             .filter((e) => {
+              if (e.matches('button, a, [role="tab"], input, option, select, textarea')) return false;
               const r = e.getBoundingClientRect();
-              return r.width >= 10 && r.height >= 10 && r.bottom > 0 && r.top < vh && getComputedStyle(e).visibility !== 'hidden';
+              return r.width >= 10 && r.height >= 10 && r.height <= 120 && r.bottom > 0 && r.top < vh && getComputedStyle(e).visibility !== 'hidden';
             })
-            .map((e) => scrub((e.innerText || e.textContent || '').replace(/\s+/g, ' ').trim()).slice(0, 100))
-            .filter((t) => t && !allSecrets.has(t))
+            .map((e) => scrub((e.innerText || e.textContent || '').replace(/\s+/g, ' ').trim()))
+            .filter((t) => t && t.length <= 120 && !allSecrets.has(t))
             .slice(0, 2);
           return {
             url: location.href,
@@ -2659,17 +2660,8 @@ class CdpPageClient:
           let box = t;
           for (let i = 0; i < 3 && box.parentElement && box.parentElement !== document.body; i++) box = box.parentElement;
           const one = (s) => String(s || '').replace(/\s+/g, ' ').trim();
-          const item = t.closest('button, a, [role="tab"], [role="option"], [role="menuitem"], [role="row"], tr, li');
-          const isSel = (n) => Boolean(n && (
-            n.getAttribute('aria-selected') === 'true'
-            || n.getAttribute('aria-pressed') === 'true'
-            || (n.getAttribute('aria-current') && n.getAttribute('aria-current') !== 'false')
-            || n.getAttribute('data-selected') === 'true'
-            || n.getAttribute('data-state') === 'active'
-            || n.getAttribute('data-state') === 'selected'
-            || (n.classList && (n.classList.contains('selected') || n.classList.contains('is-selected') || n.classList.contains('active') || n.classList.contains('is-active')))
-          ));
-          const sel = Boolean(isSel(t) || (item && (item.textContent || '').length <= 200 && isSel(item)));
+          const selHost = t.closest('[aria-selected="true"], [aria-pressed="true"], [aria-current]:not([aria-current="false"]), [data-selected="true"], [data-state="active"], [data-state="selected"], .selected, .is-selected, .active, .is-active');
+          const sel = Boolean(selHost && (selHost === t || selHost === el || ((selHost.textContent || '').length <= 200 && selHost.getBoundingClientRect().height <= 120)));
           const chkEl = el && ((el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio'))
             ? el
             : (el.tagName === 'LABEL'
@@ -3631,6 +3623,8 @@ def run_live_cdp_goal(
     readonly_triggers: dict[str, set[str]] = {}  # per-URL control names that already opened a read-only dialog in this run
     last_click_label = ""  # label of the last clicked control, to remember read-only dialog triggers
     in_readonly_dialog_by = ""  # trigger name of the read-only dialog currently open, if any
+    live_update = ""  # unsolicited non-clock page news that arrived between turns (alerts, status flips, incoming messages)
+    prev_passive: tuple[str, list[str] | None] = ("", None)  # (url, text) before a non-mutating turn, to catch news arriving during it
     fresh_news = False  # the last action was a wait, and something came: what had no effect before may have one now
     recheck: Callable[[], str] | None = None  # for a chained action: why it must not go out now, or ""; asked right before its first input
     fast_lane_steps = 0
@@ -4541,6 +4535,13 @@ def run_live_cdp_goal(
                     arrived = (here, time.monotonic())
                 seen_text, seen_fields = _quiet(cdp.page_text), fields_now()
                 seen_watch = watch() if seen_text is None and callable(getattr(cdp, "watch_state", None)) else None
+                seen_live = seen_text if seen_text is not None else (seen_watch.get("text") if isinstance(seen_watch, dict) else None)
+                if not live_update and step_count <= 0 and prev_passive[0] == here and prev_passive[1] is not None and seen_live is not None:
+                    unsol = _changed_lines(prev_passive[1], seen_live, clocks_seen)
+                    if unsol:
+                        live_update = _news([x for x in prev_passive[1] if _line_kind(x) not in clocks_seen],
+                                            [x for x in seen_live if _line_kind(x) not in clocks_seen])[:200]
+                prev_passive = ("", None)
                 if page.get("readonlyDialog"):
                     if last_click_label:
                         readonly_triggers.setdefault(here, set()).add(last_click_label.lower())
@@ -4596,6 +4597,9 @@ def run_live_cdp_goal(
                     hints.append("This is your LAST turn: output done with everything you found, and say plainly what you could not find or check.")
                 hints.append(world.hint(here, title, " ".join([str(page.get("h1") or ""), *(str(it.get("name") or "") for it in page.get("visible") or [])]),
                                         True if text_only and steps else None if diff is None else diff >= 2.0 or " changed: " in steps[-1][1]))
+                if live_update:
+                    hints.append(f"Live update on page: {live_update}")
+                    live_update = ""
                 hints.append(f"PrevResult: {steps[-1][1]}" if steps else "")
                 keep_reading()
                 if reading and not is_live():
@@ -4822,7 +4826,7 @@ def run_live_cdp_goal(
                     if on_status is not None:
                         on_status(f"{title[:32]} — {why or kind}")
                     tell(on_phase, "acting")
-                    acted_at, sent, told, new_tab = time.monotonic(), False, "", False
+                    acted_at, sent, told, new_tab, before = time.monotonic(), False, "", False, None
                     move = (kind, t["name"] or t["id"] or (int(a.get("x") or 0) // 28, int(a.get("y") or 0) // 28), a.get("text"), a.get("combo"), a.get("direction"))
                     if missed and missed["move"] == move and not stale:  # the same again would not help
                         record("not done: the same again")
@@ -4846,10 +4850,14 @@ def run_live_cdp_goal(
                         # Nothing was done between these two looks, so whatever differs moves on its own
                         # (or came late from the last action, so once is not enough to ignore it for good)
                         if nth == 1:
-                            alone = {_line_kind(x) for pair in _changed_lines(seen_text, before["text"], clocks_seen) for x in pair if x}
+                            unsol = _changed_lines(seen_text, before["text"], clocks_seen)
+                            alone = {_line_kind(x) for pair in unsol for x in pair if x}
                             alone |= {k for k, _ in _changed_fields(seen_fields, before.get("fields"), clocks_seen)}
                             clocks_seen |= alone & moved_alone
                             moved_alone = alone
+                            if step_count <= 0 and kind != "wait" and seen_text is not None and before["text"] is not None and unsol:
+                                live_update = _news([x for x in seen_text if _line_kind(x) not in clocks_seen],
+                                                    [x for x in before["text"] if _line_kind(x) not in clocks_seen])[:200]
                         ticking = clocks_seen | moved_alone
                         world.acted(kind, str(((t["els"] or [None])[-1 if kind == "scroll_click" or t["picks"] else 0] or {}).get("name") or ""))
                         try:
@@ -4899,6 +4907,10 @@ def run_live_cdp_goal(
                         if reading:
                             reading["live"] = False
                     fresh_news = bool(t.get("news"))
+                    if kind != "wait" and (kind in ("read_text", "zoom") or not changed):
+                        prev_passive = (here, (before["text"] if before is not None and before["text"] is not None else seen_live))
+                    else:
+                        prev_passive = ("", None)
                     if kind in ("click", "scroll_click") and t.get("name"):
                         last_click_label = str(t["name"])
                     elif kind != "wait":

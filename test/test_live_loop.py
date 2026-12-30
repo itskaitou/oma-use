@@ -471,6 +471,25 @@ class Waiting(H.Browser):
         self.assertIn('"Arming" became "Disarmed"', said2)
         self.assertTrue(res2["steps"][0]["result"]["changed"])
 
+    def test_unsolicited_live_update_between_turns_is_surfaced_without_clock_spam(self):
+        # While the model reads or acts, clocks/countdowns stay quiet, but a real unsolicited alert is surfaced
+        def read_quiet(_):
+            time.sleep(0.3)  # let countdown tick without real news
+            return {"action": "read_text"}
+        def read_with_alert(_):
+            self.js("s.textContent='Door opened'")
+            return {"action": "read_text"}
+        def read_with_secret(_):
+            self.js("s.textContent='API key sk-abcdefghijklmnopqrstuvwxyz123456'")
+            return {"action": "read_text"}
+        res, vlm = self.go("watch alerts", read_quiet, read_with_alert, read_with_secret, DONE, path="/countdown-pad")
+        self.assertEqual(res["status"], "done", res)
+        self.assertNotIn("Live update on page:", vlm.prompts[1])
+        self.assertIn('Live update on page: "Arming" became "Door opened"', vlm.prompts[2])
+        self.assertIn("Live update on page:", vlm.prompts[3])
+        self.assertNotIn("sk-abcdef", vlm.prompts[3])
+        self.assertIn("<secret>", vlm.prompts[3])
+
     def test_a_page_that_can_not_be_compared_is_waited_out(self):
         with mock.patch.object(L.CdpPageClient, "watch_state", side_effect=RuntimeError("no")), mock.patch.object(L.CdpPageClient, "page_text", return_value=None):
             said, _ = self.waited("s.textContent='Status: ready'", seconds=1)
