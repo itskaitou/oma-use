@@ -603,6 +603,32 @@ class ToolCallsMode(unittest.TestCase):
         self.assertNotIn("sk-1234567890abcdefghijklmnop", turn3_dump)
         self.assertNotIn("hunter22", turn3_dump)
 
+    def test_unnamed_click_reports_normalized_0_1000_coords(self):
+        seen: list[dict] = []
+        replies = iter([
+            {"content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "click", "arguments": '{"x":250,"y":500}'}}]},
+            {"content": "", "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "done", "arguments": '{"summary":"ok"}'}}]},
+        ])
+        vlm = L.LiveCuaVlmClient("http://fake-norm", "m", compact=True, stream=False, tool_calls=True)
+        def _fake_post(body):
+            if body["messages"][0]["role"] != "system":
+                return {"choices": [{"message": {"content": '{"asked":"none","missing":"none"}'}}]}, 1.0
+            seen.append(json.loads(json.dumps(body)))
+            return {"choices": [{"message": next(replies), "finish_reason": "tool_calls"}]}, 1.0
+        vlm._post_chat = _fake_post
+        cdp = FakeCdp()
+        cdp.action_target = lambda x=None, y=None, el_id=None: {"name": "", "role": ""}
+        cdp.screenshot_jpeg = lambda max_width=1024, quality=70: (b"\xff\xd8\xff\xd9", 1400, 800)
+        cfg = VLMConfig(live_compact_actions=True, live_tool_calls=True, live_stream_actions=False, live_history=True, live_max_tokens=1024)
+        with mock.patch.multiple(L, EFFECT_S=0.01, LINK_WAIT_S=0.01, SLOW_EFFECT_S=0.01):
+            res = L.run_live_cdp_goal("click blank", {"ws_url": "ws://x", "url": cdp.url, "title": "t"},
+                                    cdp_client=cdp, vlm_client=vlm, vlm_config=cfg, isolated=True, max_steps=4)
+        self.assertTrue(res["ok"], res)
+        # Tool result must report normalized (250,500), never raw viewport pixels (350,400)
+        tool_msg = seen[1]["messages"][3]["content"]
+        self.assertIn("clicked (250,500)", tool_msg)
+        self.assertNotIn("(350,400)", tool_msg)
+
     def test_sse_tool_call_deltas_and_chained_calls(self):
         acc: dict = {}
         L._merge_tool_call_deltas(acc, [{"index": 0, "id": "call_a", "type": "function", "function": {"name": "click_type", "arguments": '{"x":500,'}}])

@@ -94,7 +94,7 @@ _LIVE_CUA_SYSTEM_PROMPT = """You control one live browser tab to carry out the u
 You forget a page once you scroll or leave it; only your notes stay. So start every reply with "note": the facts now on screen that the goal asks about or sets a condition on (which item, its rating, price, time, date...), or "" if there is nothing new. Facts for the answer only, never where things are on the screen or what you will do next:
 {"note":"Oak Cabin: 4.7 stars, $120, 2 beds","action":"scroll","direction":"down","why":"look for the pool"}
 Rules:
-- x and y run from 0 to 1000 across the picture. Take them from UI when the control is listed there. ="..." after a field is all the text in it, also what the picture cuts off.
+- x and y run from 0 to 1000 across the picture. Coordinates in UI are already in that exact 0..1000 scale — pass them directly without converting. ="..." after a field is all the text in it, also what the picture cuts off.
 - Do exactly what was asked and no more. A request for one step ("next", "scroll down", "add one") is done after one step that worked.
 - Before done, check every part of the goal against your notes and what you see: each condition met, each fact read from the page itself. If the page is still loading or a part is missing, keep going.
 - What is latest, trending, on offer or available is what the page shows, never what you remember. Copy names and numbers exactly as shown, and never add a detail you did not read.
@@ -110,7 +110,7 @@ Rules:
 _TOOL_CALLS_SYSTEM_PROMPT = """You control one live browser tab to carry out the user's goal. Each turn you get the page (a picture, its controls, your last steps with what they really did, your notes) and call one of the provided browser tools.
 You forget a page once you scroll or leave it; only your notes stay. Put any new facts now on screen that the goal asks about or sets a condition on (which item, its rating, price, time, date...) into the tool's `note` argument — facts only, never where things are on screen or what you will do next.
 Rules:
-- x and y run from 0 to 1000 across the picture. Take them from UI when the control is listed there. ="..." after a field is all the text in it, also what the picture cuts off.
+- x and y run from 0 to 1000 across the picture. Coordinates in UI are already in that exact 0..1000 scale — pass them directly without converting. ="..." after a field is all the text in it, also what the picture cuts off.
 - Do exactly what was asked and no more. A request for one step ("next", "scroll down", "add one") is done after one step that worked.
 - Before calling done, check every part of the goal against your notes and what you see: each condition met, each fact read from the page itself. If the page is still loading or a part is missing, keep going.
 - What is latest, trending, on offer or available is what the page shows, never what you remember. Copy names and numbers exactly as shown, and never add a detail you did not read.
@@ -4612,15 +4612,16 @@ def run_live_cdp_goal(
                 t["pressed"] = True
                 cdp.dispatch_click(x, y)
                 did("scroll_click" if kind == "scroll_click" else "click", t["name"], x, y)
+            norm_pt = f"({round(x * 1000 / max(1, vw))},{round(y * 1000 / max(1, vh))})"
             if kind != "click_type":
-                return ("scroll_" if kind == "scroll_click" else "") + f"clicked {t['name'] or f'({int(x)},{int(y)})'}", True
+                return ("scroll_" if kind == "scroll_click" else "") + f"clicked {t['name'] or norm_pt}", True
             for _ in range(8):  # a search button may open its field first
                 stop.wait(0.06)
                 go_on()
                 if cdp.takes_text():
                     break
             else:
-                return f"clicked {t['name'] or f'({int(x)},{int(y)})'}, but there is no text field there, so nothing was typed", True
+                return f"clicked {t['name'] or norm_pt}, but there is no text field there, so nothing was typed", True
         if kind in ("click_type", "type") and not streamed_chars and (field := temporal_at()):
             return fill_temporal(field, a, kind, t, shown)
         if kind in ("click_type", "type"):
