@@ -350,6 +350,13 @@ class Changes(unittest.TestCase):
         self.assertIn("\nTurn 2 of 5 | Today: ", L._live_prompt("g", 2, 5, {}, [], [], []))
         self.assertIn("\nTurn 12 of 250 | Elapsed: 36.4s | Today: ", L._live_prompt("g", 12, 250, {}, [], [], [], "a hint", elapsed_s=36.44))
         self.assertIn(" | Elapsed: 0.0s | ", L._live_prompt("g", 1, 5, {}, [], [], [], elapsed_s=0.0))
+        # Compact non-secret pages keep Text: visible on turn 2+, while long or password pages stay turn-1 only
+        short_page = {"excerpt": "Status: Ready Panel B " * 15, "domLen": 400}
+        long_page = {"excerpt": "Long article " * 40, "domLen": 3500}
+        pw_page = {"excerpt": "PIN pad", "domLen": 200, "pwThere": True}
+        self.assertIn("\nText: Status: Ready Panel B", L._live_prompt("g", 3, 10, short_page, [], [], []))
+        self.assertNotIn("\nText: ", L._live_prompt("g", 3, 10, long_page, [], [], []))
+        self.assertNotIn("\nText: ", L._live_prompt("g", 3, 10, pw_page, [], [], []))
 
     def test_secrets_are_not_told(self):
         for lines in (["Your password is hunter2"], ["x" * 50 + " sk-abcdefghijklmnop1234"], ["API key", "Zk81"]):

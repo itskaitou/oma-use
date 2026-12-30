@@ -2468,7 +2468,7 @@ class CdpPageClient:
           const sections = [...document.querySelectorAll('h1,h2,h3')].slice(0, 200).map((el) => ({ el, r: el.getBoundingClientRect() }))
             .filter(({ r }) => r.width > 1 && r.height > 1).map(({ el, r }) => ({ name: scrub((el.innerText || '').replace(/\s+/g, ' ').trim()).slice(0, 40).trim(), dy: Math.round(r.top) }))
             .filter(({ name }) => name);
-          const excerpt = scrub(((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').trim()).slice(0, 260);
+          const excerpt = scrub(((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').trim()).slice(0, 650);
           const midEl = document.elementFromPoint(Math.floor(vw / 2), Math.floor(vh / 2));
           const dlgEl = midEl && midEl.closest('dialog, [role="dialog"], [role="alertdialog"], [aria-modal="true"]');
           let readonlyDialog = false;
@@ -3339,7 +3339,7 @@ class _End(Exception):
 
 
 def _live_prompt(goal: str, step: int, max_steps: int, page: dict[str, Any], steps: list[list[str]], notes: list[str], tabs: list[dict[str, Any]], *hints: str,
-                 elapsed_s: float | None = None, readonly_controls: set[str] | None = None) -> str:
+                 elapsed_s: float | None = None, readonly_controls: set[str] | None = None, has_reading: bool = False) -> str:
     vw, vh = max(1, int(page.get("vw") or 1)), max(1, int(page.get("vh") or 1))
     mark = {"input": "[in]", "password": "[pw]", "chk_on": "[chk:on]", "chk_off": "[chk:off]"}
     ro_set = readonly_controls or set()
@@ -3370,8 +3370,13 @@ def _live_prompt(goal: str, step: int, max_steps: int, page: dict[str, Any], ste
         lines.append("Dialog in front is read-only (no inputs or edit controls here — close it to make changes elsewhere).")
     if page.get("selectedRows"):
         lines.append("Selected: " + " | ".join(str(s) for s in page["selectedRows"][:2]))
-    if step == 1 and page.get("excerpt"):
-        lines.append(f"Text: {str(page['excerpt'])[:220]}")
+    excerpt = str(page.get("excerpt") or "")
+    if excerpt and not has_reading:
+        dom_len = int(page.get("domLen") or len(excerpt))
+        if dom_len <= 900 and not page.get("pwRects") and not page.get("pwThere"):
+            lines.append(f"Text: {excerpt[:650]}")
+        elif step == 1:
+            lines.append(f"Text: {excerpt[:220]}")
     if len(tabs) > 1:
         lines.append("Tabs: " + " | ".join(f"[{i}]{str(t.get('title') or '')[:32]} ({urllib.parse.urlparse(str(t.get('url') or '')).netloc})" for i, t in enumerate(tabs[:8])))
     lines.append("Your last steps:\n" + "\n".join(map(": ".join, steps[-STEPS_SHOWN:])) if steps else "Your last steps: none yet")
@@ -4610,7 +4615,8 @@ def run_live_cdp_goal(
                 tell(getattr(vlm, "see", None), page)
                 more = {"zoom_bytes": zoomed[1]} if fresh.startswith("The second picture") else {}
                 fresh = ""
-                prompt = _live_prompt(goal, step, max_steps, page, steps, notes, tabs, *hints, elapsed_s=time.monotonic() - t_start, readonly_controls=readonly_triggers.get(here))
+                prompt = _live_prompt(goal, step, max_steps, page, steps, notes, tabs, *hints, elapsed_s=time.monotonic() - t_start,
+                                      readonly_controls=readonly_triggers.get(here), has_reading=bool(reading and is_live()))
                 stream_before: dict[str, Any] | None = None  # the page before typing that began while the model was still answering
                 stream_press: tuple[float, float] | None = None  # where it was clicked meanwhile, whether or not a text field took the focus
                 base_temp = max(0.0, min(1.5, float(getattr(cfg, "live_temperature", 0.0) or 0.0)))
