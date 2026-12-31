@@ -47,6 +47,17 @@ for candidate in \
   fi
 done
 
+KEYS_HELPER=""
+for candidate in \
+  "$OMA_USE_BIN_DIR/../lib/oma-use-bg-keys.py" \
+  "$OMA_USE_BIN_DIR/../lib/oma-use/oma-use-bg-keys.py" \
+  "${XDG_DATA_HOME:-$HOME/.local/share}/oma-use/oma-use-bg-keys.py"; do
+  if [[ -r $candidate ]]; then
+    KEYS_HELPER="$candidate"
+    break
+  fi
+done
+
 # Optional --session <name> / -S <name> (anywhere before `--`) or OMA_USE_BG_SESSION
 BG_SESSION="${OMA_USE_BG_SESSION:-default}"
 _bg_args=()
@@ -1531,6 +1542,16 @@ cmd_drag() {
   bg_pointer drag "$x1" "$y1" "$x2" "$y2" --width "$w" --height "$h" --steps "$steps" --button "$button"
 }
 
+# Wine, Proton and some other X11 apps do not follow the key table wtype makes up. For a focused X11 window, send
+# real US key positions instead. Fails without sending anything when that is not possible; the caller uses wtype then.
+bg_x11_keys() {
+  [[ -n $KEYS_HELPER ]] || return 1
+  SWAYSOCK="$BG_SWAYSOCK" swaymsg -r -t get_tree | jq -e 'any(recurse(.nodes[]?, .floating_nodes[]?); .focused and .window != null)' >/dev/null || return 1
+  local rc=0
+  XDG_RUNTIME_DIR="$BG_RT_DIR" WAYLAND_DISPLAY="$BG_WAYLAND_DISPLAY" python3 "$KEYS_HELPER" "$@" || rc=$?
+  (( rc == 0 )) || { (( rc == 3 )) && return 1; exit "$rc"; }
+}
+
 cmd_type() {
   load_bg_env
   local ref="" name="" role="" win_q="" clear_field=false press_enter=false
@@ -1569,7 +1590,8 @@ cmd_type() {
     cmd_key "ctrl+a" "BackSpace"
     sleep 0.04
   fi
-  XDG_RUNTIME_DIR="$BG_RT_DIR" WAYLAND_DISPLAY="$BG_WAYLAND_DISPLAY" wtype -s 40 -d 4 -- "${text_parts[*]}"
+  bg_x11_keys type "${text_parts[*]}" ||
+    XDG_RUNTIME_DIR="$BG_RT_DIR" WAYLAND_DISPLAY="$BG_WAYLAND_DISPLAY" wtype -s 40 -d 4 -- "${text_parts[*]}"
   if [[ $press_enter == true ]]; then
     sleep 0.04
     cmd_key "Return"
@@ -1580,6 +1602,7 @@ cmd_key() {
   load_bg_env
   (( $# > 0 )) || { echo "Usage: oma-use bg key <combo...>" >&2; exit 1; }
   command -v wtype >/dev/null 2>&1 || { echo "oma-use bg key: wtype is required" >&2; exit 1; }
+  if bg_x11_keys key "$@"; then return; fi
   local combo
   for combo in "$@"; do
     local IFS='+' parts=()

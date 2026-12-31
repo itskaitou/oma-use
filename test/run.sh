@@ -39,6 +39,7 @@ echo "=== 1. Syntax check (bash -n & py_compile) ==="
 bash -n "$REPO_DIR"/bin/oma-use "$REPO_DIR"/bin/oma-use-bg "$REPO_DIR"/bin/omarchy-hyprland-window-* \
   "$REPO_DIR"/lib/oma-use-hypr.sh "$REPO_DIR"/install.sh "$REPO_DIR"/uninstall.sh "$REPO_DIR"/test/run.sh
 python3 -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "$REPO_DIR"/lib/oma-use-bg-pointer.py
+python3 -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "$REPO_DIR"/lib/oma-use-bg-keys.py
 (( ++PASS ))
 
 echo "=== 2. Build mock Wayland/Hyprland/Omarchy toolchain ==="
@@ -270,6 +271,7 @@ HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_HOME/.config" XDG_STATE_HOME="$FAKE_HOM
 [[ -x "$FAKE_HOME/.local/bin/omarchy-hyprland-window-batch" ]] || { echo "FAIL: window-batch not installed" >&2; exit 1; }
 [[ -r "$FAKE_HOME/.local/lib/oma-use/oma-use-hypr.sh" ]] || { echo "FAIL: lib not installed" >&2; exit 1; }
 [[ -x "$FAKE_HOME/.local/lib/oma-use/oma-use-bg-pointer.py" ]] || { echo "FAIL: bg pointer helper not installed" >&2; exit 1; }
+[[ -x "$FAKE_HOME/.local/lib/oma-use/oma-use-bg-keys.py" ]] || { echo "FAIL: bg keys helper not installed" >&2; exit 1; }
 [[ -x "$FAKE_HOME/.local/lib/oma-use/oma-use-a11y.py" ]] || { echo "FAIL: a11y helper not installed" >&2; exit 1; }
 [[ -x "$FAKE_HOME/.local/lib/oma-use/oma-use-layout.py" ]] || { echo "FAIL: layout helper not installed" >&2; exit 1; }
 [[ -x "$FAKE_HOME/.local/lib/oma-use/oma_use_android.py" ]] || { echo "FAIL: android not installed" >&2; exit 1; }

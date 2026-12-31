@@ -2,6 +2,12 @@
 
 All notable updates to `oma-use` are documented here so users and contributors can see what changed and why.
 
+## Unreleased
+
+- **`oma-use bg type`, `key` and Ctrl+V now work in Wine and Proton windows:** Keys sent to an X11 window of the hidden display keep their usual US keyboard positions. Before, such apps read the made-up key table of `wtype` by position, so "VRoid Prototype 1" came out as "12" and Ctrl+V as Escape. Text with characters that are not on a US keyboard still goes through `wtype`; for those apps, paste it with `oma-use bg clip set` and `key ctrl+v`.
+
+---
+
 ## v0.6.6 (2026-12-30)
 
 ### Multi-Turn Reasoning Continuity, Control Snapping & Faster SPA Settle
