@@ -96,8 +96,10 @@ class Prose(unittest.TestCase):
         got, bodies = self.ask(PROSE, '{"action":"back"}')
         self.assertEqual(got["action"], "back")
         self.assertEqual([b.get("response_format") for b in bodies], [None, {"type": "json_object"}])
-        got, bodies = self.ask(PROSE, RuntimeError("HTTP 400: no json mode"), '{"action":"back"}')
-        self.assertEqual((got["action"], "response_format" in bodies[2]), ("back", False))
+        # A server without JSON mode: refused, tried without the `reasoning` field in case that was it, then without JSON mode.
+        no_json = RuntimeError("HTTP 400: no json mode")
+        got, bodies = self.ask(PROSE, no_json, no_json, '{"action":"back"}')
+        self.assertEqual((got["action"], ["response_format" in b for b in bodies]), ("back", [False, True, True, False]))
         got, bodies = self.ask(PROSE, ConnectionError("gone"))
         self.assertEqual((type(got), len(bodies)), (ConnectionError, 2))
         self.assertIsInstance(self.ask(PROSE, PROSE)[0], L.NoAction)

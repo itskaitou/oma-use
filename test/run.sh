@@ -5,6 +5,8 @@ set -euo pipefail
 
 # Isolate mocked CLI tests from caller-level agent live-display guard variables and live display sockets
 unset OMA_USE_NO_LIVE_LAUNCH OMA_ALLOW_LIVE_DISPLAY WAYLAND_DISPLAY DISPLAY HYPRLAND_INSTANCE_SIGNATURE
+# Run by an agent, `launch` would look for that agent's own workspace
+unset OMA_USE_AGENT OMA_USE_WORKSPACE_CMD OMA_USE_WORKSPACE CLAUDECODE CODEX_SANDBOX CODEX_THREAD_ID GEMINI_CLI CURSOR_AGENT OPENCODE AI_AGENT
 
 # Never answer a request that is really waiting, nor follow this machine's own policy or safety mode
 export OMA_USE_GATES_DIR
@@ -71,7 +73,8 @@ case "$1" in
     echo '[{"id":1,"name":"1","monitor":"HDMI-A-1","windows":1},{"id":3,"name":"3","monitor":"HDMI-A-1","windows":3}]'
     exit 0 ;;
   activewindow)
-    echo '{"address":"0x3333"}'
+    # The window last focused: `type` only types once its window really has the focus
+    printf '{"address":"%s"}\n' "$(cat "$LOG.active" 2>/dev/null || echo 0x3333)"
     exit 0 ;;
   cursorpos)
     echo '{"x":1200,"y":640}'
@@ -105,6 +108,7 @@ JSON
       exit 1
     fi
     printf 'dispatch %s\n' "$*" >>"$LOG"
+    if [[ $* =~ focus.*address:(0x[0-9a-f]+) ]]; then printf '%s' "${BASH_REMATCH[1]}" >"$LOG.active"; fi
     if [[ $* == *exec* && -n ${MOCK_EXTRA_CLIENT:-} ]]; then
       touch "$MOCK_EXTRA_CLIENT"
     fi

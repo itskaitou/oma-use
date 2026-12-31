@@ -191,7 +191,7 @@ class Run(Sandbox):
     def test_steps_are_told_and_a_given_recorder_gets_them(self):
         told, rec = [], FakeRec()
         self.go(CLICK, on_step=told.append, recorder=rec)
-        self.assertEqual([(t["step"], t["subtier"], t["raw_action"], t["target_xy"]) for t in told], [(1, "cdp", "click", [156, 250])])
+        self.assertEqual([(t["step"], t["subtier"], t["raw_action"], t["target_xy"]) for t in told], [(1, "cdp", "click", [94, 212])])  # on the control it named, not the 100,100 beside it
         self.assertEqual(len(rec.steps), 2)
 
     def test_how_many_steps(self):

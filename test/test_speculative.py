@@ -5,6 +5,7 @@ from __future__ import annotations
 import isolate  # noqa: F401
 import array
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -459,7 +460,7 @@ class RealPage(unittest.TestCase):
                     model, maps, real = Model(), [], live.CdpPageClient.page_map
                     with mock.patch.object(live.CdpPageClient, "page_map", lambda c, *a, **k: maps.append(1) or real(c, *a, **k)):
                         self.assertEqual(live.run_live_cdp_goal("g", tab, vlm_client=model, max_steps=1, page_ahead=ahead)["status"], "done")
-                    return model.saw, len(maps)
+                    return re.sub(r"Elapsed: [\d.]+s", "Elapsed: -", model.saw), len(maps)  # the clock may tick between two looks
 
                 def read() -> None:
                     ahead.start(lambda: tab)

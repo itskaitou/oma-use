@@ -766,7 +766,7 @@ class RetryTests(unittest.TestCase):
                     self.assertEqual(len(bodies), 2)
                     self.assertIn("cut off", bodies[1]["messages"][-1]["content"])
                     shown = raw.replace('"QUIC"', '"<typed>"').replace('"QU', '"<typed>')
-                    self.assertEqual(logs, [f"VLM_RETRY compact=True ended=length cut=False raw={shown!r}"])
+                    self.assertEqual(logs, [f"VLM_RETRY compact=True tools=False ended=length cut=False raw={shown!r}"])
 
     def test_a_note_without_an_action_is_kept_for_the_retried_one(self):
         cmu = "CMU founded 1900"
@@ -810,7 +810,7 @@ class RetryTests(unittest.TestCase):
             with self.subTest(compact=compact_mode):
                 _, _, logs = self.ask([f"The password is hunter2 and the key {key} " + "x " * 200, '«done!"ok"»'], compact_mode=compact_mode)
                 self.assertEqual(len(logs), 1)
-                self.assertTrue(logs[0].startswith(f"VLM_RETRY compact={compact_mode} ended=stop cut=False raw="), logs[0])
+                self.assertTrue(logs[0].startswith(f"VLM_RETRY compact={compact_mode} tools=False ended=stop cut=False raw="), logs[0])
                 self.assertIn("<secret>", logs[0])
                 self.assertNotIn("hunter2", logs[0])
                 self.assertNotIn(key[:12], logs[0])
