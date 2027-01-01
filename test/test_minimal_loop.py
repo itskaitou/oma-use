@@ -756,5 +756,53 @@ class ToolCallsMode(unittest.TestCase):
         self.assertNotIn("tools", seen2[-1])
 
 
+class ScreenshotRetry(unittest.TestCase):
+    def test_transient_timeout_retries_once_with_longer_timeout(self):
+        client = L.CdpPageClient("ws://127.0.0.1:9/devtools/page/fake")
+        calls: list[tuple[str, float | None]] = []
+        tiny_jpg = base64.b64encode(b"\xff\xd8\xff\xd9").decode("ascii")
+
+        def fake_call(method, params=None, timeout=None, session=""):
+            calls.append((method, timeout))
+            if len(calls) == 1:
+                raise L._NoAnswer("CDP call timed out: Page.captureScreenshot")
+            return {"data": tiny_jpg}
+
+        client.call = fake_call
+        raw, vw, vh = client.screenshot_jpeg(max_width=1024, quality=75)
+        self.assertEqual(raw, b"\xff\xd8\xff\xd9")
+        self.assertEqual(calls, [("Page.captureScreenshot", 4.0), ("Page.captureScreenshot", 6.0)])
+
+    def test_double_timeout_escalates_cleanly(self):
+        client = L.CdpPageClient("ws://127.0.0.1:9/devtools/page/fake")
+        calls: list[float | None] = []
+
+        def fake_call(method, params=None, timeout=None, session=""):
+            calls.append(timeout)
+            raise L._NoAnswer("CDP call timed out: Page.captureScreenshot")
+
+        client.call = fake_call
+        with self.assertRaises(L._NoAnswer):
+            client.screenshot_jpeg()
+        self.assertEqual(calls, [4.0, 6.0])
+
+    def test_gate_stop_aborts_before_retry(self):
+        client = L.CdpPageClient("ws://127.0.0.1:9/devtools/page/fake")
+        calls: list[float | None] = []
+
+        def fake_call(method, params=None, timeout=None, session=""):
+            calls.append(timeout)
+            raise L._NoAnswer("CDP call timed out: Page.captureScreenshot")
+
+        def stop_gate():
+            raise L._Stopped("user cancelled")
+
+        client.call = fake_call
+        client.gate = stop_gate
+        with self.assertRaises(L._Stopped):
+            client.screenshot_jpeg()
+        self.assertEqual(calls, [4.0])
+
+
 if __name__ == "__main__":
     unittest.main()

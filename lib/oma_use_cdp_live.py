@@ -2505,7 +2505,14 @@ class CdpPageClient:
             return False
 
     def screenshot_jpeg(self, max_width: int = 1024, quality: int = 70) -> tuple[bytes, int, int]:
-        res = self.call("Page.captureScreenshot", {"format": "jpeg", "quality": int(quality)}, timeout=4.0)
+        params = {"format": "jpeg", "quality": int(quality)}
+        try:
+            res = self.call("Page.captureScreenshot", params, timeout=4.0)
+        except _NoAnswer:
+            if self.gate is not None:
+                self.gate()
+            _append_live_log("SCREENSHOT_RETRY Page.captureScreenshot timed out (4.0s); retrying (6.0s)")
+            res = self.call("Page.captureScreenshot", params, timeout=6.0)
         b64 = res.get("data") if isinstance(res, dict) else None
         if not b64:
             raise NoPicture("Page.captureScreenshot returned empty data")
