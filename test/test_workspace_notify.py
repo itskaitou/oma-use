@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
+import tempfile
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -106,12 +108,42 @@ class TestWorkspaceNotifications(unittest.TestCase):
             self.assertIn("--action", cmd)
             self.assertIn("Open WS 8", cmd)
             self.assertNotIn("--exec", cmd)
-            self.assertEqual(cmd[-4:], ["hyprctl", "dispatch", "workspace", "8"])
+            self.assertEqual(cmd[-4:], [os.path.join(ROOT, "bin", "oma-use"), "workspace", "focus", "8"])
         finally:
             if old_allow is None:
                 os.environ.pop("OMA_ALLOW_LIVE_DISPLAY", None)
             else:
                 os.environ["OMA_ALLOW_LIVE_DISPLAY"] = old_allow
+
+    def test_the_click_switches_workspace_in_either_dispatch_language(self) -> None:
+        """Runs the button's command with the bare environment the shell gives it, against a hyprctl that takes only one language."""
+        cmd = notify.build_notification_cmd("A done", kind="done", workspace=8, omarchy_bin="/usr/bin/omarchy-notification-send")
+        argv = cmd[cmd.index("--action") + 2:]
+        self.assertTrue(os.path.isabs(argv[0]), argv)
+        for takes, refused, want in (
+            ("hl.dsp.*", "error: 3 ')' expected near '8'", 'dispatch hl.dsp.focus({ workspace = "8" })'),
+            ("workspace*", "Invalid dispatcher", "dispatch workspace 8"),
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                log = os.path.join(tmp, "log")
+                with open(os.path.join(tmp, "hyprctl"), "w") as f:
+                    f.write(f'#!/bin/bash\ncase "$2" in {takes}) echo "$*" >>"{log}"; echo ok ;; *) echo "{refused}"; exit 7 ;; esac\n')
+                os.chmod(os.path.join(tmp, "hyprctl"), 0o755)
+                env = {"PATH": f"{tmp}:/usr/bin:/bin", "HOME": tmp, "HYPRLAND_INSTANCE_SIGNATURE": "test"}
+                res = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                with open(log) as f:
+                    self.assertEqual(f.read().split("\n"), [want, ""])
+
+    def test_a_test_run_never_puts_a_card_on_the_real_desktop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sender = os.path.join(tmp, "send")
+            with open(sender, "w") as f:
+                f.write(f'#!/bin/sh\necho sent >>"{tmp}/log"\n')
+            os.chmod(sender, 0o755)
+            res = notify.send_notification("sup-1 needs approval", workspace=8, always=True, omarchy_bin=sender)
+            self.assertEqual((res["sent"], res["reason"]), (False, "notifications_off"))
+            self.assertFalse(os.path.exists(os.path.join(tmp, "log")))
 
     def test_fallback_to_notify_send_on_non_omarchy(self) -> None:
         cmd = notify.build_notification_cmd(

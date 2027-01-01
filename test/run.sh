@@ -4,6 +4,7 @@
 set -euo pipefail
 
 # Isolate mocked CLI tests from caller-level agent live-display guard variables and live display sockets
+export OMA_USE_NO_NOTIFY=1
 unset OMA_USE_NO_LIVE_LAUNCH OMA_ALLOW_LIVE_DISPLAY WAYLAND_DISPLAY DISPLAY HYPRLAND_INSTANCE_SIGNATURE
 # Run by an agent, `launch` would look for that agent's own workspace
 unset OMA_USE_AGENT OMA_USE_WORKSPACE_CMD OMA_USE_WORKSPACE CLAUDECODE CODEX_SANDBOX CODEX_THREAD_ID GEMINI_CLI CURSOR_AGENT OPENCODE AI_AGENT
@@ -645,9 +646,9 @@ assert_contains "shot.peek.guard.msg" "$s_peek_blk" "OMA_USE_NO_LIVE_LAUNCH=1"
 s_peek=$(SHOT_LOG="$SHOT_LOG" MOCK_GRIM_TOPLEVEL=0 OMA_USE_PEEK_DELAY=0 PATH="$SHOT_MOCK:$REPO_DIR/bin:$PATH" oma-use shot --window Discord --peek --out "$TMP/s-peek.png" --json)
 assert_eq "shot.peek.mode" "$(jq -r '.mode' <<<"$s_peek")" "window-peek"
 peek_log=$(cat "$SHOT_LOG")
-assert_contains "shot.peek.goto" "$peek_log" "dispatch hl.dsp.workspace.goto(12)"
+assert_contains "shot.peek.goto" "$peek_log" 'dispatch hl.dsp.focus({ workspace = "12" })'
 assert_contains "shot.peek.grim" "$peek_log" "grim -g 0,0 1720x1440"
-assert_contains "shot.peek.restore.ws" "$peek_log" "dispatch hl.dsp.workspace.goto(3)"
+assert_contains "shot.peek.restore.ws" "$peek_log" 'dispatch hl.dsp.focus({ workspace = "3" })'
 assert_contains "shot.peek.restore.focus" "$peek_log" "dispatch hl.dsp.focus({ window = \"address:0x3333\" })"
 
 # 9i. --workspace 11 (visible on secondary monitor HDMI-A-2) -> grim -o HDMI-A-2 with ZERO workspace switch
@@ -683,9 +684,9 @@ assert_contains "shot.ws.refuse.msg" "$s_ws_ref" "workspace 12 is hidden"
 s_ws_pk=$(SHOT_LOG="$SHOT_LOG" MOCK_GRIM_TOPLEVEL=0 OMA_USE_PEEK_DELAY=0 PATH="$SHOT_MOCK:$REPO_DIR/bin:$PATH" oma-use shot --workspace 12 --peek --out "$TMP/s-ws12-pk.png" --json)
 assert_eq "shot.ws.peek.mode" "$(jq -r '.mode' <<<"$s_ws_pk")" "workspace-peek"
 ws_pk_log=$(cat "$SHOT_LOG")
-assert_contains "shot.ws.peek.goto" "$ws_pk_log" "dispatch hl.dsp.workspace.goto(12)"
+assert_contains "shot.ws.peek.goto" "$ws_pk_log" 'dispatch hl.dsp.focus({ workspace = "12" })'
 assert_contains "shot.ws.peek.grim" "$ws_pk_log" "grim -o HDMI-A-2"
-assert_contains "shot.ws.peek.restore.ws" "$ws_pk_log" "dispatch hl.dsp.workspace.goto(11)"
+assert_contains "shot.ws.peek.restore.ws" "$ws_pk_log" 'dispatch hl.dsp.focus({ workspace = "11" })'
 assert_contains "shot.ws.peek.restore.focus" "$ws_pk_log" "dispatch hl.dsp.focus({ window = \"address:0x3333\" })"
 
 echo "=== 10. Test oma-use bg eval env without XDG_RUNTIME_DIR double-nesting ==="

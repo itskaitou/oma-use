@@ -463,11 +463,11 @@ shot_restore_view() {
   local prev_ws="${1:-}" prev_focus="${2:-}"
   if [[ -n $prev_ws ]]; then
     if [[ $prev_ws =~ ^-?[0-9]+$ ]]; then
-      oma_hypr_dispatch "hl.dsp.workspace.goto($prev_ws)" workspace "$prev_ws" >/dev/null 2>&1 || true
+      oma_hypr_dispatch "hl.dsp.focus({ workspace = \"$prev_ws\" })" workspace "$prev_ws" >/dev/null 2>&1 || true
     else
       local esc_ws="${prev_ws//\\/\\\\}"
       esc_ws="${esc_ws//\"/\\\"}"
-      oma_hypr_dispatch "hl.dsp.workspace.goto(\"$esc_ws\")" workspace "name:$prev_ws" >/dev/null 2>&1 || true
+      oma_hypr_dispatch "hl.dsp.focus({ workspace = \"name:$esc_ws\" })" workspace "name:$prev_ws" >/dev/null 2>&1 || true
     fi
   fi
   if [[ -n $prev_focus ]]; then
@@ -478,11 +478,11 @@ shot_restore_view() {
 shot_goto_workspace() {
   local target_ws="$1"
   if [[ $target_ws =~ ^-?[0-9]+$ ]]; then
-    oma_hypr_dispatch "hl.dsp.workspace.goto($target_ws)" workspace "$target_ws" >/dev/null 2>&1
+    oma_hypr_dispatch "hl.dsp.focus({ workspace = \"$target_ws\" })" workspace "$target_ws" >/dev/null 2>&1
   else
     local esc_ws="${target_ws//\\/\\\\}"
     esc_ws="${esc_ws//\"/\\\"}"
-    oma_hypr_dispatch "hl.dsp.workspace.goto(\"$esc_ws\")" workspace "name:$target_ws" >/dev/null 2>&1
+    oma_hypr_dispatch "hl.dsp.focus({ workspace = \"name:$esc_ws\" })" workspace "name:$target_ws" >/dev/null 2>&1
   fi
 }
 

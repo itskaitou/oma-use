@@ -134,6 +134,15 @@ def classify_receipt_notification(receipt: dict[str, Any]) -> dict[str, Any] | N
     return None
 
 
+def _oma_use_bin() -> str:
+    """The oma-use this file belongs to, by full path: the click runs later, in the shell's environment, not ours."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    for candidate in (os.path.join(here, "..", "bin", "oma-use"), os.path.join(here, "..", "..", "bin", "oma-use")):
+        if os.access(candidate, os.X_OK):
+            return os.path.normpath(candidate)
+    return shutil.which("oma-use") or "oma-use"
+
+
 def build_notification_cmd(
     headline: str,
     body: str = "",
@@ -165,7 +174,9 @@ def build_notification_cmd(
         if workspace is not None and int(workspace) > 0:
             ws_s = str(int(workspace))
             # Card click automatically runs the first --action in Omarchy notifications.
-            cmd.extend(["--action", f"Open WS {ws_s}", "hyprctl", "dispatch", "workspace", ws_s])
+            # oma-use knows both of Hyprland's dispatch languages; a bare `hyprctl dispatch workspace N` is refused
+            # by a Lua config, and a click has nowhere to show that.
+            cmd.extend(["--action", f"Open WS {ws_s}", _oma_use_bin(), "workspace", "focus", ws_s])
         return cmd
 
     ns_bin = notify_send_bin if notify_send_bin is not None else shutil.which("notify-send")
@@ -217,6 +228,8 @@ def send_notification(
     if run_fn is not None:
         run_fn(cmd)
         return {"ok": True, "sent": True, "kind": kind, "workspace": workspace, "cmd": cmd}
+    if os.environ.get("OMA_USE_NO_NOTIFY") == "1":
+        return {"ok": True, "sent": False, "reason": "notifications_off"}
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=3.0)
         return {
