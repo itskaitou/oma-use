@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import isolate  # noqa: F401
 import importlib.util
+import io
 import json
 import os
 import struct
@@ -142,6 +143,70 @@ class TestReplayAndGuards(unittest.TestCase):
         self.assertIn(("preselect", "d"), fake.ops)
         ratios = [op[1] for op in fake.ops if op[0] == "splitratio"]
         self.assertTrue(any(0.65 <= r <= 0.75 for r in ratios), f"expected ~0.70 splitratio in {fake.ops}")
+
+    SQUASHED = "/opt/brave-bin/brave --ozone-platform=wayland --load-extension=" + "/usr/share/ext/a," * 40 + " --no-first-run"
+
+    def _restore(self, leaves, spawn=None):
+        """Restore the given launches side by side on one workspace; returns (result, commands started)."""
+        wins = [{"address": f"0x{i}", "at": [i * 110, 0], "size": [100, 1000], "class": c, "launch": l} for i, (c, l) in enumerate(leaves)]
+        snap = {"monitors": [], "workspaces": [{"id": 3, "monitor": "HDMI-A-1", "tree": lay.extract_dwindle_tree(wins), "floating": []}]}
+        fake, started = FakeHyprBackend(), []
+
+        def popen(cmd, **_kw):
+            if not cmd[0] or len(os.path.basename(cmd[0])) > 255 or len(cmd[0]) > 255:
+                raise OSError(36, "File name too long", cmd[0])
+            if cmd[0] == "gone":
+                raise FileNotFoundError(2, "No such file or directory", cmd[0])
+            started.append(cmd)
+            fake.spawn_fake(3, "any")
+
+        with mock.patch.object(lay.subprocess, "Popen", side_effect=popen), mock.patch.object(lay, "wait_for_services_ready"):
+            return lay.restore_snapshot(snap, fake, timeout_sec=0.3, config={}), started
+
+    def test_one_window_that_cannot_start_does_not_stop_the_restore(self):
+        ok = {"kind": "terminal", "cmd": ["foot"]}
+        bad = ("gone", {"kind": "exec", "cmd": ["gone"]})
+        for n in range(1, 7):
+            for mask in range(2 ** n):
+                leaves = [bad if mask >> i & 1 else ("foot", ok) for i in range(n)]
+                n_bad = bin(mask).count("1")
+                with mock.patch.object(sys, "stderr", io.StringIO()):
+                    res, started = self._restore(leaves)
+                self.assertEqual((res["spawned"], res["failed"], len(started)), (n - n_bad, n_bad, n - n_bad), f"{n} windows, bad {mask:b}")
+
+    def test_old_layout_with_a_squashed_browser_command_opens_the_web_app(self):
+        with mock.patch.object(lay.shutil, "which", return_value=None):
+            res, started = self._restore([
+                ("brave-example.com__-Default", {"kind": "exec", "cmd": [self.SQUASHED]}),
+                ("SomeElectron", {"kind": "exec", "cmd": [self.SQUASHED]}),
+            ])
+        self.assertEqual(res["failed"], 0)
+        self.assertEqual(started[0], ["brave", "--app=https://example.com/"])
+        self.assertEqual(started[1], self.SQUASHED.split())
+
+    def test_brave_web_app_is_saved_as_a_web_app(self):
+        ptree = {"pid": 1, "cmdline": [self.SQUASHED], "cwd": "/"}
+        for cls, url in (("brave-example.com__-Default", "https://example.com/"),
+                         ("brave-example.com__a_b-Profile_1", "https://example.com/a/b"),
+                         ("chrome-example.com__-Default", "https://example.com/")):
+            with mock.patch.object(lay.shutil, "which", return_value="/usr/bin/omarchy-launch-webapp"):
+                spec = lay.resolve_launch_spec({"class": cls}, ptree, {}, {})
+            self.assertEqual((spec["kind"], spec["cmd"]), ("webapp", ["omarchy-launch-webapp", url]))
+        self.assertEqual(lay.resolve_launch_spec({"class": "brave-browser"}, ptree, {}, {})["kind"], "browser")
+
+    def test_squashed_command_line_is_split_and_its_secrets_hidden(self):
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / "My App" / "my app"
+            exe.parent.mkdir()
+            exe.touch()
+            self.assertEqual(lay.split_squashed_cmdline([f"{exe} --flag -x y"]), [str(exe), "--flag", "-x", "y"])
+            self.assertEqual(lay.split_squashed_cmdline([str(exe)]), [str(exe)])
+            odd = Path(td) / "tool -v2"
+            odd.touch()
+            self.assertEqual(lay.split_squashed_cmdline([str(odd)]), [str(odd)])
+        self.assertEqual(lay.split_squashed_cmdline(["foot", "-e", "a --b"]), ["foot", "-e", "a --b"])
+        clean = lay.sanitize_cmdline(lay.split_squashed_cmdline(["/opt/x/app --safe --token=xyz --api-key sk-1"]))
+        self.assertEqual(clean, ["/opt/x/app", "--safe", "--token=<REDACTED>", "--api-key", "<REDACTED>"])
 
     def test_shutdown_storm_guard(self):
         g = lay.ShutdownGuard(storm_window_sec=2.5, drop_cooldown_sec=4.5)

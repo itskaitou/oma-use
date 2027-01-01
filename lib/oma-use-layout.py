@@ -211,6 +211,19 @@ def is_pid_alive(pid: int) -> bool:
         return False
 
 
+def split_squashed_cmdline(args: list[str]) -> list[str]:
+    """Undo Chromium's rewrite of its own argv: one string with spaces where the separators were."""
+    if len(args) != 1 or " -" not in args[0] or os.path.exists(args[0]):
+        return list(args)
+    raw = args[0]
+    # The program's own path may hold spaces, so take the longest start that is a file
+    cut = len(raw)
+    while (cut := raw.rfind(" ", 0, cut)) > 0:
+        if os.path.isfile(raw[:cut]):
+            return [raw[:cut], *raw[cut:].split()]
+    return raw.split()
+
+
 def sanitize_cmdline(args: list[str]) -> list[str]:
     safe: list[str] = []
     redact_next = False
@@ -309,7 +322,7 @@ def scan_proc_table() -> tuple[dict[int, dict[str, Any]], dict[int, list[int]]]:
                 "pid": pid,
                 "ppid": ppid,
                 "comm": comm,
-                "cmdline": sanitize_cmdline(args),
+                "cmdline": sanitize_cmdline(split_squashed_cmdline(args)),
                 "cwd": cwd,
             }
             children.setdefault(ppid, []).append(pid)
@@ -790,6 +803,24 @@ def match_browser_windows_to_snss(
     return assigned
 
 
+def webapp_launch_spec(cls: str) -> dict[str, Any] | None:
+    """How to open the web app a Chromium-family window class names, or None for any other class."""
+    m = re.match(r"^(chrome|brave)-([^-].*?)(?:-Default|-Profile_\d+)$", cls or "")
+    if not m:
+        return None
+    family, raw = m.groups()
+    if "__" in raw:
+        host_part, path_part = raw.split("__", 1)
+        url = f"https://{host_part}/{path_part.replace('_', '/')}"
+    else:
+        url = f"https://{raw}/"
+    if shutil.which("omarchy-launch-webapp"):
+        cmd = ["omarchy-launch-webapp", url]
+    else:
+        cmd = ["brave" if family == "brave" else "chromium", f"--app={url}"]
+    return {"kind": "webapp", "cmd": cmd, "cwd": str(Path.home()), "meta": {"url": url}}
+
+
 def resolve_launch_spec(
     client: dict[str, Any],
     proc_tree: dict[str, Any] | None,
@@ -928,18 +959,10 @@ def resolve_launch_spec(
     if title.lower() in desktop_name:
         return {"kind": "desktop", "cmd": desktop_name[title.lower()], "cwd": str(Path.home()), "meta": {"match": "title"}}
 
-    # 4. Generic Chromium PWA class fallback: chrome-<host>__<path>-Default
-    m = re.match(r"^chrome-([^-].*?)(?:-Default|-Profile_\d+)$", cls)
-    if m:
-        raw = m.group(1)
-        if "__" in raw:
-            host_part, path_part = raw.split("__", 1)
-            url = f"https://{host_part}/{path_part.replace('_', '/')}"
-        else:
-            url = f"https://{raw}/"
-        if shutil.which("omarchy-launch-webapp"):
-            return {"kind": "webapp", "cmd": ["omarchy-launch-webapp", url], "cwd": str(Path.home()), "meta": {"url": url}}
-        return {"kind": "webapp", "cmd": ["chromium", f"--app={url}"], "cwd": str(Path.home()), "meta": {"url": url}}
+    # 4. Generic Chromium PWA class fallback: chrome-<host>__<path>-Default, brave-<host>__<path>-Default
+    webapp = webapp_launch_spec(cls)
+    if webapp:
+        return webapp
 
     # 5. Fallback: top-level sanitized process cmdline
     if proc_tree and proc_tree.get("cmdline"):
@@ -1039,6 +1062,14 @@ def first_leaf(node: dict[str, Any]) -> dict[str, Any]:
     while cur.get("type") == "split":
         cur = cur["first"]
     return cur["window"]
+
+
+def without_first_leaf(node: dict[str, Any]) -> dict[str, Any] | None:
+    """The same tree once its first window is gone; None when that was the only one."""
+    if node.get("type") == "leaf":
+        return None
+    first = without_first_leaf(node["first"])
+    return node["second"] if first is None else {**node, "first": first}
 
 
 def iter_tree_leaves(node: dict[str, Any] | None):
@@ -1895,6 +1926,11 @@ def restore_snapshot(
         cmd = list(launch.get("cmd") or [])
         cwd = launch.get("cwd")
         cls = (win.get("class") or "").lower()
+        if launch.get("kind") == "exec" and len(cmd) == 1:
+            # Layouts saved by older versions hold a browser's whole command line as one string
+            split = split_squashed_cmdline(cmd)
+            if split != cmd:
+                cmd = (webapp_launch_spec(win.get("class") or "") or {}).get("cmd") or split
 
         has_explicit_urls = bool((launch.get("meta") or {}).get("urls"))
 
@@ -1937,7 +1973,14 @@ def restore_snapshot(
         if isinstance(backend, SwayBgBackend):
             cmd = backend.isolate_browser_cmd(cmd)
 
-        _spawn_process(cmd, cwd=cwd, env=env)
+        try:
+            _spawn_process(cmd, cwd=cwd, env=env)
+        except (OSError, ValueError) as e:
+            # One window that cannot start (app removed, bad command) must not cost the rest of the layout
+            reason = getattr(e, "strerror", None) or str(e)
+            print(f"oma-use layout restore: skipped {cls or 'window'} on workspace {ws_id}: {reason}", file=sys.stderr)
+            failed_count += 1
+            return None
         added = _wait_new_windows(backend, known_addrs, timeout_sec=timeout_sec, expected_class=cls)
         if not added:
             failed_count += 1
@@ -1973,14 +2016,23 @@ def restore_snapshot(
         ratio = float(node.get("ratio", 0.5))
         presel = "r" if split_dir == "h" else "d"
 
-        if existing_anchor is None:
-            first_win = first_leaf(node["first"])
-            existing_anchor = launch_leaf(ws_id, first_win)
+        # A window that did not open is dropped, and the next one of its side takes its place
+        while existing_anchor is None:
+            existing_anchor = launch_leaf(ws_id, first_leaf(node["first"]))
             if existing_anchor is None:
-                return build_node(ws_id, node["second"], None)
+                rest = without_first_leaf(node["first"])
+                if rest is None:
+                    return build_node(ws_id, node["second"], None)
+                node = {**node, "first": rest}
 
-        second_win = first_leaf(node["second"])
-        second_anchor = launch_leaf(ws_id, second_win, preselect_dir=presel, anchor_addr=existing_anchor)
+        second_anchor = None
+        while second_anchor is None:
+            second_anchor = launch_leaf(ws_id, first_leaf(node["second"]), preselect_dir=presel, anchor_addr=existing_anchor)
+            if second_anchor is None:
+                rest = without_first_leaf(node["second"])
+                if rest is None:
+                    break
+                node = {**node, "second": rest}
 
         # Apply exact split ratio if non-50/50
         if second_anchor and abs(ratio - 0.5) > 0.02:
