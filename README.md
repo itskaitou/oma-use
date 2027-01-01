@@ -146,11 +146,16 @@ The `mpv` PiP viewer uses the dedicated Wayland app ID `oma-use-peek` so composi
 oma-use run "click \"Search\" then type \"hyprland\" and press Return"
 oma-use run --bg --session work "focus Chromium then scroll down 5"
 
+# A Steam, Wine or Proton app: start it on the hidden display, where Skydive has a mouse of its own
+oma-use bg run -- ./start-my-game.sh && oma-use run --bg "Open the settings and turn off the music"
+
 # Opt-in live steering with hardware preemption and click-through HUD
 oma-use run --live --hud "scroll down 3"
 
 # Zero-seat workspace-scoped Skydive (drives open browser tabs on ws 8 without touching your mouse or clipboard)
 oma-use run --workspaces 8 --stop-before "Add To Bag" --json "Select options and return Est. Price"
+# Last resort, only if you agree: switch to ws 8, use your mouse and keyboard for up to 45 s, and switch back
+oma-use run --workspaces 8 --allow-seat-borrow "Export the drawing as PNG"
 oma-use --workspace 8 read
 oma-use --workspace 8 click --name "Continue" --stop-before "Checkout"
 

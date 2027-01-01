@@ -7,7 +7,10 @@ description: >
   Use whenever the user asks to look at their screen, monitor, workspace, or a specific window
   ("look at my screen", "look at workspace 3", "look at my X window", "what's on my other monitor"),
   inspect or rearrange desktop windows, run/test GUI apps without interrupting them, take screenshots,
-  record the screen across turns, or discover Omarchy commands.
+  record the screen across turns, or discover Omarchy commands. Also use it when an agent should drive an
+  app on workspace N, on this or another Omarchy computer ("Steam is on workspace 5, have an agent drive it"):
+  that is Skydive, `oma-use run --workspaces N "GOAL"`, or `ssh HOST ~/.local/bin/oma-use run --workspaces N "GOAL"`,
+  not a new worker agent.
 ---
 
 # Omarchy Computer Use (`oma-use`)
@@ -22,6 +25,8 @@ Ask one question: **does this task need something already open / logged-in on th
 | :--- | :--- | :--- |
 | Look, screenshot, tile, arrange, or point to a control | **Look & Arrange** | `oma-use shot`, `oma-use arrange`, `oma-use run --show-only` |
 | Act inside an already-open tab, logged-in app, or named workspace (`ws 8`) | **Live Workspace Skydive** | `oma-use run --workspaces 8 --stop-before "Add To Bag" "<goal>"` |
+| The same on another Omarchy computer | **Skydive over ssh** | `ssh HOST '~/.local/bin/oma-use run --workspaces 5 --json "<goal>"'` |
+| Use a Steam, Windows (Wine/Proton) or game window | **Skydive on the hidden display** | `oma-use bg run -- <command>`, then `oma-use run --bg "<goal>"` |
 | Test a newly built app, inspect a fresh URL, run cleanroom QA or parallel swarms | **Hidden Cleanroom** | `oma-use bg ...` / `oma-use swarm ...` |
 
 ## Supervisor + Skydive Fast Hands (Zero-Hijack Live Workspaces)
@@ -42,6 +47,9 @@ oma-use --workspace 8 type --name "Search" --text "query" --enter
 oma-use --workspace 8 scroll --notches 5
 ```
 
+- **Skydive before a worker agent:** for "have an agent drive the app on workspace N" run Skydive yourself, here or over ssh, and check its receipt. Do not start another agent with raw `hyprctl` or app commands for it.
+- **Steam, Wine and Proton windows** name no controls, so `--workspaces` answers `needs_hidden_display`. Start the app with `oma-use bg run -- <command>` (the command that starts the program itself; `steam` hands over to the Steam that is already open on the desktop), then `oma-use run --bg "<goal>"`: Skydive reads the picture and has its own mouse there. Never close or restart the user's own copy for it.
+- **`--allow-seat-borrow` only when the user agreed to it for this task.** For an app nothing else can reach, it waits for a pause, switches the user's screen to that workspace, uses their mouse and keyboard for 45 s at most, and goes back (`screen: {switched, returned}` in the receipt). Without it, `no_zero_seat_plan` means: start the app with `--cdp`, or ask.
 - **Always set `--stop-before`** before checkout, submit, delete, or send actions; verify the returned Supervisor Receipt JSON (`status`, `step_count`, `summary`, `stopped_before`, `windows_touched`) before reporting done.
 - **Per-window human yield:** Moving/typing in other workspaces or sibling panes never interrupts Skydive; if the user clicks into the *exact* window Skydive is driving, it yields cleanly (`status: "yielded_to_user"`).
 - **Exclusive workspace leases:** Two concurrent agents cannot fight over the same workspace (`status: "lease_busy"`).

@@ -2963,6 +2963,26 @@ def run_goal(
                         confirm_irreversible=confirm_irreversible,
                         window_yield_fn=window_yield_fn,
                     )
+                    if allow_seat_borrow and (nat_res is None or nat_res.get("status") in ("no_zero_seat_plan", "failed")):
+                        from oma_use_second_opinion import for_tasks  # imports this module
+                        borrowed = native_live.run_seat_borrow_goal(
+                            goal,
+                            live_state=live_st if isinstance(live_st, dict) else {},
+                            workspaces=ws_set,
+                            rpc_fn=rpc_fn,
+                            cancel_event=cancel_event,
+                            max_steps=24 if page_steps is None else page_steps if page_steps > 0 else 120,
+                            allow_categories=sorted(run_allows),
+                            policy=eff_policy,
+                            confirm_irreversible=confirm_irreversible,
+                            approval_fn=approval_fn,
+                            recorder=recorder,
+                            on_phase=on_phase,
+                            vlm_client=live_vlm_client,
+                            stop_before=stop_before,
+                            second_fn=None if confirm_irreversible else for_tasks(),
+                        )
+                        nat_res = borrowed if borrowed is not None else nat_res
                     if nat_res is not None:
                         return _attach_contained(build_supervisor_receipt(
                             nat_res,
@@ -2973,18 +2993,19 @@ def run_goal(
                         ))
             except ImportError:
                 pass
-            if not allow_seat_borrow:
-                return _attach_contained(build_supervisor_receipt(
-                    {
-                        "ok": False,
-                        "status": "no_zero_seat_target",
-                        "reason": f"No zero-seat CDP browser tab or AT-SPI2 target found on workspace(s) {list(ws_tuple)} (physical seat0 borrow disabled).",
-                        "total_ms": round((time.monotonic() - t_start) * 1000.0, 2),
-                    },
-                    workspaces=ws_tuple,
-                    agent_id=aid,
-                    stop_before=stop_before,
-                ))
+            # Not on to the general live run below: that one acts on the workspace in front, not on the leased one
+            return _attach_contained(build_supervisor_receipt(
+                {
+                    "ok": False,
+                    "status": "no_zero_seat_target",
+                    "reason": f"No zero-seat CDP browser tab or AT-SPI2 target found on workspace(s) {list(ws_tuple)}"
+                              + ("." if allow_seat_borrow else " (physical seat0 borrow disabled)."),
+                    "total_ms": round((time.monotonic() - t_start) * 1000.0, 2),
+                },
+                workspaces=ws_tuple,
+                agent_id=aid,
+                stop_before=stop_before,
+            ))
         finally:
             if containment_guard is not None:
                 try:
@@ -3121,10 +3142,30 @@ def run_goal(
                 res = bg_cdp.run_bg_cdp_goal(
                     goal, tab, session=session, max_steps=page_steps, on_step=_notify_step, cancel_event=cancel_event, vlm_config=vlm_config,
                     policy=eff_policy, allow_categories=sorted(run_allows), confirm_irreversible=confirm_irreversible,
-                    approval_fn=approval_fn, recorder=recorder, on_phase=on_phase, second_fn=guard.second_fn,
+                    approval_fn=approval_fn, recorder=recorder, on_phase=on_phase, second_fn=guard.second_fn, stop_before=stop_before,
                 )
                 if res["status"] != "no_vlm_configured":
                     return res
+
+        # 2b) A hidden app that names no controls (Steam, Wine, Proton, many games): the picture loop, which has the mouse of that display
+        if not is_live:
+            import oma_use_native_live as native_live  # imports this module
+            st = rpc_fn("state", {"target": target, "fresh": True})
+            front = next((w for w in (st or {}).get("windows") or [] if isinstance(w, dict) and w.get("focused")), None)
+            if front is not None and native_live.draws_itself(front):
+                try:
+                    res = native_live.run_live_native_goal(
+                        goal, native_live.window_match(front, st), rpc_fn=rpc_fn, target=target, max_steps=24 if page_steps is None else page_steps if page_steps > 0 else 120,
+                        cancel_event=cancel_event, on_phase=on_phase, approval_fn=approval_fn, recorder=recorder, allow_categories=sorted(run_allows), policy=eff_policy,
+                        confirm_irreversible=confirm_irreversible, second_fn=None if confirm_irreversible else guard.second_fn, stop_before=stop_before, vlm_client=live_vlm_client,
+                        on_action=lambda a: _notify_step({
+                            "step": 0, "sub": 1, "tier": 1, "subtier": "native", "raw_action": a["kind"], "action": a, "ok": True,
+                            "target_xy": [a["x"], a["y"]] if "x" in a and "y" in a else None}),
+                    )
+                except Exception as exc:
+                    res = {"ok": False, "status": "error", "error": str(exc)[:200] or type(exc).__name__, "steps": []}
+                if res["status"] != "no_vlm_configured":
+                    return {**res, "tier": 1, "subtier": "native", "target": target}
 
         # 3) Open-ended visual loop via GPU-batched fast_vision (0 serial vision calls) or OpenAI-compatible VLM
         cfg = vlm_config if vlm_config is not None else load_vlm_config()
@@ -4521,7 +4562,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("-w", "--workspaces", "--workspace", dest="workspaces", default="", help="Zero-seat live Skydive workspace lease (e.g. 8 or 6,8)")
     ap.add_argument("--stop-before", dest="stop_before", default="", help="Stop cleanly before clicking a matching control (e.g. 'Add To Bag')")
     ap.add_argument("--agent-id", dest="agent_id", default="", help="Named cursor/lease ID for this supervisor run")
-    ap.add_argument("--allow-seat-borrow", dest="allow_seat_borrow", action="store_true", help="Allow fallback to physical seat0 if no zero-seat lane exists (default off)")
+    ap.add_argument("--allow-seat-borrow", dest="allow_seat_borrow", action="store_true", help="Only if the person agreed: when nothing else works, switch their screen to that workspace and use their mouse and keyboard for up to 45 s, then switch back (default off)")
     ap.add_argument("--no-notify", dest="no_notify", action="store_true", help="Suppress desktop push notifications on completion/approval/take-a-look")
     ap.add_argument("-S", "--session", default=os.environ.get("OMA_USE_BG_SESSION", "default"), help="bg session name")
     ap.add_argument("--hud", action="store_true", help="Enable click-through layer-shell HUD (live opt-in only)")

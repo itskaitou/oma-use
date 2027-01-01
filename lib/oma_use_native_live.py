@@ -14,9 +14,13 @@ Zero third-party dependencies (Python stdlib, and PIL to see small changes and t
 """
 from __future__ import annotations
 
+import fcntl
 import io
 import os
 import re
+import shutil
+import signal
+import subprocess
 import sys
 import tempfile
 import termios
@@ -43,6 +47,7 @@ from oma_use_cdp_live import (  # noqa: E402
     _End,
     _is_browser_window,
     _mask_secret_pixels,
+    _matches_stop_before,
     _no_focus_steal,
     _resolve_live_vlm_endpoint,
     _screen_label_for_rect,
@@ -94,6 +99,7 @@ AX_WAIT_S = 0.8
 UI_SHOWN = 70
 TYPE_CHUNK = 24  # characters that go out between two looks at the stop flag
 PICTURE_W = 1600
+OCR_WAIT_S = 4.0
 
 _BACKDROP = re.compile(r"background|wallpaper|bar$|dock|notif|osd|oma-use|panel$", re.I)
 _TERMINAL = re.compile(r"foot|alacritty|kitty|ghostty|wezterm|konsole|xterm|tilix|ptyxis|terminal|^st(-256color)?$", re.I)
@@ -102,6 +108,7 @@ _CHAT_APP = re.compile(r"slack|discord|vesktop|signal|telegram|element|whatsapp|
 _AUTH_APP = re.compile(r"polkit|policykit|pinentry|gcr-prompter|ksshaskpass|ssh-askpass|kwallet|seahorse|keyring|hyprlock|swaylock|gtklock|"
                        r"1password|bitwarden|keepass|enpass|proton-?pass|secrets", re.I)
 _AUTH_LAYER = re.compile(r"polkit|policykit|auth|(?<![a-z])lock|(hypr|sway|gtk|screen)-?lock|password|keyring|pinentry|askpass", re.I)
+_DRAWS_ITSELF = re.compile(r"^steam_app_|^steam_proton$|\.exe$|^(?:wine|gamescope)\b", re.I)
 _WEB_APP = re.compile(r"^[a-z-]+-[^\s]+__[^\s]*-[^\s]+$", re.I)
 _VAGUE_BUTTON = re.compile(r"^(ok|okay|yes|confirm|continue|accept|apply|proceed|allow|done|next|)$", re.I)
 _AUTH_TITLE = re.compile(r"authentication (is )?(required|needed)|^authenticate\b|unlock (login )?keyring|enter (your )?(passphrase|pin|password)\b", re.I)
@@ -199,6 +206,11 @@ def pick_window(
     elif named is not None:
         return named
     return front if any(front is w for w in native) else None
+
+
+def draws_itself(win: dict[str, Any]) -> bool:
+    """A Steam, Wine or Proton window: it has no browser port and names no controls, so only its picture and a mouse are left."""
+    return bool(_DRAWS_ITSELF.search(_app(win)))
 
 
 def window_match(win: dict[str, Any], live_state: dict[str, Any] | None) -> dict[str, Any]:
@@ -306,6 +318,41 @@ def _has_pil() -> bool:
         return False
 
 
+def words_in(image: bytes, rect: tuple[int, int, int, int]) -> list[dict[str, Any]]:
+    """The lines of text in a picture of rect and where they are on the desktop, shaped like AT-SPI2 items. Empty without tesseract or PIL.
+
+    For windows that name no controls: models misjudge a menu by a row or two, and then do so again every turn.
+    """
+    if not image or not shutil.which("tesseract"):
+        return []
+    try:
+        from PIL import Image
+        im = Image.open(io.BytesIO(image)).convert("L")
+        wide = im.resize((im.width * 2, im.height * 2), Image.LANCZOS) if im.width <= 2000 else im
+        png = io.BytesIO()
+        wide.save(png, format="PNG", compress_level=1)
+        got = subprocess.run(["tesseract", "-", "-", "--psm", "11", "tsv"], input=png.getvalue(), capture_output=True, timeout=OCR_WAIT_S,
+                             env={**os.environ, "OMP_THREAD_LIMIT": "2"}).stdout.decode("utf-8", "replace")
+    except (ImportError, OSError, ValueError, subprocess.SubprocessError) as exc:
+        _append_live_log(f"NATIVE_OCR err={str(exc)[:120]}")
+        return []
+    lines: dict[tuple[str, ...], list[tuple[str, int, int, int, int]]] = {}
+    for row in got.splitlines()[1:]:
+        c = row.split("\t")
+        if len(c) > 11 and c[11].strip() and float(c[10]) > 50:
+            x, y, w, h = map(int, c[6:10])
+            lines.setdefault(tuple(c[1:5]), []).append((c[11].strip(), x, y, x + w, y + h))
+    fx, fy, out = rect[2] / wide.width, rect[3] / wide.height, []
+    for words in lines.values():
+        name = " ".join(w[0] for w in words)
+        if sum(map(str.isalnum, name)) < 2:
+            continue
+        x0, y0, x1, y1 = (f(w[i] for w in words) for f, i in ((min, 1), (min, 2), (max, 3), (max, 4)))
+        box = [round(rect[0] + x0 * fx), round(rect[1] + y0 * fy), max(1, round((x1 - x0) * fx)), max(1, round((y1 - y0) * fy))]
+        out.append({"role": "text", "name": name, "box": box, "cx": box[0] + box[2] // 2, "cy": box[1] + box[3] // 2})
+    return out
+
+
 class NativeVlmClient(LiveCuaVlmClient):
     text_only = False
     system_prompt = SYSTEM_PROMPT
@@ -356,6 +403,9 @@ def run_live_native_goal(
     prompt_fn: Callable[[int], str] = terminal_prompt,
     second_fn: Callable[[dict[str, Any]], SafetyVerdict | None] | None = None,
     show_fn: Callable[[dict[str, Any]], None] | None = None,
+    stop_before: str = "",
+    policy: Any = None,
+    confirm_irreversible: bool = False,
 ) -> dict[str, Any]:
     """Drive the native window in match (see window_match). The arguments mean the same as in run_live_cdp_goal.
 
@@ -379,7 +429,7 @@ def run_live_native_goal(
     real_vlm, live = isinstance(vlm, LiveCuaVlmClient), not target.startswith("bg:")
     stop, hand = cancel_event or threading.Event(), threading.Event()
     rec = recorder if recorder is not None else get_active_recorder()
-    policy = load_safety_policy()
+    policy = policy if policy is not None else load_safety_policy()
     win: dict[str, Any] = dict((match or {}).get("window") or {})
     rect = (match or {}).get("window_rect") or (0, 0, 1, 1)  # the part of the window that is in the picture, on the desktop
     title, app = str(win.get("title") or ""), _app(win)
@@ -444,6 +494,13 @@ def run_live_native_goal(
         if lock:
             refuse("auth", f"A sign-in or lock prompt is open ({lock}). That one is yours to answer")
 
+    def still_shown(front: dict[str, Any] | None) -> None:
+        """The person may go to another workspace, also to an empty one where no window takes the focus from ours."""
+        shown = {m.get("activeWorkspace") for m in state.get("monitors") or []}
+        mine = next((w for w in state.get("windows") or [] if w.get("address") == win.get("address")), None)
+        if live and sent and front is None and mine is not None and None not in shown and _window_workspace(mine) not in shown:
+            raise _End("yielded", "You went to another workspace, so I stopped")
+
     def lying_over() -> list[dict[str, Any]]:
         """Floating windows of other apps on top of ours."""
         if win.get("floating") or win.get("fullscreen"):
@@ -455,6 +512,7 @@ def run_live_native_goal(
         go_on()
         front = refresh()
         no_prompt_open(front)
+        still_shown(front)
         if moved():
             raise _HandOn()
         if over is not None and any(n not in over and not _BACKDROP.search(n) for n in state.get("layers") or []):
@@ -594,10 +652,18 @@ def run_live_native_goal(
             ax_on = bool(got.get("ok"))
         _apply_ax(got)
 
+    def read_words() -> None:
+        """For an app that names no controls, the words in its picture stand in for them."""
+        nonlocal items, lines_seen
+        if not items and draws_itself(win):
+            items = words_in(image, rect)
+            lines_seen = [f"text {it['name']}" for it in items] or None
+
     def look() -> None:
         nonlocal image, win, rect, title, app, mouse, over, known, settled_snap, pipelined_reuses
         front = refresh()
         no_prompt_open(front)
+        still_shown(front)
         mine = next((w for w in state["windows"] if w.get("address") == win.get("address")), None)
         if front is not None and front.get("address") != win.get("address"):
             if show_fn is not None and mine is not None:
@@ -641,6 +707,7 @@ def run_live_native_goal(
             stop.wait(0.05)
             read_ui()
             image = shoot()
+            read_words()
             return
         if ax_on:
             # Pipeline screen capture concurrently with AT-SPI2 tree fetch, then mask once both finish
@@ -663,6 +730,7 @@ def run_live_native_goal(
         else:
             read_ui()
             image = shoot()
+        read_words()
 
     def settle(longest: float) -> str:
         """Wait until the window stands still after an action, or longest. What changed, or ""."""
@@ -677,6 +745,7 @@ def run_live_native_goal(
             go_on()
             front = refresh()
             no_prompt_open(front)
+            still_shown(front)
             if front is not None and front.get("address") != win.get("address"):
                 return f"now in front: {scrub_secrets(front.get('title'))[:80] or _app(front)}"
             mine = next((w for w in state["windows"] if w.get("address") == win.get("address")), None)
@@ -715,6 +784,7 @@ def run_live_native_goal(
                     read_ui()
             else:
                 read_ui()
+            read_words()
             over_rects = [r for w in lying_over() if (r := _window_rect_from_state(w))]
             settled_snap = {"addr": win.get("address"), "rect": rect, "title": title, "over_rects": over_rects, "at": time.monotonic()}
             told = _describe_change(_changed_lines(before, lines_seen, set()))
@@ -767,12 +837,19 @@ def run_live_native_goal(
 
     def verdict(a: dict[str, Any], kind: str, el: dict[str, Any] | None) -> SafetyVerdict | None:
         allows = list(allow_categories or []) + ([c for c in _AUTO_CATEGORIES if policy.modes.get(c) != "deny"] if mode() == "auto" else [])
-        guard = SafetyGuard(policy=policy, allow_categories=allows)
+        guard = SafetyGuard(policy=policy, allow_categories=allows, confirm_irreversible=confirm_irreversible)
         for action, on in checks(a, kind, el):
             v = guard.check(action, target_element=on, window_title=title, window_app=app)
             if not v.allowed:
                 return v
         return None
+
+    def boundary(a: dict[str, Any], kind: str, el: dict[str, Any] | None) -> str | None:
+        """The control of --stop-before that this action would press, by the app's name for it or the model's."""
+        if not stop_before or kind in ("scroll", "wait"):
+            return None
+        on = next((it for it in items if it.get("focused")), None) if kind in ("type", "key") and a.get("x") is None else None
+        return _matches_stop_before(stop_before, [str(a.get("control") or ""), *(str((it or {}).get("name") or "") for it in (el, on))])
 
     def no_password_prompt(kind: str, approved: bool) -> SafetyVerdict | None:
         if kind not in ("type", "key"):
@@ -1032,7 +1109,7 @@ def run_live_native_goal(
                             _st_el = at_point(pa["x"], pa["y"]) if pa.get("x") is not None else None
                             if _st_el and "password" in str(_st_el.get("raw_role") or _st_el.get("role") or ""):
                                 return False
-                            if verdict(pa, "type", _st_el) is not None:
+                            if verdict(pa, "type", _st_el) is not None or boundary(pa, "type", _st_el):
                                 return False
                             try:
                                 if pa.get("x") is not None and pa.get("y") is not None:
@@ -1142,6 +1219,9 @@ def run_live_native_goal(
                     continue
 
                 # ---- allowed? then act ----
+                if not wrong and (hit := boundary(a, kind, el)):
+                    record(f"stopped at boundary: {hit}")
+                    raise _End("stopped_at_boundary", f"Stopped before {hit!r} (matched --stop-before={stop_before!r})", ok=True, stopped_before=stop_before, target_label=hit)
                 acted_at, changed, out, outcome = time.monotonic(), "", 0, ""
                 if on_status is not None:
                     tell(on_status, f"{title[:32]} — {why or kind}")
@@ -1287,6 +1367,20 @@ def run_workspace_native_goal(
             "total_ms": round((time.monotonic() - t0) * 1000.0, 1),
         }
 
+    if draws_itself(win):
+        return {
+            "ok": False,
+            "status": "needs_hidden_display",
+            "lane": "workspace_atspi",
+            "workspace": target_ws,
+            "app": app_cls,
+            "windows_touched": [],
+            "reason": f"{app_cls} is a Steam or Windows app: it can only be used by its picture and a mouse, and on workspace {target_ws} that would be the person's. "
+                      "Start it on the hidden display, where there is a mouse of your own: oma-use bg run -- <command>, then: oma-use run --bg \"<goal>\". "
+                      "Do not close or restart the person's copy for that: it may hold unsaved work.",
+            "total_ms": round((time.monotonic() - t0) * 1000.0, 1),
+        }
+
     m_type = _WS_NATIVE_TYPE_RE.match(goal or "")
     m_click = _WS_NATIVE_CLICK_RE.match(goal or "")
     if m_type:
@@ -1302,7 +1396,8 @@ def run_workspace_native_goal(
             "app": app_cls,
             "windows_touched": [win_addr] if win_addr else [],
             "reason": "Zero-seat native AT-SPI2 lane supports explicit 'click <control>' or 'type \"<text>\" into <control>' goals. "
-                      f"For any other goal, an Electron app must be started with a debugging port: oma-use launch --workspace {target_ws} --cdp <app>",
+                      f"For any other goal, an Electron app must be started with a debugging port: oma-use launch --workspace {target_ws} --cdp <app>. "
+                      "Only if the person agreed to it: --allow-seat-borrow goes to that workspace for a moment and uses their mouse and keyboard",
             "total_ms": round((time.monotonic() - t0) * 1000.0, 1),
         }
 
@@ -1395,3 +1490,199 @@ def run_workspace_native_goal(
     finally:
         if rpc_fn is not None:
             _try(lambda: rpc_fn("cursor.hide", {"agent_id": agent_id}))
+
+
+# ---------- borrowing the person's mouse and keyboard ----------
+
+BORROW_MAX_S = 45.0  # the person's screen is somewhere else for no longer than this
+BORROW_QUEUE_S = 60.0  # two agents never borrow at the same time
+_BORROW_REST_S = 1.9  # oma-used notices keys only 1.2 s after preempt.arm
+_ARRIVE_S = 0.6  # the slide to the other workspace; a picture taken during it is of both
+
+
+def _seat_lock(stop: threading.Event) -> Any:
+    """An open, locked file, or None when another borrow did not end in time. Closing it, or dying, frees the seat."""
+    fh = open(os.path.join(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir(), "oma-use-seat-borrow.lock"), "a")
+    until = time.monotonic() + BORROW_QUEUE_S
+    while True:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fh
+        except OSError:
+            if time.monotonic() > until or stop.wait(0.1):
+                fh.close()
+                return None
+
+
+def run_seat_borrow_goal(
+    goal: str,
+    *,
+    live_state: dict[str, Any],
+    workspaces: set[int] | list[int] | tuple[int, ...],
+    rpc_fn: Callable[[str, dict[str, Any]], dict[str, Any]],
+    cancel_event: threading.Event | None = None,
+    max_steps: int = 24,
+    **kw: Any,
+) -> dict[str, Any] | None:
+    """Use an app on a leased workspace with the person's own mouse and keyboard, because they said that is all right.
+
+    The screen goes to that workspace and back: it waits for a pause in what the person does, stays BORROW_MAX_S at most,
+    and returns to the workspace, window and mouse position from before however the run ends. If the person
+    goes to another workspace meanwhile, they stay there. None when no window is there to use. Steam and Windows apps are left
+    out: those belong on the hidden display.
+    """
+    t0, stop = time.monotonic(), threading.Event()
+    ws_set = {int(w) for w in workspaces}
+
+    def rpc(method: str, **params: Any) -> dict[str, Any]:
+        got = rpc_fn(method, {"target": "live", **params})
+        return got if isinstance(got, dict) else {}
+
+    def read() -> dict[str, Any]:
+        st = rpc("state", fresh=True)
+        if not st.get("ok") or not isinstance(st.get("windows"), list):
+            raise RuntimeError("The desktop did not say which windows there are")
+        return st
+
+    def candidates(st: dict[str, Any]) -> list[dict[str, Any]]:
+        return [w for w in st.get("windows") or [] if isinstance(w, dict) and _window_workspace(w) in ws_set and not is_auth_window(w) and not draws_itself(w)]
+
+    def choose(wins: list[dict[str, Any]]) -> dict[str, Any] | None:
+        return next((w for w in wins if _said(goal, w)), None) or next((w for w in wins if not _TERMINAL.search(_app(w))), wins[0] if wins else None)
+
+    def shown_on(st: dict[str, Any], name: str) -> Any:
+        return next((m.get("activeWorkspace") for m in st.get("monitors") or [] if m.get("name") == name), None)
+
+    def where(st: dict[str, Any]) -> tuple[int, int] | None:
+        c = st.get("cursor")
+        return (int(c["x"]), int(c["y"])) if isinstance(c, dict) and c.get("x") is not None and c.get("y") is not None else None
+
+    def dispatch(lua: str, plain: str) -> None:
+        if not rpc("dispatch", commands=[lua]).get("ok"):
+            rpc("dispatch", commands=[plain])
+
+    def focus_window(address: str) -> None:
+        dispatch(f'hl.dsp.focus({{ window = "address:{address}" }})', f"focuswindow address:{address}")
+
+    def focus_workspace(ws: Any) -> None:
+        dispatch(f'hl.dsp.focus({{ workspace = "{ws}" }})', f"workspace {ws}")
+
+    def out(status: str, said: str, **more: Any) -> dict[str, Any]:
+        return {"ok": False, "status": status, "lane": "live_seat", "error": said, "reason": said, "windows_touched": [], "steps": [],
+                "total_ms": round((time.monotonic() - t0) * 1000.0, 1), **more}
+
+    def stopped() -> bool:
+        return stop.is_set() or cancel_event is not None and cancel_event.is_set()
+
+    if choose(candidates(live_state)) is None:
+        return None
+
+    handlers: dict[int, Any] = {}
+    lock, over_time = None, threading.Event()
+    try:
+        for sig in (signal.SIGTERM, signal.SIGHUP):  # an agent's `timeout`, or ssh going away, must not leave the person on the other workspace
+            try:
+                handlers[sig] = signal.signal(sig, lambda *_: stop.set())
+            except ValueError:
+                pass  # not the main thread
+        lock = _seat_lock(stop)
+        if lock is None:
+            return out("preempted", "Stopped") if stopped() else out("seat_busy", "Another agent is using the person's mouse and keyboard. Nothing was done")
+
+        # ---- a pause in what the person does ----
+        before, until = read(), time.monotonic() + HAND_WAIT_S
+        rpc("events.poll")
+        rpc("preempt.arm")
+        still_since = time.monotonic()
+        while time.monotonic() - still_since < _BORROW_REST_S:
+            if stop.wait(0.1) or stopped():
+                return out("preempted", "Stopped")
+            if time.monotonic() > until:
+                return out("yielded_to_user", "The person was using the mouse or keyboard, so nothing was done. Ask again in a while")
+            now = read()
+            busy = any(re.match(r"physical|double_esc", str(ev.get("reason") or "")) for ev in rpc("events.poll").get("events") or [])
+            if busy or where(now) != where(before):
+                still_since = time.monotonic()
+                if busy:
+                    rpc("preempt.arm")
+            before = now
+
+        win = choose(candidates(before))
+        if win is None:
+            return out("window_gone", "That window is gone")
+        front = next((w for w in before["windows"] if w.get("focused")), None)
+        if front is not None and is_auth_window(front) or any(_AUTH_LAYER.search(n) and not _BACKDROP.search(n) for n in before.get("layers") or []):
+            return out("blocked_safety", "A sign-in, password or lock prompt is open. That one is for the person", category="auth")
+        ws, address, came_from = _window_workspace(win), str(win.get("address") or ""), where(before)
+        monitors = [m for m in before.get("monitors") or [] if isinstance(m, dict)]
+        own_monitor = next((str(m.get("name")) for m in monitors if m.get("activeWorkspace") == ws), "")
+        prior = {str(m.get("name")): m.get("activeWorkspace") for m in monitors}
+        looking_at = next((m.get("activeWorkspace") for m in monitors if m.get("focused")), None)
+
+        # ---- there ----
+        timer = threading.Timer(BORROW_MAX_S, lambda: (over_time.set(), stop.set()))
+        timer.daemon = True
+        res: dict[str, Any] = {}
+        back = moved_on = False
+        with _no_focus_steal(bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"))):  # focusing must not drag the mouse along
+            try:
+                timer.start()
+                if cancel_event is not None:
+                    def pass_on() -> None:
+                        while not stop.wait(0.05):
+                            if cancel_event.is_set():
+                                stop.set()
+                    threading.Thread(target=pass_on, name="oma-borrow-cancel", daemon=True).start()
+                focus_window(address)
+                stop.wait(0.15 if own_monitor else _ARRIVE_S)
+                there = read()
+                mine = next((w for w in there["windows"] if str(w.get("address")) == address), None)
+                if mine is None:
+                    res = out("window_gone", "That window is gone")
+                else:
+                    res = run_live_native_goal(goal, window_match(mine, there), rpc_fn=rpc_fn, target="live", cancel_event=stop, max_steps=max_steps, **kw)
+            except Exception as exc:
+                res = out("error", str(exc)[:160] or type(exc).__name__)
+            finally:
+                timer.cancel()
+                stop.set()
+                # ---- and back ----
+                _try(lambda: rpc("preempt.disarm"))  # after a hand on the mouse every dispatch is refused until then
+                for _ in range(3):
+                    try:
+                        now = read()
+                        moved_on = any(shown_on(now, n) not in (w, ws) for n, w in prior.items())
+                        if moved_on:  # the person went somewhere else themselves
+                            break
+                        for name, w in prior.items():
+                            if w is not None and shown_on(now, name) != w:
+                                focus_workspace(w)
+                        # the mouse first: where it lies can take the focus
+                        if came_from and where(now) != came_from and res.get("status") != "yielded":
+                            rpc("input.move", x=came_from[0], y=came_from[1], global_coords=True)
+                            time.sleep(0.06)
+                        home = str((front or {}).get("address") or "")
+                        home = home if any(str(x.get("address")) == home for x in now["windows"]) else ""
+                        if home:
+                            focus_window(home)
+                        elif looking_at is not None:
+                            focus_workspace(looking_at)
+                        now = read()
+                        back = all(shown_on(now, n) == w for n, w in prior.items())
+                        if back and (not home or any(str(x.get("address")) == home and x.get("focused") for x in now["windows"])):
+                            break
+                    except Exception as exc:
+                        _append_live_log(f"BORROW_BACK err={exc}")
+                    time.sleep(0.15)
+                _append_live_log(f"BORROW ws={ws} back={back} status={res.get('status')} ms={round((time.monotonic() - t0) * 1000)}")
+        if over_time.is_set() and res.get("status") == "preempted":
+            res.update(status="time_up", error=f"Not finished after {BORROW_MAX_S:.0f} s, which is as long as the person's screen may be borrowed")
+        elif res.get("status") == "yielded":
+            res["status"] = "yielded_to_user"
+        return {**res, "lane": "live_seat", "workspace": ws, "app": _app(win), "windows_touched": [address] if res.get("inputs") else [],
+                "total_ms": round((time.monotonic() - t0) * 1000.0, 1), "screen": {"switched": not own_monitor, "returned": back, **({"person_moved_on": True} if moved_on else {})}, **({} if res.get("ok") else {"reason": res.get("reason") or res.get("error") or res.get("status")})}
+    finally:
+        if lock is not None:
+            lock.close()
+        for sig, was in handlers.items():
+            signal.signal(sig, was)
