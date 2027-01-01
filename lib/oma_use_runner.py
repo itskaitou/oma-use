@@ -702,6 +702,7 @@ class SafetyGuard:
         # privilege cannot be bypassed via --allow; requires explicit --confirm-irreversible
         self.run_allows -= PERMANENTLY_GATED_CATEGORIES
         self.allow_auth = bool(allow_auth or self.policy.modes.get("auth") == "allow")
+        self.stop_before = ""  # the run's --stop-before; execute_action raises StopBoundary instead of pressing it
         self.second_fn = None  # asked about what check() lets pass (oma_use_second_opinion); it can only stop more
 
     def _gate(self, category: str, detail: str, context: tuple[str, str, int | None]) -> SafetyVerdict:
@@ -2411,6 +2412,45 @@ def _active_window_title(state: dict) -> str:
     return _active_window_info(state)[0]
 
 
+class StopBoundary(Exception):
+    """The next action would press the control named by --stop-before."""
+
+    def __init__(self, stop_before: str, hit: str) -> None:
+        super().__init__(f"Stopped before {hit!r} (matched --stop-before={stop_before!r})")
+        self.stop_before, self.hit = stop_before, hit
+
+
+_PRESSABLE_ROLES = frozenset({"btn", "button", "link", "tab", "menu", "menuitem", "menu item", "item", "checkbox", "check", "chk_on", "chk_off", "radio", "toggle", "select", "option", "treeitem"})
+
+_HOLDER_ROLES = frozenset({"panel", "frame", "window", "dialog", "alert", "filler", "scroll pane", "viewport", "tool bar", "menu bar", "page tab list", "list", "table", "document web", "form", "section", "grouping"})
+
+
+def _stop_boundary_hit(stop_before: str, kind: str, action: dict, resolved_el: dict | None, ax_items: list[dict]) -> str | None:
+    """The --stop-before control this action would press, by the action's own name for it or the app's."""
+    pat = str(stop_before or "").strip()
+    if not pat or kind not in ("click", "double_click", "right_click", "click_type", "type", "key"):
+        return None
+    from oma_use_cdp_live import _matches_stop_before
+
+    labels = [str(action.get(k) or "") for k in ("name", "into", "_label", "target", "control")]
+    aimed = action.get("ref") is not None or action.get("name") or action.get("into")
+    if aimed:
+        labels.append(str((resolved_el or {}).get("name") or ""))
+    elif action.get("x") is not None and action.get("y") is not None:
+        # An icon or a text inside a button is the smallest thing at a point, so every pressable one there counts
+        x, y = int(action["x"]), int(action["y"])
+        for it in ax_items:
+            one = _match_ax_at_point([it], x, y)
+            if one and str(one.get("role") or "").lower() in _PRESSABLE_ROLES:
+                labels.append(str(one.get("name") or ""))
+        least = _match_ax_at_point(ax_items, x, y) or {}
+        if str(least.get("role") or "").lower() not in _HOLDER_ROLES:  # its empty part: nothing is pressed
+            labels.append(str(least.get("name") or ""))
+    elif kind == "type" or str(action.get("combo") or "").strip().lower() in ("return", "enter", "kp_enter", "space"):
+        labels += [str(it.get("name") or "") for it in ax_items if it.get("focused")]
+    return _matches_stop_before(pat, labels)
+
+
 def execute_action(
     rpc_fn,
     target: str,
@@ -2428,8 +2468,12 @@ def execute_action(
     fence = state.get("fence")
     win_title, win_app, win_url = _active_window_info(state)
     eff_url = win_url or str(page_url or "")
+    stop_before = str(getattr(guard, "stop_before", "") or "").strip()
 
-    if not ax_items and kind in ("click", "double_click", "right_click", "click_type") and action.get("x") is not None and not guard.confirm_irreversible:
+    if stop_before and kind in ("click", "double_click", "right_click", "click_type", "type", "key") and not (ax_items and action.get("ref") is not None):
+        # The boundary is checked on what is there now, not on the older list the run holds. A ref only counts in its own list
+        ax_items = rpc_fn("ax.tree", {"target": target}).get("items") or ax_items
+    elif not ax_items and kind in ("click", "double_click", "right_click", "click_type") and action.get("x") is not None and not guard.confirm_irreversible:
         # A point picked from a picture says nothing about what it presses, and SafetyGuard has to know
         ax_items = rpc_fn("ax.tree", {"target": target}).get("items") or []
 
@@ -2454,6 +2498,11 @@ def execute_action(
                 resolved_el = best_it
         except Exception:
             resolved_el = None
+
+    if stop_before:
+        hit = _stop_boundary_hit(stop_before, kind, action, resolved_el, ax_items)
+        if hit:
+            raise StopBoundary(stop_before, hit)
 
     verdict = guard.check(
         action,
@@ -3017,6 +3066,7 @@ def run_goal(
             except Exception:
                 pass
     guard = AskingGuard(approval_fn, **guard_args) if approval_fn is not None else CarefulGuard(**guard_args)
+    guard.stop_before = str(stop_before or "").strip()
     steps_log: list[dict] = []
 
     def _notify_step(info: dict) -> None:
@@ -4396,6 +4446,17 @@ def run_goal(
             "reflex_ground_calls": reflex_ground_calls,
             "macro_plan_calls": macro_plan_calls,
             "recover_calls": recover_calls,
+            "steps": steps_log,
+            "total_ms": round((time.monotonic() - t_start) * 1000.0, 2),
+        }
+    except StopBoundary as stop:
+        return {
+            "ok": True,
+            "status": "stopped_at_boundary",
+            "target": target,
+            "summary": str(stop),
+            "stopped_before": stop.stop_before,
+            "target_label": stop.hit,
             "steps": steps_log,
             "total_ms": round((time.monotonic() - t_start) * 1000.0, 2),
         }
