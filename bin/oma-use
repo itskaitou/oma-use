@@ -7,15 +7,18 @@ set -euo pipefail
 # Over ssh or from a service nothing says which Hyprland: the one that is running, the user's own (the oldest) when there are more.
 if [[ -z ${HYPRLAND_INSTANCE_SIGNATURE:-} ]]; then
   export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$UID}"
-  for lock in $(ls -tr "$XDG_RUNTIME_DIR"/hypr/*/hyprland.lock 2>/dev/null); do
-    { read -r hypr_pid && read -r hypr_display; } <"$lock" || true
-    if [[ -n ${hypr_pid:-} ]] && kill -0 "$hypr_pid" 2>/dev/null; then
-      lock=${lock%/hyprland.lock}
-      export HYPRLAND_INSTANCE_SIGNATURE="${lock##*/}"
-      break
-    fi
+  oldest=""
+  for lock in "$XDG_RUNTIME_DIR"/hypr/*/hyprland.lock; do
+    [[ -z $oldest || $lock -ot $oldest ]] || continue
+    hypr_pid=""
+    read -r hypr_pid 2>/dev/null <"$lock" || true
+    if [[ -n $hypr_pid ]] && kill -0 "$hypr_pid" 2>/dev/null; then oldest=$lock; fi
   done
-  unset lock hypr_pid hypr_display
+  if [[ -n $oldest ]]; then
+    lock=${oldest%/hyprland.lock}
+    export HYPRLAND_INSTANCE_SIGNATURE="${lock##*/}"
+  fi
+  unset lock oldest hypr_pid
 fi
 
 # The commands agents call most, without starting an interpreter. Status 75: the core cannot answer this one, go on here.

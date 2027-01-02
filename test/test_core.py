@@ -285,5 +285,51 @@ class TestPointer(Core):
             self.assertRegex(r.stderr, re.compile("^oma-use-core: "))
 
 
+class WhichHyprland(unittest.TestCase):
+    """Without HYPRLAND_INSTANCE_SIGNATURE the CLI finds the running Hyprland by its lock file."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="oma use sig.")  # a space: paths must not be split
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        for name in ("bin", "lib", "run"):
+            os.mkdir(os.path.join(self.dir, name))
+        shutil.copy(os.path.join(ROOT, "bin", "oma-use"), os.path.join(self.dir, "bin"))
+        core = os.path.join(self.dir, "lib", "oma-use-core")
+        with open(core, "w", encoding="utf-8") as fh:
+            fh.write('#!/bin/bash\necho "$HYPRLAND_INSTANCE_SIGNATURE"\n')
+        os.chmod(core, 0o755)
+
+    def lock(self, sig: str, text: str, mtime: int) -> str:
+        path = os.path.join(self.dir, "run", "hypr", sig, "hyprland.lock")
+        os.makedirs(os.path.dirname(path))
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.utime(path, (mtime, mtime))
+        return path
+
+    def found(self, **extra: str) -> str:
+        env = {k: v for k, v in os.environ.items() if k not in ("HYPRLAND_INSTANCE_SIGNATURE", "OMA_USE_CORE")}
+        r = subprocess.run([os.path.join(self.dir, "bin", "oma-use"), "state"], capture_output=True, text=True, timeout=20,
+                           env={**env, "XDG_RUNTIME_DIR": os.path.join(self.dir, "run"), **extra})
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        return r.stdout.strip()
+
+    def test_the_oldest_one_still_running(self):
+        me = os.getpid()
+        self.lock("a_newest", f"{me}\nwayland-3\n", 4000)
+        self.lock("b_dead", f"{2 ** 22 + 1}\nwayland-1\n", 1000)
+        self.lock("c_empty", "", 1500)
+        self.lock("d_oldest", f"{me}\nwayland-1\n", 2000)
+        self.lock("e_newer", f"{me}\nwayland-2\n", 3000)
+        os.mkdir(os.path.join(self.dir, "run", "hypr", "f_no_lock"))
+        self.assertEqual(self.found(), "d_oldest")
+        self.assertEqual(self.found(HYPRLAND_INSTANCE_SIGNATURE="given"), "given")
+
+    def test_a_lock_it_cannot_read_is_passed_over_quietly(self):
+        os.chmod(self.lock("a_private", f"{os.getpid()}\n", 1000), 0)
+        self.lock("b_mine", f"{os.getpid()}", 2000)  # no newline at the end
+        self.assertEqual(self.found(), "b_mine")
+
+
 if __name__ == "__main__":
     unittest.main()

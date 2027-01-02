@@ -296,6 +296,7 @@ echo "ok"
         env = dict(os.environ)
         env["PATH"] = f"{tmp}:{env.get('PATH', '')}"
         env["OMA_ALLOW_LIVE_DISPLAY"] = "1"
+        env["XDG_RUNTIME_DIR"] = tmp  # its launch lock and lookups stay off the machine it runs on
         return env, wtype_log, hypr_log
 
     def test_key_and_type_with_window_never_leak_to_wtype(self) -> None:
