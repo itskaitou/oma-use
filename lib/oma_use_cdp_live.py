@@ -3569,6 +3569,13 @@ def _loop_hint(moves: list[dict[str, Any]]) -> str:
         return (f"Repeated NO_CHANGE on '{last[1]['label']}': it may already be active or cannot be used that way. "
                 "Stop repeating it: inspect what is already on screen, try another control, or wait.")
     acts = [i for i, m in enumerate(moves) if not m["look"]]  # reading in between does not make it another round
+    # One button over and over is often right (Next, +), but not when it does the very same thing each time (a Reload that brings back the error)
+    thrice = [moves[i] for i in acts[-3:]]
+    effects = {m.get("told") or "" for m in thrice if not m["stuck"]}
+    if (len(thrice) == 3 and len(effects) == 1 and "" not in effects and "the picture changed" not in next(iter(effects))
+            and all(m["sig"] == thrice[0]["sig"] and not m["noted"] and not m.get("edit") and not m["moved"] for m in thrice)):
+        return (f"You pressed '{thrice[-1]['label']}' again and again, and each time the same happened. Do not press it again. If what was asked for is done apart from that, "
+                "output done and say what the page would not show; otherwise try another way.")
     for n in range(2, 16):
         if len(acts) < 2 * n:
             break
@@ -3975,6 +3982,7 @@ def run_live_cdp_goal(
     stop_before: str = "",
     agent_id: str = "oma-use-live",
     window_yield_fn: Callable[[], bool] | None = None,
+    spoken: str = "",
 ) -> dict[str, Any]:
     """Drive a live browser tab: look, ask for one action, do it, say plainly what happened, repeat.
 
@@ -3990,6 +3998,7 @@ def run_live_cdp_goal(
     "faster" or a stop takes effect at once.
     on_action gets each action right after it went out: kind, label, x and y (0 to 1000), title and url, never typed text.
     recent_turns_fn gives one line about the requests before this one; it is read once the previous run has let go.
+    spoken: their own words when goal is a cleaned-up version of them; shown to the model when it says done without having done anything.
     isolated: the browser belongs to a hidden session (oma_use_bg_cdp) and nobody else uses it. The run then leaves the
     desktop, its recorder and the memory of live runs alone, waits only for runs in the same browser, and logs to bg.log.
     vlm_config and policy replace the user's configuration; confirm_irreversible lets every action through.
@@ -4054,6 +4063,7 @@ def run_live_cdp_goal(
     arrived = ("", 0.0)  # address and when it was first seen
     lacks, report, sent_back, looks = "", "", 0, 0  # a "done" that was sent back: what was missing, what it said, how often
     steps_done, told_early = 0, False
+    told_idle = idle_done = False  # said done before anything on the page had changed: asked once whether that is so; the next prompt says it
     missed: dict[str, Any] | None = None  # counted steps: the last action went out and nothing seems to have changed
     reading: dict[str, Any] = {}  # the last read_text: from where, how far, what it gave, and whether the page still is as it was then
     zoomed: tuple[str, bytes] = ("", b"")  # address and picture of the last zoom
@@ -4359,7 +4369,7 @@ def run_live_cdp_goal(
 
     # ---- done, and counted steps ----
     def check_answer(said: str) -> tuple[str, str]:
-        """("ok", ""), ("missing", what), or ("look", what if anything) when the page went on filling in after the picture was taken."""
+        """("ok", ""), ("idle", "") the first time it says so before anything changed, unless it was a question, ("missing", what), or ("look", what if anything) when the page went on filling in after the picture was taken."""
         now = _quiet(cdp.page_text)
         try:
             read = reading["text"] + "\n" if is_live() else ""
@@ -4372,6 +4382,8 @@ def run_live_cdp_goal(
             _append_live_log(f"ANSWER_CHECK err={exc}")
             return "ok", ""
         _append_live_log(f"ANSWER_CHECK asks={asks} missing={missing!r}")
+        if not asks and not told_idle and step < max_steps and not any((h.get("result") or {}).get("changed") for h in history):
+            return "idle", ""
         if asks and own_cdp and looks < 2 and seen_text is not None:
             quiet = time.monotonic()
             while True:
@@ -5035,6 +5047,11 @@ def run_live_cdp_goal(
                 if told_early:
                     hints.append(f"Not done yet: {steps_done} of {step_count} actions have been carried out for this request. "
                                  "Output the next action, cannot if what it needs does not exist here, or done only if the page already is as asked.")
+                if idle_done:
+                    idle_done = False
+                    hints.append("NOT DONE YET: you said done, but you have not changed anything. They are looking at this very page, so it is most likely not yet as they want. "
+                                 + (f'Their own words, from speech-to-text, were: "{scrub_secrets(spoken)[:300]}". ' if spoken else "")
+                                 + "Where a request names two outcomes or corrects itself, the last one counts. Do it now. Only if the page truly shows that last outcome already, output done again.")
                 if scrolls_refused and not last_turn and step < max_steps:  # on a last turn, the hint for that one says it
                     hints.append("SCROLLING IS OFF: what you are looking for is not on this page. Click the best match you can see, search with other words, "
                                  "go back, or use done or cannot with what you know.")
@@ -5235,6 +5252,12 @@ def run_live_cdp_goal(
                         if verdict == "ok" or verdict == "look" and step >= max_steps:
                             record(f"done: {said[:80]}")
                             raise _End("done", said)
+                        if verdict == "idle":
+                            told_idle = idle_done = True
+                            record("not done yet: nothing was changed")
+                            history.append({"step": step, "action": shown, "result": {"ok": False, "changed": False}})
+                            steps.append([f"{step}. done", "not accepted, nothing was changed yet"])
+                            break
                         record(f"not done yet: {what or 'the page was still filling in'}")
                         if step_count <= 0:
                             lacks, report = what, said if what else ""
@@ -5392,7 +5415,7 @@ def run_live_cdp_goal(
                             )
                         )
                         moves.append({"sig": (move, a.get("to"), a.get("url"), a.get("tab"), spot), "label": scrub_secrets(label)[:60], "stuck": "NO_CHANGE" in outcome,
-                                      "moved": kind == "scroll" and changed, "look": kind in ("read_text", "zoom"), "noted": noted, "edit": is_edit})
+                                      "told": told if kind in ("click", "scroll_click") else "", "moved": kind == "scroll" and changed, "look": kind in ("read_text", "zoom"), "noted": noted, "edit": is_edit})
                         del moves[:-MOVES_KEPT]
                     if nth == 1:
                         if text_only:

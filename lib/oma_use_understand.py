@@ -75,12 +75,19 @@ Rules:
 - wait is only for a sentence with its ending missing. A short but complete phrase is not wait.
 - "the other one" or "not that one" means a different one than its last action or the last request clicked: name in goal what it is and which one it is not.
 - "do that again" repeats the last request, even one that was stopped.
+- People correct themselves as they talk ("A, I mean B", "no wait", "sorry", "or rather", starting the sentence over). Only their last version counts: goal says that one alone, as if they had said it right the first time. Never join two versions with "or", "then" or "instead of", and leave out what they took back. "find a bus to Rome I mean Pisa to change it to Oslo to Pisa" is: find a bus from Oslo to Pisa. Keep an "or" only for a real choice they offer ("Rome or Pisa, whichever is cheaper").
+- "change it from A to B" can name what the page shows now: the goal is what it should become, never what Page says it already is. A change stays a change ("Change the trip so that it goes from Oslo to Pisa"), not a new search: everything else they have set there is to stay.
 - Context marked unfinished is the start of a sentence: if the new words continue it, join both into one task."""
+
+# The one rule that is only about a page with settings on it
+_ON_A_PAGE = next(line + "\n" for line in SYSTEM_PROMPT.split("\n") if line.startswith('- "change it from A to B"'))
+
 
 def _phone_prompt() -> str:
     """The same instructions with a lane added, so both keep the same idea of what a step or a correction is."""
     out = SYSTEM_PROMPT
     for old, new in (
+        (_ON_A_PAGE, ""),
         ("to a browser assistant that acts on the page they are looking at.", "to the assistant on their phone. It can look at the app on their screen and act in it, act in another app out of sight, or pass work on to their computer."),
         ('"scope":S,"goal":G}', '"scope":S,"lane":L,"goal":G}'),
         ("\nRules:\n", """

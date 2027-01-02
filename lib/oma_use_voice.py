@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import array
 import collections
+import contextlib
 import dataclasses
 import importlib.machinery
 import importlib.util
@@ -1477,6 +1478,7 @@ def _load_oma_used():
 
 
 MAX_QUEUED = 3
+FRONT_TITLE_S = 60.0  # how long the title read when they began to talk counts as what is in front
 WAIT_WINDOW_S = 3.5  # an unfinished sentence waits this long for the rest of it to begin
 
 
@@ -1575,6 +1577,7 @@ class VoiceController:
         self._last_goal, self._last_goal_stopped = "", False
         self._last_said = ""
         self._last_title = ""
+        self._front_title: tuple[float, str] = (0.0, "")  # of what was in front when they began to talk; when it was read
         self._unfinished: tuple[float, str] | None = None
         self._queued: collections.deque[dict] = collections.deque()  # requests waiting for the running one to finish
         self._handing_over = 0  # the run that just ended, while the next queued request is taken but does not run yet
@@ -1845,8 +1848,18 @@ class VoiceController:
                 "running": running, "active_goal": self._active_goal if running else "", "last_goal": self._last_goal,
                 "last_stopped": self._last_goal_stopped, "last_utterance": self._last_said,
                 "active_action": self._turn.last_action if running and self._turn else "", "turns": self._turns.context_lines(),
-                "unfinished": lead, "pace_ms": self._pace_ms, "page_title": self._last_title,
+                "unfinished": lead, "pace_ms": self._pace_ms, "page_title": self._title_in_front(),
             }
+
+    def _title_in_front(self) -> str:
+        """What they are looking at as they talk, else what the last request was for. The first request of a session has only the former."""
+        at, title = self._front_title
+        return title if title and time.monotonic() - at <= FRONT_TITLE_S else self._last_title
+
+    def _note_front(self, tab: dict | None, state: dict | None, pointer_target: dict | None) -> None:
+        native = pick_window("", state, pointer_target, tab) if self._native_lane else None
+        seen = window_match(native, state) if native is not None else tab
+        self._front_title = (time.monotonic(), str((seen or {}).get("title") or ""))
 
     def _ask_meaning(self, text: str, spoken_at: float | None = None, guess: _Guess | None = None) -> "understand.Understood | None":
         """What this utterance means for the live browser run; None when the model gave no usable answer."""
@@ -1973,7 +1986,10 @@ class VoiceController:
 
         def find() -> dict | None:
             state = self._rpc("state", {"target": "live", "fresh": True})
-            return self._find_tab_fn("", live_state=state, pointer_target=target, allow_active_fallback=True)
+            tab = self._find_tab_fn("", live_state=state, pointer_target=target, allow_active_fallback=True)
+            with contextlib.suppress(Exception):  # only context for the text model
+                self._note_front(tab, state, target)
+            return tab
 
         self._page_ahead.start(find)
 
@@ -2396,6 +2412,7 @@ class VoiceController:
 
         # Targeted single-desktop or hovered-slot run with mid-flight steering
         goal = route["goal"]
+        own_words = text
         eff_session = str(route.get("session") or self.session)
         # End the old run before looking for the tab, so it cannot act in the meantime
         steered = self._supersede() if live and after_gen is None else False
@@ -2431,6 +2448,7 @@ class VoiceController:
                     self._browser_then = (time.monotonic(), focused)
             seen = cdp_match or native_match
             self._last_title = str((seen or {}).get("title") or "")
+            self._front_title = (0.0, "")
             if seen is None:
                 self.write_screen("○ No web page in view — bring a tab to the front, or say 'in background'", color="amber", ttl=3.0)
                 ev = {"ok": False, "kind": "no_live_tab", "goal": goal}
@@ -2542,6 +2560,7 @@ class VoiceController:
                         on_action=lambda info: self._turns.acted(turn, info),
                         recent_turns_fn=lambda: self._turns.prompt_line(skip=turn),
                         **({"step_count": meant.count} if meant is not None and meant.kind == "step" else {}),
+                        **({"spoken": own_words} if cdp_match is not None and self._live_run_fn is run_live_cdp_goal and own_words != goal else {}),
                         **({"page_ahead": self._page_ahead} if self._page_ahead is not None and cdp_match is not None else {}),
                         **more,
                     )

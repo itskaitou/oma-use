@@ -415,6 +415,24 @@ class Ahead(unittest.TestCase):
             self.assertEqual(ahead.start.call_count, 2)
             stop.set()
 
+    def test_the_first_request_already_says_what_page_is_in_front(self) -> None:
+        """Else "change it from A to B" in a new session is a riddle to the text model."""
+        with bench.offline():
+            ahead, seen, title = mock.Mock(), [], ["Oslo to Lima | Flights"]
+            ctrl = voice.VoiceController(
+                voice.VoiceConfig(annotate=False, pointer_aware=False), mode="live", rpc_fn=lambda m, p=None: {"ok": True, "windows": []}, page_ahead=ahead,
+                asr_client=bench.FakeAsr(), live_run_fn=lambda **k: {"ok": True}, find_tab_fn=lambda goal, **k: {"ws_url": "x", "title": title[0]},
+                understand_fn=lambda text, ctx: seen.append(ctx["page_title"]))
+            look = lambda: (ctrl._on_speech_onset(), ahead.start.call_args[0][0]())  # noqa: E731
+            look()
+            ctrl.handle_utterance("change it to Rome", async_run=False)
+            title[0] = "Inbox"  # they went to another tab in between
+            look()
+            ctrl.handle_utterance("open the first one", async_run=False)
+            ctrl._front_title = (time.monotonic() - voice.FRONT_TITLE_S - 1, "Long gone")
+            ctrl.handle_utterance("and the next", async_run=False)
+            self.assertEqual(seen, ["Oslo to Lima | Flights", "Inbox", "Inbox"])
+
     def test_looking_for_the_tab_in_front_before_a_word_is_said_is_not_logged(self) -> None:
         tab = {"webSocketDebuggerUrl": "w", "title": "T", "url": "https://example.com/"}
         with mock.patch.object(live, "_append_live_log") as log:

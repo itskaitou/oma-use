@@ -279,8 +279,21 @@ class Answered(H.Browser):
     def test_a_page_still_filling_in_is_looked_at_again(self):
         res, vlm = self.go("total field", DONE, path="/filling", says=self.lacking((True, "")))
         self.assertEqual((res["status"], len(vlm.prompts)), ("done", 2), res)
-        res, vlm = self.go("open it", DONE, path="/filling", says=self.lacking((False, "")))  # nothing to find out: no waiting
-        self.assertEqual((res["status"], len(vlm.prompts)), ("done", 1))
+        res, vlm = self.go("open it", DONE, path="/filling", says=self.lacking((False, "")))  # nothing to find out: no waiting, but nothing was done either
+        self.assertEqual((res["status"], len(vlm.prompts)), ("done", 2))
+
+    def test_done_before_anything_changed_is_asked_about_once(self):
+        """"It already is so" to a request for a change: one more look with their own words, then it is believed."""
+        nothing = self.lacking((False, ""))
+        res, vlm = self.go("Change it to A, or change it to B", DONE, click(40), DONE, says=nothing, spoken="change it to A I mean to B")
+        self.assertEqual((res["status"], self.js("location.pathname"), len(vlm.prompts)), ("done", "/issues", 3))
+        self.assertNotIn("NOT DONE YET", vlm.prompts[0])
+        self.assertIn('NOT DONE YET: you said done, but you have not changed anything', vlm.prompts[1])
+        self.assertIn('"change it to A I mean to B"', vlm.prompts[1])
+        self.assertNotIn("NOT DONE YET", vlm.prompts[2])
+        res, vlm = self.go("make sure it is on", DONE, says=nothing)
+        self.assertEqual((res["status"], len(vlm.prompts)), ("done", 2))  # it insists: fine
+        self.assertEqual((self.go("make sure it is on", DONE, says=nothing, max_steps=1)[0]["status"]), "done")
 
     def test_an_answer_cut_off_by_the_token_limit_is_asked_for_again(self):
         cut = '{"action":"done","summary":"Bio: he has more than 40 years of experience in internatio'
@@ -404,6 +417,14 @@ class Changes(unittest.TestCase):
         ):
             got = L._loop_hint(moves(*what))
             self.assertTrue(want in got if want else not got, (what, got))
+        # one button over and over: fine while it does something new each time, or when only the picture tells
+        def pressed(*told, **k):
+            return [{"sig": "R", "label": "Reload", "stuck": not t, "moved": False, "look": False, "noted": False, "told": t, **k} for t in told]
+        self.assertIn("pressed 'Reload' again and again", L._loop_hint(pressed("gone: error", "gone: error", "gone: error")))
+        self.assertIn("again and again", L._loop_hint(pressed("gone: error", "", "gone: error")))
+        for fine in (pressed("gone: error", "gone: error"), pressed('"1" became "2"', '"2" became "3"', '"3" became "4"'), pressed(*["the picture changed"] * 3),
+                     pressed(*["gone: error"] * 3, noted=True), pressed(*["now checked"] * 3, edit=True)):
+            self.assertEqual(L._loop_hint(fine), "")
         # edits suppress fuzzy macro-loop detection
         edited = [{"sig": w, "label": w, "stuck": False, "moved": False, "look": False, "noted": False, "edit": i == 7}
                   for i, w in enumerate(("A", "B", "C", "D", "E", "A", "B", "C", "B", "A", "C", "D", "A", "B"))]

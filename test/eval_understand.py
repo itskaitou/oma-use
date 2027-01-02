@@ -9,6 +9,7 @@ and the prompt was not changed for it.
 from __future__ import annotations
 
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib"))
@@ -81,6 +82,18 @@ PHONE_HELD_OUT = [
 ]
 
 
+# Spoken corrections: (words, page in front, what goal must have, what it must not have). The first is how a real request for a change went wrong.
+TRIPS = "Oslo to Lima | Flights"
+CORRECTED = [
+    ("hey change it from Rome I mean Oslo to Lima to change it to Rome to Oslo", TRIPS, r"Rome\b.* Oslo", r"\bor\b|, then|and then"),
+    ("hey change it from Rome I mean Oslo to Lima to change it to Rome to Oslo", "", r"Rome\b.* Oslo", r"\bor\b|, then|and then"),
+    ("change my flight to Rome to Oslo", TRIPS, r"Rome\b.* Oslo", r"\bor\b"), ("make it Paris no wait Bergen to Madrid", TRIPS, r"Bergen\b.* Madrid", r"\bor\b|Paris"),
+    ("set the date to March third, sorry, March fifth", "Hotels", r"fifth|5", r"\bor\b|third"), ("search for red shoes I mean blue shoes", "Shop", r"blue", r"\bor\b|\bred\b"),
+    ("book a table for two actually four people at seven", "Restaurant", r"four|4", r"\bor\b|\btwo\b"), ("sort it by price or rather by rating", "Shop", r"rating", r"\bor\b|by price"),
+    ("send it to Anna I mean Maria", "Mail", r"Maria", r"\bor\b|Anna"), ("find a hotel in Berlin or Hamburg", "Hotels", r"Berlin or Hamburg", r"(?!)"),
+]
+
+
 def correct(got: "understand.Understood | None", kinds: tuple, count: int | None, pace: str) -> bool:
     return got is not None and got.kind in kinds and (count is None or got.count == count) and (not pace or got.pace == pace)
 
@@ -103,6 +116,14 @@ def main() -> int:
         ms.sort()
         print(f"{name}: {good}/{len(cases)}, {len(ms)} model calls"
               + (f", median {ms[len(ms) // 2]:.0f} ms, p95 {ms[int(0.95 * (len(ms) - 1))]:.0f} ms" if ms else ""))
+    good = 0
+    for words, page, must, never in CORRECTED:
+        got = ask(words, {"running": False, "page_title": page})
+        ok = got is not None and bool(re.search(must, got.goal, re.I)) and not re.search(never, got.goal, re.I)
+        good += ok
+        if not ok or "-v" in sys.argv:
+            print("ok  " if ok else "MISS", repr(words), f"on {page!r}, got", got or ask.last_error)
+    print(f"corrected: {good}/{len(CORRECTED)}")
     for name, cases in (("phone base", PHONE_BASE), ("phone held-out", PHONE_HELD_OUT)):
         good, ms, lanes = 0, [], {}
         for words, app, running, wanted in cases:
